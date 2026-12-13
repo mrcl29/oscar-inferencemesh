@@ -22,13 +22,13 @@ flowchart LR
 
 | Path                                                                                                     | Type      | Description                                                                                                                |
 | :------------------------------------------------------------------------------------------------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------- |
-| [`go.mod`](file:///home/marc/Projects/oscar-inferencemesh/src/go.mod)                                    | Go Module | Go module definition (`github.com/grycap/oscar-inferencemesh/src`).                                                        |
-| [`cmd/oscar-im/`](file:///home/marc/Projects/oscar-inferencemesh/src/cmd/oscar-im)                       | Directory | Main `oscar-im` CLI entrypoint (`init` and `config` commands).                                                             |
-| [`cmd/epp/`](file:///home/marc/Projects/oscar-inferencemesh/src/cmd/epp)                                 | Directory | Direct EPP service binary (`main.go`) serving gRPC ext_proc (`:9002`) and HTTP verification (`:9091`).                     |
-| [`internal/config/`](file:///home/marc/Projects/oscar-inferencemesh/src/internal/config)                 | Directory | Environment-backed runtime configuration (`Settings`).                                                                     |
-| [`internal/domain/`](file:///home/marc/Projects/oscar-inferencemesh/src/internal/domain)                 | Directory | Pure domain entities (`WorkerEndpoint`, `EndpointMetrics`, `RoutingDecision`, `ScalingDecision`) and port interfaces.      |
-| [`internal/application/`](file:///home/marc/Projects/oscar-inferencemesh/src/internal/application)       | Directory | Use-case orchestrators (`EndpointPickerService`, `PassThroughSelector`, `AutoscalerOrchestrator`, `NoOpAutoscalerPolicy`). |
-| [`internal/infrastructure/`](file:///home/marc/Projects/oscar-inferencemesh/src/internal/infrastructure) | Directory | Concrete adapters for Kubernetes discovery, vLLM Prometheus scraping, OSCAR CLI/REST control plane, and HTTP/ext_proc.     |
+| [`go.mod`](go.mod)                                    | Go Module | Go module definition (`github.com/grycap/oscar-inferencemesh/src`).                                                        |
+| [`cmd/oscar-im/`](cmd/oscar-im/)                       | Directory | Main `oscar-im` CLI entrypoint (`init` and `config` commands).                                                             |
+| [`cmd/epp/`](cmd/epp/)                                 | Directory | Direct EPP service binary (`main.go`) serving gRPC ext_proc (`:9002`) and HTTP verification (`:9091`).                     |
+| [`internal/config/`](internal/config/)                 | Directory | Environment-backed runtime configuration (`Settings`).                                                                     |
+| [`internal/domain/`](internal/domain/)                 | Directory | Pure domain entities (`WorkerEndpoint`, `EndpointMetrics`, `RoutingDecision`, `ScalingDecision`) and port interfaces.      |
+| [`internal/application/`](internal/application/)       | Directory | Use-case orchestrators (`EndpointPickerService`, `PassThroughSelector`, `AutoscalerOrchestrator`, `NoOpAutoscalerPolicy`). |
+| [`internal/infrastructure/`](internal/infrastructure/) | Directory | Concrete adapters for Kubernetes discovery, vLLM Prometheus scraping, OSCAR CLI/REST control plane, and HTTP/ext_proc.     |
 
 ## Quick Verification & Usage
 

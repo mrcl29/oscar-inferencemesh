@@ -6,9 +6,12 @@ This directory contains the `main` package and composition root for the OSCAR In
 
 | File                                                                            | Type      | Description                                                                                                                                                              |
 | :------------------------------------------------------------------------------ | :-------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`main.go`](file:///home/marc/Projects/oscar-inferencemesh/src/cmd/epp/main.go) | Go Source | Wires the Hexagonal ports and adapters (`k8s`, `metrics`, `oscar`, `application`, `extproc`) and supports `--self-check` one-shot verification or HTTP server execution. |
+| [`main.go`](main.go) | Go Source | Wires the Hexagonal ports and adapters (`k8s`, `metrics`, `oscar`, `application`, `extproc`) and supports `--self-check` one-shot verification or HTTP server execution. |
 
 ## Usage
+
+> [!NOTE]
+> Production and mesh deployments via `oscar-im init` always run the EPP as an in-cluster Kubernetes Pod (`oscar-inferencemesh-epp:9002`) so Envoy `ext_proc` and vLLM Pod IP `/metrics` scraping work inside the cluster network. Running `go -C src run ./cmd/epp` directly on the host is intended for local development and `--self-check` diagnostics.
 
 ```bash
 # Run one-shot verification from the repository root

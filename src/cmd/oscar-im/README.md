@@ -6,34 +6,34 @@ This package provides the central command-line interface tool (`oscar-im`) for o
 
 | File                                                                                 | Type      | Description                                                                                                                                                                                                         |
 | :----------------------------------------------------------------------------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| [`main.go`](file:///home/marc/Projects/oscar-inferencemesh/src/cmd/oscar-im/main.go) | Go Source | CLI entrypoint implementing `init`, `model` (`add`/`remove`/`list`), `status` (`info`/`check`), `remove`, `restart`, and `config` commands, supporting standalone embedded execution and modular script delegation. |
+| [`main.go`](main.go) | Go Source | CLI entrypoint implementing `init`, `model` (`add`/`remove`/`list`), `status` (`info`/`check`), `remove`, `restart`, and `config` commands, supporting standalone embedded execution and modular script delegation. |
 
 ## Commands
 
 ### `init`
 
-Initializes and configures the Envoy AI Gateway (Helm controllers + `Gateway` data plane on `:8080`), the Endpoint Picker, and the `EnvoyExtensionPolicy` (`ext_proc` gRPC filter). Automatically pulls defaults and active cluster from persistent configuration (`~/.config/oscar-im/config.yaml`).
+Initializes and configures the Envoy AI Gateway (Helm controllers + `Gateway` data plane on `:8080`) and always deploys the Endpoint Picker (EPP) as a Kubernetes Pod & Service (`oscar-inferencemesh-epp:9002`, bound per model via `InferencePool` `endpointPickerRef`; any legacy gateway-wide `EnvoyExtensionPolicy` is cleaned up). Automatically pulls defaults and active cluster from persistent configuration (`~/.config/oscar-im/config.yaml`).
 
 ```bash
-# Direct host mode (default): prepares the gateway and runs EPP on your machine
+# Standard initialization: builds EPP image with Docker (loads into Kind if detected) and deploys EPP + Gateways in Kubernetes
 oscar-im init
 
-# Container mode: builds Docker image, deploys to Kubernetes, and wires EnvoyExtensionPolicy
-oscar-im init --docker
+# Deploy using a prebuilt EPP container image without running a local Docker build:
+oscar-im init --no-build --epp-image ghcr.io/example/oscar-inferencemesh-epp:latest
 
-# Idempotent execution (skips rebuilding if already Available):
+# Idempotent execution (skips rebuilding/redeploying if already Available):
 oscar-im init
 
 # Force rebuild and redeployment if desired:
-oscar-im init --docker --force
+oscar-im init --force
 
 # Retain gateway / skip gateway deployment:
-oscar-im init --docker --skip-gateway
+oscar-im init --skip-gateway
 ```
 
 ### `model` (`add` / `remove` / `list`)
 
-Manually connects or disconnects a model deployed in OSCAR/KServe (`Backend`, `AIServiceBackend`, and `AIGatewayRoute`) to the Envoy Gateway.
+Manually connects or disconnects a model deployed in OSCAR/KServe (`InferencePool` and `AIGatewayRoute`) to the Envoy Gateway.
 
 ```bash
 # Connect a deployed model (exposes POST /v1/chat/completions with header x-ai-eg-model)
@@ -61,7 +61,7 @@ oscar-im check --json
 
 ### `remove`
 
-Stops and removes deployed mesh components (`EnvoyExtensionPolicy`, `EPP` Deployment/Service/RBAC, and `Envoy Gateway`/`Envoy AI Gateway` releases).
+Stops and removes deployed mesh components (EPP Deployment/Service/RBAC, any legacy `EnvoyExtensionPolicy`, and Envoy Gateway / Envoy AI Gateway releases).
 
 ```bash
 # Remove everything (EPP, EnvoyExtensionPolicy, and Envoy AI Gateway Helm releases)
@@ -77,10 +77,10 @@ Performs a full restart of the mesh infrastructure by running `remove` followed 
 
 ```bash
 # Full restart (re-deploys everything from scratch)
-oscar-im restart --docker
+oscar-im restart
 
 # Fast restart (preserves Envoy Gateway, only bouncing EPP and EnvoyExtensionPolicy)
-oscar-im restart --docker --keep-gateway
+oscar-im restart --keep-gateway
 ```
 
 ### `config`

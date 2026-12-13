@@ -6,8 +6,8 @@ This directory contains OSCAR Function Definition Language (FDL) manifests repre
 
 | File                                                                                              | Type               | Description                                                                                                                                                                                                                                                                                                              |
 | :------------------------------------------------------------------------------------------------ | :----------------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`qwen.yml`](file:///home/marc/Projects/oscar-inferencemesh/examples/inference-models/qwen.yml)   | OSCAR FDL Manifest | Declares the serverless function `qwen2-5-05b-instruct` using KServe's `llm_inference` runtime. Specifies the runtime image (`ghcr.io/grycap/kserve-vllm-openai-cpu:v0.22.1`), the model weights storage URI (`oci://ghcr.io/grycap/kserve-qwen2-5-05b-instruct:latest`), `--max-model-len=2048`, and memory/CPU limits. |
-| [`script.sh`](file:///home/marc/Projects/oscar-inferencemesh/examples/inference-models/script.sh) | Shell Script       | Default dummy script referenced by the OSCAR FDL `script: script.sh` entry.                                                                                                                                                                                                                                              |
+| [`qwen.yml`](qwen.yml)   | OSCAR FDL Manifest | Declares the serverless function `qwen2-5-05b-instruct` using KServe's `llm_inference` runtime. Specifies the runtime image (`ghcr.io/grycap/kserve-vllm-openai-cpu:v0.22.1`), the model weights storage URI (`oci://ghcr.io/grycap/kserve-qwen2-5-05b-instruct:latest`), `--max-model-len=2048`, and memory/CPU limits. |
+| [`script.sh`](script.sh) | Shell Script       | Default dummy script referenced by the OSCAR FDL `script: script.sh` entry.                                                                                                                                                                                                                                              |
 
 ## Usage
 
@@ -25,4 +25,4 @@ oscar-cli service get qwen2-5-05b-instruct
 oscar-cli service remove qwen2-5-05b-instruct
 ```
 
-When using [`run-prototype-v1.sh`](file:///home/marc/Projects/oscar-inferencemesh/scripts/development/run-prototype-v1.sh), the script automatically inspects this file, extracts its metadata via `parse_model_manifest.py`, registers the function in OSCAR, and dynamically feeds the configuration to the downstream KServe and Gateway API layers.
+When using [`run-prototype-v1.sh`](../../scripts/development/run-prototype-v1.sh), the script automatically inspects this file, extracts its metadata via `parse_model_manifest.py`, registers the function in OSCAR, and dynamically feeds the configuration to the downstream KServe and Gateway API layers.

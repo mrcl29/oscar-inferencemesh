@@ -6,7 +6,7 @@ This directory contains client request examples for interacting with deployed LL
 
 | File                                                                                                      | Type         | Description                                                                               |
 | :-------------------------------------------------------------------------------------------------------- | :----------- | :---------------------------------------------------------------------------------------- |
-| [`curl-inference.sh`](file:///home/marc/Projects/oscar-inferencemesh/examples/requests/curl-inference.sh) | Shell Script | Simple `curl` script to send an OpenAI-compatible chat completion request to the gateway. |
+| [`curl-inference.sh`](curl-inference.sh) | Shell Script | Simple `curl` script to send an OpenAI-compatible chat completion request to the gateway. |
 
 ## Usage
 

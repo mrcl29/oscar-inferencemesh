@@ -6,4 +6,4 @@ This directory contains the initial proposal, architecture specifications, and f
 
 | File                                                                                                     | Type         | Description                                                                                                                      |
 | :------------------------------------------------------------------------------------------------------- | :----------- | :------------------------------------------------------------------------------------------------------------------------------- |
-| [`Initial_Proposal_ES.pdf`](file:///home/marc/Projects/oscar-inferencemesh/docs/Initial_Proposal_ES.pdf) | PDF Document | Technical proposal detailing the intelligent Endpoint Picker (EPP), Gateway API, and elastic autoscaling integration with OSCAR. |
+| [`Initial_Proposal_ES.pdf`](Initial_Proposal_ES.pdf) | PDF Document | Technical proposal detailing the intelligent Endpoint Picker (EPP), Gateway API, and elastic autoscaling integration with OSCAR. |
