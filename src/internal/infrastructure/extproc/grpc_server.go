@@ -85,7 +85,7 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 		case *extprocv3.ProcessingRequest_RequestBody:
 			resp = &extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_RequestBody{
-					RequestBody: &extprocv3.BodyResponse{},
+					RequestBody: streamedBodyResponse(v.RequestBody),
 				},
 			}
 
@@ -106,7 +106,7 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 		case *extprocv3.ProcessingRequest_ResponseBody:
 			resp = &extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_ResponseBody{
-					ResponseBody: &extprocv3.BodyResponse{},
+					ResponseBody: streamedBodyResponse(v.ResponseBody),
 				},
 			}
 
@@ -127,6 +127,21 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 		if err := srv.Send(resp); err != nil {
 			return fmt.Errorf("failed to send ext_proc response for phase %T: %w", req.Request, err)
 		}
+	}
+}
+
+func streamedBodyResponse(body *extprocv3.HttpBody) *extprocv3.BodyResponse {
+	return &extprocv3.BodyResponse{
+		Response: &extprocv3.CommonResponse{
+			BodyMutation: &extprocv3.BodyMutation{
+				Mutation: &extprocv3.BodyMutation_StreamedResponse{
+					StreamedResponse: &extprocv3.StreamedBodyResponse{
+						Body:        body.GetBody(),
+						EndOfStream: body.GetEndOfStream(),
+					},
+				},
+			},
+		},
 	}
 }
 
@@ -190,8 +205,8 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 	for k, v := range decision.ResponseHeaders {
 		setHeaders = append(setHeaders, &corev3.HeaderValueOption{
 			Header: &corev3.HeaderValue{
-				Key:   k,
-				Value: v,
+				Key:      k,
+				RawValue: []byte(v),
 			},
 			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		})
@@ -202,8 +217,8 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 	if destinationEndpoint != "" {
 		setHeaders = append(setHeaders, &corev3.HeaderValueOption{
 			Header: &corev3.HeaderValue{
-				Key:   DestinationEndpointHeader,
-				Value: destinationEndpoint,
+				Key:      DestinationEndpointHeader,
+				RawValue: []byte(destinationEndpoint),
 			},
 			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		})

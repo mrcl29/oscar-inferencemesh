@@ -95,8 +95,11 @@ func TestHandleRequestHeadersSetsDestinationEndpointAndReadsRawValue(t *testing.
 	foundHeader := map[string]corev3.HeaderValueOption_HeaderAppendAction{}
 	headerValues := map[string]string{}
 	for _, opt := range rh.GetResponse().GetHeaderMutation().GetSetHeaders() {
+		if opt.GetHeader().GetValue() != "" {
+			t.Fatalf("expected HeaderValue.Value to be empty when RawValue is set for %s, got %q", opt.GetHeader().GetKey(), opt.GetHeader().GetValue())
+		}
 		foundHeader[opt.GetHeader().GetKey()] = opt.GetAppendAction()
-		headerValues[opt.GetHeader().GetKey()] = opt.GetHeader().GetValue()
+		headerValues[opt.GetHeader().GetKey()] = string(opt.GetHeader().GetRawValue())
 	}
 
 	if got := headerValues[DestinationEndpointHeader]; got != "10.244.0.11:8000" {
@@ -127,10 +130,10 @@ func TestProcessHandlesAllNegotiatedPhases(t *testing.T) {
 		ctx: context.Background(),
 		reqs: []*extprocv3.ProcessingRequest{
 			{Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{}}},
-			{Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: &extprocv3.HttpBody{Body: []byte(`{"model":"qwen"}`)}}},
+			{Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: &extprocv3.HttpBody{Body: []byte(`{"model":"qwen"}`), EndOfStream: true}}},
 			{Request: &extprocv3.ProcessingRequest_RequestTrailers{RequestTrailers: &extprocv3.HttpTrailers{}}},
 			{Request: &extprocv3.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extprocv3.HttpHeaders{}}},
-			{Request: &extprocv3.ProcessingRequest_ResponseBody{ResponseBody: &extprocv3.HttpBody{}}},
+			{Request: &extprocv3.ProcessingRequest_ResponseBody{ResponseBody: &extprocv3.HttpBody{Body: []byte(`{"id":"chatcmpl-1"}`), EndOfStream: true}}},
 			{Request: &extprocv3.ProcessingRequest_ResponseTrailers{ResponseTrailers: &extprocv3.HttpTrailers{}}},
 		},
 	}
@@ -144,8 +147,9 @@ func TestProcessHandlesAllNegotiatedPhases(t *testing.T) {
 	if _, ok := stream.sent[0].Response.(*extprocv3.ProcessingResponse_RequestHeaders); !ok {
 		t.Errorf("resp[0] = %T, want RequestHeaders", stream.sent[0].Response)
 	}
-	if _, ok := stream.sent[1].Response.(*extprocv3.ProcessingResponse_RequestBody); !ok {
-		t.Errorf("resp[1] = %T, want RequestBody", stream.sent[1].Response)
+	reqBodyStreamed := stream.sent[1].GetRequestBody().GetResponse().GetBodyMutation().GetStreamedResponse()
+	if reqBodyStreamed == nil || string(reqBodyStreamed.GetBody()) != `{"model":"qwen"}` || !reqBodyStreamed.GetEndOfStream() {
+		t.Errorf("resp[1] streamed response = %+v, want echoed request body with EndOfStream=true", stream.sent[1].GetRequestBody())
 	}
 	if _, ok := stream.sent[2].Response.(*extprocv3.ProcessingResponse_RequestTrailers); !ok {
 		t.Errorf("resp[2] = %T, want RequestTrailers", stream.sent[2].Response)
@@ -153,8 +157,9 @@ func TestProcessHandlesAllNegotiatedPhases(t *testing.T) {
 	if _, ok := stream.sent[3].Response.(*extprocv3.ProcessingResponse_ResponseHeaders); !ok {
 		t.Errorf("resp[3] = %T, want ResponseHeaders", stream.sent[3].Response)
 	}
-	if _, ok := stream.sent[4].Response.(*extprocv3.ProcessingResponse_ResponseBody); !ok {
-		t.Errorf("resp[4] = %T, want ResponseBody", stream.sent[4].Response)
+	respBodyStreamed := stream.sent[4].GetResponseBody().GetResponse().GetBodyMutation().GetStreamedResponse()
+	if respBodyStreamed == nil || string(respBodyStreamed.GetBody()) != `{"id":"chatcmpl-1"}` || !respBodyStreamed.GetEndOfStream() {
+		t.Errorf("resp[4] streamed response = %+v, want echoed response body with EndOfStream=true", stream.sent[4].GetResponseBody())
 	}
 	if _, ok := stream.sent[5].Response.(*extprocv3.ProcessingResponse_ResponseTrailers); !ok {
 		t.Errorf("resp[5] = %T, want ResponseTrailers", stream.sent[5].Response)
@@ -219,7 +224,7 @@ func TestStartGrpcServerServesTLSForInferencePool(t *testing.T) {
 	got := ""
 	for _, h := range resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
 		if h.GetHeader().GetKey() == DestinationEndpointHeader {
-			got = h.GetHeader().GetValue()
+			got = string(h.GetHeader().GetRawValue())
 		}
 	}
 	if got != "10.244.0.62:8000" {
