@@ -4,6 +4,7 @@ package k8s
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -17,12 +18,16 @@ import (
 	"github.com/grycap/oscar-inferencemesh/src/internal/domain"
 )
 
-const serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+const (
+	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
+	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+)
 
 // EndpointDiscoveryAdapter discovers ready vLLM worker pods in the Kubernetes cluster.
 type EndpointDiscoveryAdapter struct {
 	settings       config.Settings
 	readToken      func() ([]byte, error)
+	readCACert     func() ([]byte, error)
 	inClusterFetch func(ctx context.Context, url, token string) ([]byte, error)
 	kubectlFetch   func(ctx context.Context, namespace string) ([]byte, error)
 }
@@ -33,6 +38,9 @@ func NewEndpointDiscoveryAdapter(settings config.Settings) *EndpointDiscoveryAda
 		settings: settings,
 		readToken: func() ([]byte, error) {
 			return os.ReadFile(serviceAccountTokenPath)
+		},
+		readCACert: func() ([]byte, error) {
+			return os.ReadFile(serviceAccountCAPath)
 		},
 	}
 	adapter.inClusterFetch = adapter.defaultInClusterFetch
@@ -93,10 +101,36 @@ func (a *EndpointDiscoveryAdapter) ListEndpoints(
 	return a.parsePodsJSON(data, targetModel)
 }
 
+func buildInClusterTLSConfig(caPEM []byte) (*tls.Config, error) {
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(caPEM) {
+		return nil, fmt.Errorf("failed to parse kubernetes service-account CA certificate")
+	}
+	return &tls.Config{
+		RootCAs:    pool,
+		MinVersion: tls.VersionTLS12,
+	}, nil
+}
+
 func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 	ctx context.Context,
 	url, token string,
 ) ([]byte, error) {
+	readCA := a.readCACert
+	if readCA == nil {
+		readCA = func() ([]byte, error) {
+			return os.ReadFile(serviceAccountCAPath)
+		}
+	}
+	caBytes, err := readCA()
+	if err != nil {
+		return nil, fmt.Errorf("read kubernetes service-account CA: %w", err)
+	}
+	tlsCfg, err := buildInClusterTLSConfig(caBytes)
+	if err != nil {
+		return nil, err
+	}
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
@@ -104,8 +138,7 @@ func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 	req.Header.Set("Authorization", "Bearer "+token)
 
 	tr := &http.Transport{
-		// TODO(RB-01): Trust the mounted service-account CA and verify the API server certificate instead of bypassing TLS verification.
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, // Cluster internal CA
+		TLSClientConfig: tlsCfg,
 	}
 	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
 
@@ -116,6 +149,7 @@ func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 		return nil, fmt.Errorf("kubernetes API returned HTTP %d", resp.StatusCode)
 	}
 

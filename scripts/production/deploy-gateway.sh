@@ -51,6 +51,12 @@ if ! command -v kubectl &> /dev/null; then
     exit 1
 fi
 
+HELM_EXTRA_ARGS=()
+HELM_VERSION_RAW=$(helm version --short 2> /dev/null || true)
+if [[ "$HELM_VERSION_RAW" =~ ^v([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 4 )); then
+    HELM_EXTRA_ARGS+=(--force-conflicts)
+fi
+
 REQUIRED_AIGW_CRDS=(
     "aigatewayroutes.aigateway.envoyproxy.io"
     "aiservicebackends.aigateway.envoyproxy.io"
@@ -158,7 +164,7 @@ helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
     --version "$ENVOY_GATEWAY_VERSION" \
     --namespace envoy-gateway-system \
     --create-namespace \
-    --force-conflicts \
+    ${HELM_EXTRA_ARGS[@]+"${HELM_EXTRA_ARGS[@]}"} \
     -f - << 'EOF'
 config:
   envoyGateway:
@@ -211,7 +217,7 @@ helm upgrade -i aieg-crd oci://docker.io/envoyproxy/ai-gateway-crds-helm \
     --version "$AI_GATEWAY_VERSION" \
     --namespace envoy-ai-gateway-system \
     --create-namespace \
-    --force-conflicts
+    ${HELM_EXTRA_ARGS[@]+"${HELM_EXTRA_ARGS[@]}"}
 
 log_info "Verifying Envoy AI Gateway CRDs are Established..."
 kubectl wait --for=condition=Established \
@@ -225,7 +231,7 @@ helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm \
     --version "$AI_GATEWAY_VERSION" \
     --namespace envoy-ai-gateway-system \
     --create-namespace \
-    --force-conflicts
+    ${HELM_EXTRA_ARGS[@]+"${HELM_EXTRA_ARGS[@]}"}
 
 log_info "Waiting for Envoy AI Gateway controller rollout..."
 kubectl -n envoy-ai-gateway-system wait --for=condition=Available deployment/ai-gateway-controller --timeout=180s

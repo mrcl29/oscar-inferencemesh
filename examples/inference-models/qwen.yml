@@ -2,7 +2,10 @@ functions:
   oscar:
     - local:
         name: qwen2-5-05b-instruct
+        image: ghcr.io/grycap/kserve-vllm-openai-cpu:v0.22.1
         script: script.sh
+        cpu: "2.0"
+        memory: 5.5Gi
         kserve:
           type: llm_inference
           llm_inference:

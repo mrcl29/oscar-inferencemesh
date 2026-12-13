@@ -1,3 +1,5 @@
+# Legacy fallback only: primary ext_proc attachment is owned by InferencePool.spec.endpointPickerRef.
+# Retained for non-InferencePool Envoy Gateway setups and compatibility testing.
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyExtensionPolicy
 metadata:

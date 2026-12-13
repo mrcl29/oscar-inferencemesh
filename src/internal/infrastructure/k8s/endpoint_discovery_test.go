@@ -2,9 +2,20 @@ package k8s
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
 	"errors"
+	"math/big"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
 )
@@ -211,5 +222,136 @@ func TestListEndpoints_InvalidJSONReturnsError(t *testing.T) {
 
 	if _, err := adapter.ListEndpoints(context.Background(), ""); err == nil {
 		t.Fatal("expected JSON unmarshal error")
+	}
+}
+
+func generateSelfSignedCAPEM(t *testing.T, commonName string) []byte {
+	t.Helper()
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate ecdsa key: %v", err)
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		t.Fatalf("generate serial: %v", err)
+	}
+	now := time.Now().UTC()
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: commonName},
+		NotBefore:             now.Add(-1 * time.Hour),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &priv.PublicKey, priv)
+	if err != nil {
+		t.Fatalf("create certificate: %v", err)
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func TestDefaultInClusterFetch_TLSVerification(t *testing.T) {
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sa-token" {
+			http.Error(w, "missing bearer token", http.StatusUnauthorized)
+			return
+		}
+		if r.URL.Path == "/forbidden" {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	defer srv.Close()
+
+	srvCert := srv.Certificate()
+	if srvCert == nil {
+		t.Fatal("expected TLS server certificate")
+	}
+	trustedCAPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srvCert.Raw})
+	untrustedCAPEM := generateSelfSignedCAPEM(t, "untrusted-ca")
+
+	tests := []struct {
+		name        string
+		path        string
+		readCA      func() ([]byte, error)
+		wantErr     bool
+		errContains string
+		wantBody    string
+	}{
+		{
+			name: "trusted_ca_succeeds",
+			path: "/api/v1/namespaces/oscar-svc/pods",
+			readCA: func() ([]byte, error) {
+				return trustedCAPEM, nil
+			},
+			wantBody: `{"items":[]}`,
+		},
+		{
+			name: "untrusted_ca_rejected",
+			path: "/api/v1/namespaces/oscar-svc/pods",
+			readCA: func() ([]byte, error) {
+				return untrustedCAPEM, nil
+			},
+			wantErr: true,
+		},
+		{
+			name: "missing_ca_returns_error",
+			path: "/api/v1/namespaces/oscar-svc/pods",
+			readCA: func() ([]byte, error) {
+				return nil, os.ErrNotExist
+			},
+			wantErr:     true,
+			errContains: "read kubernetes service-account CA",
+		},
+		{
+			name: "invalid_pem_returns_error",
+			path: "/api/v1/namespaces/oscar-svc/pods",
+			readCA: func() ([]byte, error) {
+				return []byte("not-a-valid-pem"), nil
+			},
+			wantErr:     true,
+			errContains: "parse kubernetes service-account CA",
+		},
+		{
+			name: "non_ok_status_returns_error",
+			path: "/forbidden",
+			readCA: func() ([]byte, error) {
+				return trustedCAPEM, nil
+			},
+			wantErr:     true,
+			errContains: "HTTP 403",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			adapter := NewEndpointDiscoveryAdapter(config.Settings{
+				Namespace:          "oscar-svc",
+				ModelName:          "qwen2-5-05b-instruct",
+				DefaultBackendPort: 8000,
+			})
+			adapter.readCACert = tt.readCA
+
+			got, err := adapter.defaultInClusterFetch(context.Background(), srv.URL+tt.path, "sa-token")
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected error, got body %q", string(got))
+				}
+				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
+					t.Fatalf("expected error containing %q, got %v", tt.errContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if string(got) != tt.wantBody {
+				t.Fatalf("got body %q, want %q", string(got), tt.wantBody)
+			}
+		})
 	}
 }

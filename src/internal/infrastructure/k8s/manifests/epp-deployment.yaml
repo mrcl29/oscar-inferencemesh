@@ -99,6 +99,20 @@ spec:
               value: "9091"
             - name: EPP_GRPC_PORT
               value: "9002"
+            - name: EPP_ROUTING_MODE
+              value: "${EPP_ROUTING_MODE}"
+            - name: EPP_METRICS_TIMEOUT_SEC
+              value: "${EPP_METRICS_TIMEOUT_SEC}"
+            - name: EPP_METRICS_MAX_AGE_SEC
+              value: "${EPP_METRICS_MAX_AGE_SEC}"
+            - name: EPP_KV_CACHE_THRESHOLD
+              value: "${EPP_KV_CACHE_THRESHOLD}"
+            - name: EPP_QUEUE_THRESHOLD
+              value: "${EPP_QUEUE_THRESHOLD}"
+            - name: EPP_MIN_REPLICAS
+              value: "${EPP_MIN_REPLICAS}"
+            - name: EPP_MAX_REPLICAS
+              value: "${EPP_MAX_REPLICAS}"
             - name: EPP_WORKER_WAIT_TIMEOUT_SEC
               value: "${EPP_WORKER_WAIT_TIMEOUT_SEC}"
             - name: OSCAR_ENDPOINT

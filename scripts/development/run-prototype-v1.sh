@@ -103,6 +103,9 @@ export GATEWAY_PORT="${GATEWAY_PORT:-8080}"
 
 export TARGET_BACKEND_HOST="${SERVICE_NAME}-kserve-workload-svc.${NAMESPACE}.svc.cluster.local"
 export TARGET_BACKEND_PORT="${TARGET_BACKEND_PORT:-8000}"
+export INFERENCE_POOL_NAME="${INFERENCE_POOL_NAME:-${SERVICE_NAME}-pool}"
+export EPP_SERVICE_NAME="${EPP_SERVICE_NAME:-oscar-inferencemesh-epp}"
+export EPP_GRPC_PORT="${EPP_GRPC_PORT:-9002}"
 export BACKEND_NAME="${SERVICE_NAME}-eg-backend"
 export AI_SERVICE_BACKEND_NAME="${SERVICE_NAME}-backend"
 export ROUTE_NAME="${SERVICE_NAME}-ai-route"
@@ -120,9 +123,10 @@ log_info "  - Storage URI:      $MODEL_STORAGE_URI"
 if [ "$CLEAN_MODE" = true ]; then
     log_step "Teardown Mode (--clean): Cleaning up resources for model '$MODEL_NAME'"
 
-    # 1. Delete AI Gateway Route and Backends (stops incoming traffic)
-    log_info "1. Deleting AI Gateway Route and Backends..."
+    # 1. Delete AI Gateway Route, InferencePool, and legacy Backends (stops incoming traffic)
+    log_info "1. Deleting AI Gateway Route, InferencePool, and legacy Backends..."
     kubectl delete aigatewayroute "$ROUTE_NAME" -n "$NAMESPACE" --ignore-not-found=true
+    kubectl delete inferencepool "$INFERENCE_POOL_NAME" -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete aiservicebackend "$AI_SERVICE_BACKEND_NAME" -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete backend "$BACKEND_NAME" -n "$NAMESPACE" --ignore-not-found=true
 
@@ -215,7 +219,7 @@ log_step "4. Dynamically wiring Envoy AI Gateway Route ($ROUTE_YAML)"
 envsubst < "$ROUTE_YAML" | kubectl apply -f -
 
 log_info "Checking InferencePool and Route status..."
-kubectl -n "$NAMESPACE" get inferencepool "${SERVICE_NAME}-inference-pool" || true
+kubectl -n "$NAMESPACE" get inferencepool "$INFERENCE_POOL_NAME" || true
 kubectl -n "$NAMESPACE" get aigatewayroute "$ROUTE_NAME" || true
 
 # 8. Verify Envoy AI Gateway Endpoint

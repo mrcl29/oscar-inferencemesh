@@ -150,8 +150,68 @@ func TestDeployEPP_ApplyEmbeddedManifest(t *testing.T) {
 	if !strings.Contains(manifestStr, "image: custom-epp:v1") {
 		t.Fatalf("expected rendered image 'custom-epp:v1', got:\n%s", manifestStr[:200])
 	}
+	for _, want := range []string{
+		`name: EPP_ROUTING_MODE`,
+		`value: "composite_score"`,
+		`value: "0.8"`,
+		`value: "5"`,
+		`value: "1"`,
+		`value: "4"`,
+	} {
+		if !strings.Contains(manifestStr, want) {
+			t.Fatalf("expected default env var snippet %q in rendered EPP manifest", want)
+		}
+	}
 	if !rolloutChecked {
 		t.Fatal("expected rollout status check to be performed")
+	}
+}
+
+func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
+	var appliedStdin []byte
+	deployer := &DefaultKubeDeployer{
+		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+			cmdStr := name + " " + strings.Join(args, " ")
+			if strings.Contains(cmdStr, "wait --for=condition=Available") {
+				return nil, context.DeadlineExceeded
+			}
+			if strings.Contains(cmdStr, "apply -f -") {
+				appliedStdin = stdin
+			}
+			return []byte("ok"), nil
+		},
+	}
+
+	err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
+		Namespace:         "oscar-svc",
+		ModelName:         "qwen2-5-05b-instruct",
+		EPPImage:          "epp:v2",
+		RoutingMode:       "least_kv_cache",
+		MetricsTimeoutSec: "2.5",
+		MetricsMaxAgeSec:  "15",
+		KVCacheThreshold:  "0.7",
+		QueueThreshold:    "3",
+		MinReplicas:       "0",
+		MaxReplicas:       "8",
+		WorkerWaitTimeout: "45",
+	})
+	if err != nil {
+		t.Fatalf("DeployEPP failed: %v", err)
+	}
+	manifestStr := string(appliedStdin)
+	for _, want := range []string{
+		`value: "least_kv_cache"`,
+		`value: "2.5"`,
+		`value: "15"`,
+		`value: "0.7"`,
+		`value: "3"`,
+		`value: "0"`,
+		`value: "8"`,
+		`value: "45"`,
+	} {
+		if !strings.Contains(manifestStr, want) {
+			t.Fatalf("expected explicit env var value %q in rendered EPP manifest:\n%s", want, manifestStr)
+		}
 	}
 }
 
@@ -477,5 +537,92 @@ func TestConnectModelRoute_MissingCRDHint(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "oscar-im init --force") {
 		t.Fatalf("expected actionable recovery hint in error, got: %v", err)
+	}
+}
+
+func TestHelmSupportsForceConflicts(t *testing.T) {
+	tests := []struct {
+		name  string
+		input string
+		want  bool
+	}{
+		{name: "helm v3.22.1", input: "v3.22.1+gd6c1a0e", want: false},
+		{name: "helm v3.8.0", input: "v3.8.0", want: false},
+		{name: "helm v4.0.0 with newline", input: "v4.0.0+g123456\n", want: true},
+		{name: "helm v4.1.0-rc.1", input: "v4.1.0-rc.1", want: true},
+		{name: "helm v5.0.0", input: "v5.0.0", want: true},
+		{name: "empty output", input: "", want: false},
+		{name: "non-version output", input: "unknown", want: false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := helmSupportsForceConflicts(tt.input); got != tt.want {
+				t.Fatalf("helmSupportsForceConflicts(%q) = %v, want %v", tt.input, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDeployGateway_ForceConflictsByHelmVersion(t *testing.T) {
+	tests := []struct {
+		name               string
+		helmVersionOut     string
+		helmVersionErr     error
+		wantForceConflicts bool
+	}{
+		{
+			name:               "helm v3 omits --force-conflicts",
+			helmVersionOut:     "v3.22.1+gd6c1a0e\n",
+			wantForceConflicts: false,
+		},
+		{
+			name:               "helm v4 includes --force-conflicts",
+			helmVersionOut:     "v4.0.0+gabcdef\n",
+			wantForceConflicts: true,
+		},
+		{
+			name:               "helm version error falls back without --force-conflicts",
+			helmVersionErr:     context.DeadlineExceeded,
+			wantForceConflicts: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var helmUpgradeCmds []string
+			deployer := &DefaultKubeDeployer{
+				CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+					cmdStr := name + " " + strings.Join(args, " ")
+					if cmdStr == "helm version --short" {
+						return []byte(tt.helmVersionOut), tt.helmVersionErr
+					}
+					if strings.HasPrefix(cmdStr, "helm upgrade -i ") {
+						helmUpgradeCmds = append(helmUpgradeCmds, cmdStr)
+					}
+					return []byte("ok"), nil
+				},
+				EnvoyGatewayVersion: "1.9.3",
+				AIGatewayVersion:    "1.2.0",
+			}
+
+			if err := deployer.DeployGateway(context.Background(), true); err != nil {
+				t.Fatalf("DeployGateway failed: %v", err)
+			}
+
+			if len(helmUpgradeCmds) != 3 {
+				t.Fatalf("expected 3 helm upgrade calls, got %d: %v", len(helmUpgradeCmds), helmUpgradeCmds)
+			}
+
+			for _, cmd := range helmUpgradeCmds {
+				hasFlag := strings.Contains(cmd, "--force-conflicts")
+				if hasFlag != tt.wantForceConflicts {
+					t.Fatalf("cmd %q has --force-conflicts=%v, want %v", cmd, hasFlag, tt.wantForceConflicts)
+				}
+			}
+			if !strings.HasSuffix(helmUpgradeCmds[0], " -f -") {
+				t.Fatalf("expected eg helm upgrade to end with ' -f -', got %q", helmUpgradeCmds[0])
+			}
+		})
 	}
 }

@@ -17,7 +17,7 @@ const (
 	EnvoyExtensionPolicyFilename = "envoy-extension-policy.yaml"
 	// EnvoyGatewayFilename is the embedded filename for the EnvoyProxy, GatewayClass, and Gateway resources.
 	EnvoyGatewayFilename = "envoy-ai-gateway.yaml"
-	// AIGatewayRouteFilename is the embedded filename for Backend, AIServiceBackend, and AIGatewayRoute.
+	// AIGatewayRouteFilename is the embedded filename for InferencePool and AIGatewayRoute.
 	AIGatewayRouteFilename = "aigateway-route.yaml"
 )
 
@@ -52,7 +52,7 @@ func GetEnvoyGatewayManifest(diskOverridePath string) ([]byte, error) {
 	return GetManifest(EnvoyGatewayFilename, diskOverridePath)
 }
 
-// GetAIGatewayRouteManifest returns the AIGatewayRoute/Backend manifest, prioritizing disk if present.
+// GetAIGatewayRouteManifest returns the InferencePool and AIGatewayRoute manifest, prioritizing disk if present.
 func GetAIGatewayRouteManifest(diskOverridePath string) ([]byte, error) {
 	return GetManifest(AIGatewayRouteFilename, diskOverridePath)
 }

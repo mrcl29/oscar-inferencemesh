@@ -20,6 +20,13 @@ type EPPDeployOptions struct {
 	OscarEndpoint     string
 	OscarClusterID    string
 	OscarVerifySSL    string
+	RoutingMode       string
+	MetricsTimeoutSec string
+	MetricsMaxAgeSec  string
+	KVCacheThreshold  string
+	QueueThreshold    string
+	MinReplicas       string
+	MaxReplicas       string
 	WorkerWaitTimeout string
 	DiskManifestPath  string
 	Force             bool
@@ -142,6 +149,26 @@ const envoyGatewayHelmValues = `config:
           port: 1063
 `
 
+// helmSupportsForceConflicts returns true when `helm version --short` reports Helm v4 or newer.
+func helmSupportsForceConflicts(versionOutput string) bool {
+	v := strings.TrimSpace(versionOutput)
+	v = strings.TrimPrefix(v, "v")
+	majorStr, _, found := strings.Cut(v, ".")
+	if !found || majorStr == "" {
+		return false
+	}
+	major, err := strconv.Atoi(majorStr)
+	return err == nil && major >= 4
+}
+
+func (d *DefaultKubeDeployer) helmExtraUpgradeArgs(ctx context.Context) []string {
+	out, err := d.CommandRunner(ctx, nil, "helm", "version", "--short")
+	if err == nil && helmSupportsForceConflicts(string(out)) {
+		return []string{"--force-conflicts"}
+	}
+	return nil
+}
+
 // DeployGateway provisions Envoy Gateway and Envoy AI Gateway via Helm charts with idempotency.
 func (d *DefaultKubeDeployer) DeployGateway(ctx context.Context, force bool) error {
 	// Verify helm exists
@@ -162,13 +189,18 @@ func (d *DefaultKubeDeployer) DeployGateway(ctx context.Context, force bool) err
 		}
 	}
 
+	extraArgs := d.helmExtraUpgradeArgs(ctx)
+
 	// 1. Deploy Envoy Gateway (with Backend API + AI Gateway extensionManager + InferencePool v1)
-	out, err := d.CommandRunner(ctx, []byte(envoyGatewayHelmValues), "helm", "upgrade", "-i", "eg", "oci://docker.io/envoyproxy/gateway-helm",
+	egArgs := []string{
+		"upgrade", "-i", "eg", "oci://docker.io/envoyproxy/gateway-helm",
 		"--version", d.EnvoyGatewayVersion,
 		"--namespace", "envoy-gateway-system",
 		"--create-namespace",
-		"--force-conflicts",
-		"-f", "-")
+	}
+	egArgs = append(egArgs, extraArgs...)
+	egArgs = append(egArgs, "-f", "-")
+	out, err := d.CommandRunner(ctx, []byte(envoyGatewayHelmValues), "helm", egArgs...)
 	if err != nil {
 		return fmt.Errorf("failed to deploy Envoy Gateway helm release: %w (%s)", err, string(out))
 	}
@@ -183,11 +215,14 @@ func (d *DefaultKubeDeployer) DeployGateway(ctx context.Context, force bool) err
 	// 2. Deploy Envoy AI Gateway CRDs (wait for any terminating CRDs so Helm SSA never patches a deleting object)
 	d.waitForTerminatingCRDs(ctx, requiredAIGatewayCRDs)
 
-	out, err = d.CommandRunner(ctx, nil, "helm", "upgrade", "-i", "aieg-crd", "oci://docker.io/envoyproxy/ai-gateway-crds-helm",
+	crdArgs := []string{
+		"upgrade", "-i", "aieg-crd", "oci://docker.io/envoyproxy/ai-gateway-crds-helm",
 		"--version", d.AIGatewayVersion,
 		"--namespace", "envoy-ai-gateway-system",
 		"--create-namespace",
-		"--force-conflicts")
+	}
+	crdArgs = append(crdArgs, extraArgs...)
+	out, err = d.CommandRunner(ctx, nil, "helm", crdArgs...)
 	if err != nil {
 		return fmt.Errorf("failed to deploy Envoy AI Gateway CRDs: %w (%s)", err, string(out))
 	}
@@ -197,11 +232,14 @@ func (d *DefaultKubeDeployer) DeployGateway(ctx context.Context, force bool) err
 	}
 
 	// 3. Deploy Envoy AI Gateway Controller
-	out, err = d.CommandRunner(ctx, nil, "helm", "upgrade", "-i", "aieg", "oci://docker.io/envoyproxy/ai-gateway-helm",
+	aiegArgs := []string{
+		"upgrade", "-i", "aieg", "oci://docker.io/envoyproxy/ai-gateway-helm",
 		"--version", d.AIGatewayVersion,
 		"--namespace", "envoy-ai-gateway-system",
 		"--create-namespace",
-		"--force-conflicts")
+	}
+	aiegArgs = append(aiegArgs, extraArgs...)
+	out, err = d.CommandRunner(ctx, nil, "helm", aiegArgs...)
 	if err != nil {
 		return fmt.Errorf("failed to deploy Envoy AI Gateway Controller: %w (%s)", err, string(out))
 	}
@@ -290,7 +328,7 @@ func (d *DefaultKubeDeployer) RemoveGatewayDataPlane(ctx context.Context, opts G
 	return nil
 }
 
-// ConnectModelRoute creates or updates Backend, AIServiceBackend, and AIGatewayRoute for a model.
+// ConnectModelRoute creates or updates InferencePool and AIGatewayRoute for a model.
 func (d *DefaultKubeDeployer) ConnectModelRoute(ctx context.Context, opts ModelRouteOptions) error {
 	norm := normalizeModelRouteOpts(opts)
 	if norm.ModelName == "" {
@@ -420,6 +458,35 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		return fmt.Errorf("failed to load EPP deployment manifest: %w", err)
 	}
 
+	routingMode := opts.RoutingMode
+	if routingMode == "" {
+		routingMode = "composite_score"
+	}
+	metricsTimeoutSec := opts.MetricsTimeoutSec
+	if metricsTimeoutSec == "" {
+		metricsTimeoutSec = "1.5"
+	}
+	metricsMaxAgeSec := opts.MetricsMaxAgeSec
+	if metricsMaxAgeSec == "" {
+		metricsMaxAgeSec = "10"
+	}
+	kvCacheThreshold := opts.KVCacheThreshold
+	if kvCacheThreshold == "" {
+		kvCacheThreshold = "0.8"
+	}
+	queueThreshold := opts.QueueThreshold
+	if queueThreshold == "" {
+		queueThreshold = "5"
+	}
+	minReplicas := opts.MinReplicas
+	if minReplicas == "" {
+		minReplicas = "1"
+	}
+	maxReplicas := opts.MaxReplicas
+	if maxReplicas == "" {
+		maxReplicas = "4"
+	}
+
 	vars := map[string]string{
 		"NAMESPACE":                   ns,
 		"MODEL_NAME":                  opts.ModelName,
@@ -427,6 +494,13 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		"OSCAR_ENDPOINT":              opts.OscarEndpoint,
 		"OSCAR_CLUSTER_ID":            opts.OscarClusterID,
 		"OSCAR_VERIFY_SSL":            opts.OscarVerifySSL,
+		"EPP_ROUTING_MODE":            routingMode,
+		"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
+		"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
+		"EPP_KV_CACHE_THRESHOLD":      kvCacheThreshold,
+		"EPP_QUEUE_THRESHOLD":         queueThreshold,
+		"EPP_MIN_REPLICAS":            minReplicas,
+		"EPP_MAX_REPLICAS":            maxReplicas,
 		"EPP_WORKER_WAIT_TIMEOUT_SEC": opts.WorkerWaitTimeout,
 	}
 	rendered := manifests.RenderManifest(rawYAML, vars)
