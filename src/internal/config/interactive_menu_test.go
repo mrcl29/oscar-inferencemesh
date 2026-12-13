@@ -58,14 +58,10 @@ func TestRunConfigCommandSubcommands(t *testing.T) {
 		t.Fatalf("expected model llama-3-8b, got %s", reloaded.Defaults.Model)
 	}
 
-	// 5. Set docker mode
+	// 5. Reject removed docker key
 	buf.Reset()
-	if err := RunConfigCommand([]string{"set", "docker", "true"}, nil, &buf); err != nil {
-		t.Fatalf("set docker failed: %v", err)
-	}
-	reloaded, _ = LoadOrCreateFileConfig(configPath)
-	if !reloaded.Defaults.Docker {
-		t.Fatalf("expected docker true, got %t", reloaded.Defaults.Docker)
+	if err := RunConfigCommand([]string{"set", "docker", "true"}, nil, &buf); err == nil {
+		t.Fatal("expected unsupported config key error for docker")
 	}
 
 	// 6. Use cluster

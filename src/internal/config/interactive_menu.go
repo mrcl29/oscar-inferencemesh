@@ -5,6 +5,7 @@ import (
 	"bufio"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -145,7 +146,7 @@ func printConfigHelp(out io.Writer) {
 	fmt.Fprintln(out, "  path                  Show path to active configuration file")
 	fmt.Fprintln(out, "  use <cluster-name>    Switch the active OSCAR cluster")
 	fmt.Fprintln(out, "  import [path]         Import clusters from ~/.oscar-cli/config.yaml")
-	fmt.Fprintln(out, "  set <key> <value>     Update a default property (model, namespace, http_port, grpc_port, worker_wait_timeout_sec, docker)")
+	fmt.Fprintln(out, "  set <key> <value>     Update a default property (model, namespace, http_port, grpc_port, worker_wait_timeout_sec, routing_mode, metrics_scrape_timeout_sec, metrics_max_age_sec, kv_cache_upscale_threshold, waiting_queue_upscale_threshold, min_replicas, max_replicas)")
 }
 
 // PrintConfig outputs the configuration in formatted YAML.
@@ -161,19 +162,25 @@ func PrintConfig(cfg *FileConfig, out io.Writer) error {
 func setConfigKey(cfg *FileConfig, path, key, val string, out io.Writer) error {
 	switch strings.ToLower(key) {
 	case "model":
+		if strings.TrimSpace(val) == "" {
+			return fmt.Errorf("invalid model: must not be empty")
+		}
 		cfg.Defaults.Model = val
 	case "namespace":
+		if strings.TrimSpace(val) == "" {
+			return fmt.Errorf("invalid namespace: must not be empty")
+		}
 		cfg.Defaults.Namespace = val
 	case "http_port":
 		p, err := strconv.Atoi(val)
-		if err != nil {
-			return fmt.Errorf("invalid port: %s", val)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid port: %s (must be in 1..65535)", val)
 		}
 		cfg.Defaults.HTTPPort = p
 	case "grpc_port":
 		p, err := strconv.Atoi(val)
-		if err != nil {
-			return fmt.Errorf("invalid port: %s", val)
+		if err != nil || p < 1 || p > 65535 {
+			return fmt.Errorf("invalid port: %s (must be in 1..65535)", val)
 		}
 		cfg.Defaults.GRPCPort = p
 	case "worker_wait_timeout_sec":
@@ -182,10 +189,49 @@ func setConfigKey(cfg *FileConfig, path, key, val string, out io.Writer) error {
 			return fmt.Errorf("invalid worker wait timeout: %s (must be greater than zero)", val)
 		}
 		cfg.Defaults.WorkerWaitTimeout = p
-	case "docker":
-		cfg.Defaults.Docker = val == "true" || val == "1"
+	case "routing_mode":
+		if !IsValidRoutingMode(val) {
+			return fmt.Errorf("invalid routing_mode: %s (want pass_through, composite_score, least_kv_cache, or least_queue_depth)", val)
+		}
+		cfg.Defaults.RoutingMode = val
+	case "metrics_scrape_timeout_sec":
+		v, err := strconv.ParseFloat(val, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return fmt.Errorf("invalid metrics_scrape_timeout_sec: %s (must be finite and > 0)", val)
+		}
+		cfg.Defaults.MetricsScrapeTimeoutSec = v
+	case "metrics_max_age_sec":
+		v, err := strconv.ParseFloat(val, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return fmt.Errorf("invalid metrics_max_age_sec: %s (must be finite and > 0)", val)
+		}
+		cfg.Defaults.MetricsMaxAgeSec = v
+	case "kv_cache_upscale_threshold":
+		v, err := strconv.ParseFloat(val, 64)
+		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1.0 {
+			return fmt.Errorf("invalid kv_cache_upscale_threshold: %s (must be finite in (0, 1])", val)
+		}
+		cfg.Defaults.KVCacheUpscaleThreshold = v
+	case "waiting_queue_upscale_threshold":
+		v, err := strconv.Atoi(val)
+		if err != nil || v < 0 {
+			return fmt.Errorf("invalid waiting_queue_upscale_threshold: %s (must be >= 0)", val)
+		}
+		cfg.Defaults.WaitingQueueUpscaleThresh = intPtr(v)
+	case "min_replicas":
+		v, err := strconv.Atoi(val)
+		if err != nil || v < 0 {
+			return fmt.Errorf("invalid min_replicas: %s (must be >= 0)", val)
+		}
+		cfg.Defaults.MinReplicas = intPtr(v)
+	case "max_replicas":
+		v, err := strconv.Atoi(val)
+		if err != nil || v < 0 {
+			return fmt.Errorf("invalid max_replicas: %s (must be >= 0)", val)
+		}
+		cfg.Defaults.MaxReplicas = intPtr(v)
 	default:
-		return fmt.Errorf("unsupported config key '%s'. Supported keys: model, namespace, http_port, grpc_port, worker_wait_timeout_sec, docker", key)
+		return fmt.Errorf("unsupported config key '%s'. Supported keys: model, namespace, http_port, grpc_port, worker_wait_timeout_sec, routing_mode, metrics_scrape_timeout_sec, metrics_max_age_sec, kv_cache_upscale_threshold, waiting_queue_upscale_threshold, min_replicas, max_replicas", key)
 	}
 
 	if err := SaveFileConfig(path, cfg); err != nil {
@@ -298,7 +344,7 @@ func newMenuModel(cfg *FileConfig, path string) *menuModel {
 		"Switch active OSCAR cluster",
 		"Add or edit an OSCAR cluster",
 		"Delete an OSCAR cluster",
-		"Edit runtime defaults (model, namespace, ports, docker)",
+		"Edit runtime defaults (model, namespace, ports)",
 		"Import clusters from ~/.oscar-cli/config.yaml",
 		"View complete configuration (YAML)",
 		"Save configuration to disk",
@@ -700,7 +746,6 @@ func (m *menuModel) refreshDefaultsItems() {
 		fmt.Sprintf("Kubernetes Namespace:  %s", m.cfg.Defaults.Namespace),
 		fmt.Sprintf("HTTP Verification Port: %d", m.cfg.Defaults.HTTPPort),
 		fmt.Sprintf("gRPC ext_proc Port:    %d", m.cfg.Defaults.GRPCPort),
-		fmt.Sprintf("Docker Mode:           %t", m.cfg.Defaults.Docker),
 		"< Back to Main Menu",
 	}
 }
@@ -751,10 +796,6 @@ func (m *menuModel) updateEditDefaults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.fieldInput.Focus()
 			m.state = stateEditDefaultField
 		case 4:
-			m.cfg.Defaults.Docker = !m.cfg.Defaults.Docker
-			m.dirty = true
-			m.refreshDefaultsItems()
-		case 5:
 			m.state = stateMainMenu
 		}
 	case "esc", "q":

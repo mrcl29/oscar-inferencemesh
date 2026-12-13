@@ -30,7 +30,8 @@ OSCAR-IM v` + cliVersion + "\n"
 )
 
 type initOptions struct {
-	docker             bool
+	noBuild            bool
+	eppImage           string
 	skipGateway        bool
 	keepGateway        bool
 	force              bool
@@ -46,13 +47,22 @@ type initOptions struct {
 	workerWaitTimeout  int
 }
 
+type initFlagDefaults struct {
+	oscarEndpoint     string
+	oscarCluster      string
+	modelName         string
+	namespace         string
+	httpPort          int
+	grpcPort          int
+	workerWaitTimeout int
+}
+
 type removeOptions struct {
 	keepGateway   bool
 	skipGateway   bool
 	namespace     string
 	modelName     string
 	gatewayName   string
-	docker        bool
 	force         bool
 	oscarEndpoint string
 	oscarCluster  string
@@ -317,63 +327,80 @@ func handleConfig(args []string) {
 	}
 }
 
+func registerInitFlags(fs *flag.FlagSet, opts *initOptions, d initFlagDefaults) {
+	fs.BoolVar(&opts.noBuild, "no-build", false, "Skip local Docker image build and deploy using an existing EPP image")
+	fs.StringVar(&opts.eppImage, "epp-image", envOrDefault("EPP_IMAGE", "oscar-inferencemesh-epp:latest"), "Container image for the EPP Kubernetes Deployment")
+	fs.BoolVar(&opts.skipGateway, "skip-gateway", false, "Skip Envoy AI Gateway deployment check (default: false)")
+	fs.BoolVar(&opts.keepGateway, "keep-gateway", false, "Alias for --skip-gateway (keep Envoy Gateway intact)")
+	fs.BoolVar(&opts.force, "force", false, "Force rebuild and redeployment even if components are already running and available")
+	fs.StringVar(&opts.oscarEndpoint, "oscar-endpoint", envOrDefault("OSCAR_ENDPOINT", d.oscarEndpoint), "OSCAR REST endpoint URL")
+	fs.StringVar(&opts.oscarCluster, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", d.oscarCluster), "OSCAR cluster ID in configuration")
+	fs.StringVar(&opts.modelName, "model", envOrDefault("EPP_MODEL_NAME", d.modelName), "Target LLM model name registered in OSCAR")
+	fs.StringVar(&opts.namespace, "namespace", envOrDefault("EPP_NAMESPACE", d.namespace), "Target Kubernetes namespace")
+	fs.StringVar(&opts.gatewayName, "gateway", "envoy-ai-gateway", "Envoy Gateway resource name")
+	fs.IntVar(&opts.gatewayPort, "gateway-port", 8080, "Envoy Gateway HTTP ingress port")
+	fs.StringVar(&opts.gatewayServiceType, "gateway-service-type", envOrDefault("GATEWAY_SERVICE_TYPE", "NodePort"), "Envoy proxy Service type (NodePort or LoadBalancer)")
+	fs.IntVar(&opts.httpPort, "http-port", d.httpPort, "EPP HTTP verification server port")
+	fs.IntVar(&opts.grpcPort, "grpc-port", d.grpcPort, "EPP gRPC ext_proc server port")
+	fs.IntVar(&opts.workerWaitTimeout, "worker-wait-timeout", d.workerWaitTimeout, "Maximum seconds to wait for a ready worker (default: 30)")
+}
+
 func handleInit(args []string, isRestart bool) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 
 	fileCfg, _ := config.LoadOrCreateFileConfig("")
-	defaultEndpoint := "https://localhost.direct"
-	defaultCluster := "local"
-	defaultModel := "qwen2-5-05b-instruct"
-	defaultNamespace := "oscar-svc"
-	defaultHTTPPort := 9091
-	defaultGRPCPort := 9002
-	defaultWorkerWaitTimeout := 30
-	defaultDocker := false
+	defaults := initFlagDefaults{
+		oscarEndpoint:     "https://localhost.direct",
+		oscarCluster:      "local",
+		modelName:         "qwen2-5-05b-instruct",
+		namespace:         "oscar-svc",
+		httpPort:          9091,
+		grpcPort:          9002,
+		workerWaitTimeout: 30,
+	}
 
 	if fileCfg != nil {
 		if fileCfg.Defaults.Model != "" {
-			defaultModel = fileCfg.Defaults.Model
+			defaults.modelName = fileCfg.Defaults.Model
 		}
 		if fileCfg.Defaults.Namespace != "" {
-			defaultNamespace = fileCfg.Defaults.Namespace
+			defaults.namespace = fileCfg.Defaults.Namespace
 		}
 		if fileCfg.Defaults.HTTPPort > 0 {
-			defaultHTTPPort = fileCfg.Defaults.HTTPPort
+			defaults.httpPort = fileCfg.Defaults.HTTPPort
 		}
 		if fileCfg.Defaults.GRPCPort > 0 {
-			defaultGRPCPort = fileCfg.Defaults.GRPCPort
+			defaults.grpcPort = fileCfg.Defaults.GRPCPort
 		}
 		if fileCfg.Defaults.WorkerWaitTimeout > 0 {
-			defaultWorkerWaitTimeout = fileCfg.Defaults.WorkerWaitTimeout
+			defaults.workerWaitTimeout = fileCfg.Defaults.WorkerWaitTimeout
 		}
-		defaultDocker = fileCfg.Defaults.Docker
 		if clusterName, cl, ok := fileCfg.GetActiveCluster(); ok {
-			defaultCluster = clusterName
+			defaults.oscarCluster = clusterName
 			if cl.Endpoint != "" {
-				defaultEndpoint = cl.Endpoint
+				defaults.oscarEndpoint = cl.Endpoint
 			}
 		}
 	}
 
 	opts := initOptions{}
-	fs.BoolVar(&opts.docker, "docker", defaultDocker, "Deploy EPP inside Kubernetes/Docker container instead of a local host process")
-	fs.BoolVar(&opts.skipGateway, "skip-gateway", false, "Skip Envoy AI Gateway deployment check (default: false)")
-	fs.BoolVar(&opts.keepGateway, "keep-gateway", false, "Alias for --skip-gateway (keep Envoy Gateway intact)")
-	fs.BoolVar(&opts.force, "force", false, "Force rebuild and redeployment even if components are already running and available")
-	fs.StringVar(&opts.oscarEndpoint, "oscar-endpoint", envOrDefault("OSCAR_ENDPOINT", defaultEndpoint), "OSCAR REST endpoint URL")
-	fs.StringVar(&opts.oscarCluster, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", defaultCluster), "OSCAR cluster ID in configuration")
-	fs.StringVar(&opts.modelName, "model", envOrDefault("EPP_MODEL_NAME", defaultModel), "Target LLM model name registered in OSCAR")
-	fs.StringVar(&opts.namespace, "namespace", envOrDefault("EPP_NAMESPACE", defaultNamespace), "Target Kubernetes namespace")
-	fs.StringVar(&opts.gatewayName, "gateway", "envoy-ai-gateway", "Envoy Gateway resource name")
-	fs.IntVar(&opts.gatewayPort, "gateway-port", 8080, "Envoy Gateway HTTP ingress port")
-	fs.StringVar(&opts.gatewayServiceType, "gateway-service-type", envOrDefault("GATEWAY_SERVICE_TYPE", "NodePort"), "Envoy proxy Service type (NodePort or LoadBalancer)")
-	fs.IntVar(&opts.httpPort, "http-port", defaultHTTPPort, "EPP HTTP verification server port")
-	fs.IntVar(&opts.grpcPort, "grpc-port", defaultGRPCPort, "EPP gRPC ext_proc server port")
-	fs.IntVar(&opts.workerWaitTimeout, "worker-wait-timeout", defaultWorkerWaitTimeout, "Maximum seconds to wait for a ready worker (default: 30)")
+	registerInitFlags(fs, &opts, defaults)
 
 	_ = fs.Parse(args)
 	if opts.workerWaitTimeout <= 0 {
 		logErr("--worker-wait-timeout must be greater than zero")
+		os.Exit(1)
+	}
+	effectiveSettings := config.FromEnv()
+	effectiveSettings.ModelName = opts.modelName
+	effectiveSettings.Namespace = opts.namespace
+	effectiveSettings.HTTPPort = opts.httpPort
+	effectiveSettings.GRPCExtProcPort = opts.grpcPort
+	effectiveSettings.WorkerWaitTimeout = time.Duration(opts.workerWaitTimeout) * time.Second
+	effectiveSettings.OscarEndpoint = opts.oscarEndpoint
+	effectiveSettings.OscarClusterID = opts.oscarCluster
+	if err := effectiveSettings.Validate(); err != nil {
+		logErr(fmt.Sprintf("invalid configuration: %v", err))
 		os.Exit(1)
 	}
 	if fileCfg != nil {
@@ -389,8 +416,12 @@ func handleInit(args []string, isRestart bool) {
 	if !isRestart {
 		fmt.Print(banner)
 	}
+	buildMode := "local docker build"
+	if opts.noBuild {
+		buildMode = "skipped (--no-build)"
+	}
 	fmt.Println("===> Initializing OSCAR-IM...")
-	fmt.Printf("  - Deployment Mode:    %s\n", deploymentModeString(opts.docker))
+	fmt.Printf("  - EPP Deployment:     Kubernetes Pod (image: %s, build: %s)\n", opts.eppImage, buildMode)
 	fmt.Printf("  - Model Target:       %s\n", opts.modelName)
 	fmt.Printf("  - Namespace:          %s\n", opts.namespace)
 	fmt.Printf("  - OSCAR Endpoint:     %s (Cluster: %s)\n", opts.oscarEndpoint, opts.oscarCluster)
@@ -484,66 +515,82 @@ func handleInit(args []string, isRestart bool) {
 		logInfo("Skipping Gateway deployment as requested (--skip-gateway).")
 	}
 
-	// 4. Deploy EPP based on selected mode (Docker container vs Host direct process)
-	if opts.docker {
-		logStep("4. Deploying EPP in Container Mode (Kubernetes Pod)")
-		deployEppScript := filepath.Join(repoRoot, "scripts", "production", "deploy-epp.sh")
-		if fileExists(deployEppScript) {
-			env := map[string]string{
-				"NAMESPACE":                   opts.namespace,
-				"MODEL_NAME":                  opts.modelName,
-				"OSCAR_ENDPOINT":              opts.oscarEndpoint,
-				"OSCAR_CLUSTER_ID":            opts.oscarCluster,
-				"FORCE":                       strconv.FormatBool(opts.force),
-				"EPP_WORKER_WAIT_TIMEOUT_SEC": strconv.Itoa(opts.workerWaitTimeout),
-			}
-			if err := runScriptWithEnv(deployEppScript, env); err != nil {
-				logErr(fmt.Sprintf("Failed to deploy EPP container: %v", err))
-				os.Exit(1)
-			}
-		} else {
-			logInfo("Running in standalone binary mode (using embedded EPP deployment manifest)...")
-			eppOpts := k8s.EPPDeployOptions{
-				Namespace:         opts.namespace,
-				ModelName:         opts.modelName,
-				EPPImage:          envOrDefault("EPP_IMAGE", "oscar-inferencemesh-epp:latest"),
-				OscarEndpoint:     opts.oscarEndpoint,
-				OscarClusterID:    opts.oscarCluster,
-				OscarVerifySSL:    envOrDefault("OSCAR_VERIFY_SSL", "false"),
-				WorkerWaitTimeout: strconv.Itoa(opts.workerWaitTimeout),
-				Force:             opts.force,
-			}
-			if err := deployer.DeployEPP(deployCtx, eppOpts); err != nil {
-				logErr(fmt.Sprintf("Failed to deploy EPP container: %v", err))
-				os.Exit(1)
-			}
-			logInfo("EPP is successfully deployed and running in namespace '" + opts.namespace + "'.")
-		}
+	// 4. Deploy EPP as a Kubernetes Pod & Service
+	logStep("4. Deploying EPP as a Kubernetes Pod")
+	metricsTimeoutSec := strconv.FormatFloat(effectiveSettings.MetricsScrapeTimeout.Seconds(), 'f', -1, 64)
+	metricsMaxAgeSec := strconv.FormatFloat(effectiveSettings.MetricsMaxAge.Seconds(), 'f', -1, 64)
+	kvCacheThreshold := strconv.FormatFloat(effectiveSettings.KVCacheUpscaleThreshold, 'f', -1, 64)
+	queueThreshold := strconv.Itoa(effectiveSettings.WaitingQueueUpscaleThresh)
+	minReplicas := strconv.Itoa(effectiveSettings.MinReplicas)
+	maxReplicas := strconv.Itoa(effectiveSettings.MaxReplicas)
+	oscarVerifySSL := strconv.FormatBool(effectiveSettings.OscarVerifySSL)
 
-		// 5. Remove legacy gateway-wide EnvoyExtensionPolicy if present; InferencePool routes attach endpointPickerRef natively.
-		logStep("5. Verifying ext_proc Attachment Strategy (InferencePool Native)")
-		_ = deployer.RemoveExtensionPolicy(deployCtx, k8s.ExtensionPolicyOptions{
-			Namespace:           opts.namespace,
-			ExtensionPolicyName: "envoy-ai-gateway-epp-ext-proc",
-		})
-		logInfo("EndpointPicker gRPC will be bound per model via InferencePool endpointPickerRef (TLS on port " + strconv.Itoa(opts.grpcPort) + ").")
+	deployEppScript := filepath.Join(repoRoot, "scripts", "production", "deploy-epp.sh")
+	if fileExists(deployEppScript) {
+		env := map[string]string{
+			"NAMESPACE":                   opts.namespace,
+			"MODEL_NAME":                  opts.modelName,
+			"EPP_IMAGE":                   opts.eppImage,
+			"OSCAR_ENDPOINT":              opts.oscarEndpoint,
+			"OSCAR_CLUSTER_ID":            opts.oscarCluster,
+			"OSCAR_VERIFY_SSL":            oscarVerifySSL,
+			"EPP_ROUTING_MODE":            effectiveSettings.RoutingMode,
+			"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
+			"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
+			"EPP_KV_CACHE_THRESHOLD":      kvCacheThreshold,
+			"EPP_QUEUE_THRESHOLD":         queueThreshold,
+			"EPP_MIN_REPLICAS":            minReplicas,
+			"EPP_MAX_REPLICAS":            maxReplicas,
+			"FORCE":                       strconv.FormatBool(opts.force),
+			"EPP_WORKER_WAIT_TIMEOUT_SEC": strconv.Itoa(opts.workerWaitTimeout),
+		}
+		var scriptArgs []string
+		if opts.noBuild {
+			scriptArgs = append(scriptArgs, "--no-build")
+		}
+		if err := runScriptWithEnv(deployEppScript, env, scriptArgs...); err != nil {
+			logErr(fmt.Sprintf("Failed to deploy EPP pod: %v", err))
+			os.Exit(1)
+		}
 	} else {
-		logStep("4. Configuring Host Execution Mode for EPP")
-		logInfo("The EPP runs directly on the host machine.")
-		logInfo(fmt.Sprintf("Listen Addresses: gRPC ext_proc on :%d, HTTP verification on :%d", opts.grpcPort, opts.httpPort))
-		logInfo("To launch the EPP process on the host machine, run:")
-		fmt.Printf("\n   go -C src run ./cmd/epp --port %d\n\n", opts.httpPort)
+		logInfo("Running in standalone binary mode (using embedded EPP deployment manifest)...")
+		eppOpts := k8s.EPPDeployOptions{
+			Namespace:         opts.namespace,
+			ModelName:         opts.modelName,
+			EPPImage:          opts.eppImage,
+			OscarEndpoint:     opts.oscarEndpoint,
+			OscarClusterID:    opts.oscarCluster,
+			OscarVerifySSL:    oscarVerifySSL,
+			RoutingMode:       effectiveSettings.RoutingMode,
+			MetricsTimeoutSec: metricsTimeoutSec,
+			MetricsMaxAgeSec:  metricsMaxAgeSec,
+			KVCacheThreshold:  kvCacheThreshold,
+			QueueThreshold:    queueThreshold,
+			MinReplicas:       minReplicas,
+			MaxReplicas:       maxReplicas,
+			WorkerWaitTimeout: strconv.Itoa(opts.workerWaitTimeout),
+			Force:             opts.force,
+		}
+		if err := deployer.DeployEPP(deployCtx, eppOpts); err != nil {
+			logErr(fmt.Sprintf("Failed to deploy EPP pod: %v", err))
+			os.Exit(1)
+		}
+		logInfo("EPP is successfully deployed and running in namespace '" + opts.namespace + "'.")
 	}
+
+	// 5. Remove legacy gateway-wide EnvoyExtensionPolicy if present; InferencePool routes attach endpointPickerRef natively.
+	logStep("5. Verifying ext_proc Attachment Strategy (InferencePool Native)")
+	_ = deployer.RemoveExtensionPolicy(deployCtx, k8s.ExtensionPolicyOptions{
+		Namespace:           opts.namespace,
+		ExtensionPolicyName: "envoy-ai-gateway-epp-ext-proc",
+	})
+	logInfo("EndpointPicker gRPC will be bound per model via InferencePool endpointPickerRef (TLS on port " + strconv.Itoa(opts.grpcPort) + ").")
 
 	logStep("Initialization Completed Successfully")
 	fmt.Println("Summary:")
 	fmt.Printf("  ✓ Envoy AI Gateway (%s/%s:%d) is ready\n", opts.namespace, opts.gatewayName, opts.gatewayPort)
 	fmt.Printf("  ✓ InferencePool EndpointPicker gRPC TLS on port %d is ready\n", opts.grpcPort)
-	if opts.docker {
-		fmt.Printf("  ✓ EPP is deployed as a Kubernetes Service in namespace '%s'\n", opts.namespace)
-	} else {
-		fmt.Printf("  ✓ EPP is configured for host execution\n")
-	}
+	fmt.Printf("  ✓ EPP is deployed as a Kubernetes Pod & Service in namespace '%s'\n", opts.namespace)
 	fmt.Printf("  → Next: deploy a model in OSCAR and connect its route manually:\n")
 	fmt.Printf("      oscar-im model add %s --namespace %s\n\n", opts.modelName, opts.namespace)
 }
@@ -589,7 +636,8 @@ func handleRemove(args []string, isRestart bool) {
 	fs.StringVar(&opts.gatewayName, "gateway", "envoy-ai-gateway", "Envoy Gateway resource name")
 
 	// Passthrough flags from init / restart
-	fs.BoolVar(&opts.docker, "docker", false, "Ignored by remove (passed to init during restart)")
+	fs.Bool("no-build", false, "Ignored by remove (passed to init during restart)")
+	fs.String("epp-image", "", "Ignored by remove (passed to init during restart)")
 	fs.BoolVar(&opts.force, "force", false, "Ignored by remove (passed to init during restart)")
 	fs.StringVar(&opts.oscarEndpoint, "oscar-endpoint", "", "Ignored by remove")
 	fs.StringVar(&opts.oscarCluster, "oscar-cluster", "", "Ignored by remove")
@@ -714,13 +762,6 @@ func handleRemove(args []string, isRestart bool) {
 	} else {
 		fmt.Printf("  ✓ Envoy Gateway retained\n\n")
 	}
-}
-
-func deploymentModeString(docker bool) string {
-	if docker {
-		return "Docker Container / Kubernetes Pod (--docker)"
-	}
-	return "Direct Host Process (default)"
 }
 
 func runScript(scriptPath string) error {

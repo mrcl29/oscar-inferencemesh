@@ -1217,7 +1217,7 @@ func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []Dia
 			Severity:  SeverityFail,
 			Component: "Gateway",
 			Message:   fmt.Sprintf("Envoy Gateway resource '%s/%s' does not exist (only controllers installed).", opts.Namespace, opts.GatewayName),
-			Hint:      "Run 'oscar-im init --docker' to deploy the Envoy Gateway data plane and bind port 8080/30880.",
+			Hint:      "Run 'oscar-im init' to deploy the Envoy Gateway data plane and bind port 8080/30880.",
 		})
 	} else {
 		findings = append(findings, DiagnosticFinding{
@@ -1232,7 +1232,7 @@ func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []Dia
 			Severity:  SeverityFail,
 			Component: "IngressPort",
 			Message:   fmt.Sprintf("No Kubernetes Service binds NodePort 30880 (localhost:%d will reset connections).", opts.GatewayPort),
-			Hint:      "Run 'oscar-im init --docker' to provision EnvoyProxy with NodePort 30880.",
+			Hint:      "Run 'oscar-im init' to provision EnvoyProxy with NodePort 30880.",
 		})
 	}
 
@@ -1339,7 +1339,7 @@ func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []Dia
 			Severity:  SeverityFail,
 			Component: "EPP",
 			Message:   fmt.Sprintf("EPP deployment '%s' is not ready (%s).", opts.EPPServiceName, report.EPP.DeploymentStatus),
-			Hint:      "Run 'oscar-im init --docker' or start host EPP via 'go -C src run ./cmd/epp'.",
+			Hint:      "Run 'oscar-im init' (or 'oscar-im init --skip-gateway') to deploy the EPP Pod and Service in Kubernetes.",
 		})
 	} else {
 		findings = append(findings, DiagnosticFinding{

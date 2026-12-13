@@ -141,7 +141,7 @@ if [ "$CHECK_ONLY" = true ]; then
         d_ver=$(docker --version 2> /dev/null | cut -d',' -f1)
         printf "%-18s \033[0;32m%-12s\033[0m %-30s\n" "docker" "FOUND" "$d_ver"
     else
-        printf "%-18s \033[1;33m%-12s\033[0m %-30s\n" "docker" "NOT FOUND" "Optional (needed for --docker build)"
+        printf "%-18s \033[1;33m%-12s\033[0m %-30s\n" "docker" "NOT FOUND" "Optional (for local EPP builds; skip with --no-build)"
     fi
 
     # kind

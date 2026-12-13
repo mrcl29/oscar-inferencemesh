@@ -71,6 +71,9 @@ func main() {
 	if *portOverride > 0 {
 		settings.HTTPPort = *portOverride
 	}
+	if err := settings.Validate(); err != nil {
+		log.Fatalf("[EPP] Invalid configuration: %v", err)
+	}
 
 	server := buildServer(settings)
 

@@ -20,12 +20,22 @@ type ClusterConfig struct {
 
 // DefaultsConfig defines default parameters for EPP runtime and CLI initialization.
 type DefaultsConfig struct {
-	Namespace         string `yaml:"namespace" json:"namespace"`
-	Model             string `yaml:"model" json:"model"`
-	HTTPPort          int    `yaml:"http_port" json:"http_port"`
-	GRPCPort          int    `yaml:"grpc_port" json:"grpc_port"`
-	Docker            bool   `yaml:"docker" json:"docker"`
-	WorkerWaitTimeout int    `yaml:"worker_wait_timeout_sec" json:"worker_wait_timeout_sec"`
+	Namespace                 string  `yaml:"namespace" json:"namespace"`
+	Model                     string  `yaml:"model" json:"model"`
+	HTTPPort                  int     `yaml:"http_port" json:"http_port"`
+	GRPCPort                  int     `yaml:"grpc_port" json:"grpc_port"`
+	WorkerWaitTimeout         int     `yaml:"worker_wait_timeout_sec" json:"worker_wait_timeout_sec"`
+	RoutingMode               string  `yaml:"routing_mode,omitempty" json:"routing_mode,omitempty"`
+	MetricsScrapeTimeoutSec   float64 `yaml:"metrics_scrape_timeout_sec,omitempty" json:"metrics_scrape_timeout_sec,omitempty"`
+	MetricsMaxAgeSec          float64 `yaml:"metrics_max_age_sec,omitempty" json:"metrics_max_age_sec,omitempty"`
+	KVCacheUpscaleThreshold   float64 `yaml:"kv_cache_upscale_threshold,omitempty" json:"kv_cache_upscale_threshold,omitempty"`
+	WaitingQueueUpscaleThresh *int    `yaml:"waiting_queue_upscale_threshold,omitempty" json:"waiting_queue_upscale_threshold,omitempty"`
+	MinReplicas               *int    `yaml:"min_replicas,omitempty" json:"min_replicas,omitempty"`
+	MaxReplicas               *int    `yaml:"max_replicas,omitempty" json:"max_replicas,omitempty"`
+}
+
+func intPtr(v int) *int {
+	return &v
 }
 
 // FileConfig models the complete persistent configuration file (~/.config/inferencemesh/config.yaml).
@@ -81,12 +91,18 @@ func DefaultFileConfig() *FileConfig {
 			},
 		},
 		Defaults: DefaultsConfig{
-			Namespace:         "oscar-svc",
-			Model:             "qwen2-5-05b-instruct",
-			HTTPPort:          9091,
-			GRPCPort:          9002,
-			Docker:            false,
-			WorkerWaitTimeout: 30,
+			Namespace:                 "oscar-svc",
+			Model:                     "qwen2-5-05b-instruct",
+			HTTPPort:                  9091,
+			GRPCPort:                  9002,
+			WorkerWaitTimeout:         30,
+			RoutingMode:               "composite_score",
+			MetricsScrapeTimeoutSec:   1.5,
+			MetricsMaxAgeSec:          10.0,
+			KVCacheUpscaleThreshold:   0.80,
+			WaitingQueueUpscaleThresh: intPtr(5),
+			MinReplicas:               intPtr(1),
+			MaxReplicas:               intPtr(4),
 		},
 	}
 }

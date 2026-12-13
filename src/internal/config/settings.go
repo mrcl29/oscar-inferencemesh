@@ -3,8 +3,10 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 )
 
@@ -30,18 +32,80 @@ type Settings struct {
 	MaxReplicas               int           `json:"max_replicas"`
 }
 
+// Validate checks that effective startup settings satisfy all runtime invariants.
+func (s Settings) Validate() error {
+	if s.HTTPPort < 1 || s.HTTPPort > 65535 {
+		return fmt.Errorf("http_port must be in 1..65535, got %d", s.HTTPPort)
+	}
+	if s.GRPCExtProcPort < 1 || s.GRPCExtProcPort > 65535 {
+		return fmt.Errorf("grpc_ext_proc_port must be in 1..65535, got %d", s.GRPCExtProcPort)
+	}
+	if s.HTTPPort == s.GRPCExtProcPort {
+		return fmt.Errorf("http_port and grpc_ext_proc_port must differ, both are %d", s.HTTPPort)
+	}
+	if s.DefaultBackendPort < 1 || s.DefaultBackendPort > 65535 {
+		return fmt.Errorf("default_backend_port must be in 1..65535, got %d", s.DefaultBackendPort)
+	}
+	if strings.TrimSpace(s.ModelName) == "" {
+		return fmt.Errorf("model_name must not be empty")
+	}
+	if strings.TrimSpace(s.Namespace) == "" {
+		return fmt.Errorf("namespace must not be empty")
+	}
+	if !IsValidRoutingMode(s.RoutingMode) {
+		return fmt.Errorf("invalid routing_mode %q (want pass_through, composite_score, least_kv_cache, or least_queue_depth)", s.RoutingMode)
+	}
+	if s.MetricsScrapeTimeout <= 0 {
+		return fmt.Errorf("metrics_scrape_timeout must be positive and finite, got %v", s.MetricsScrapeTimeout)
+	}
+	if s.MetricsMaxAge <= 0 {
+		return fmt.Errorf("metrics_max_age must be positive and finite, got %v", s.MetricsMaxAge)
+	}
+	if s.WorkerWaitTimeout < 0 {
+		return fmt.Errorf("worker_wait_timeout must be non-negative, got %v", s.WorkerWaitTimeout)
+	}
+	if math.IsNaN(s.KVCacheUpscaleThreshold) || math.IsInf(s.KVCacheUpscaleThreshold, 0) ||
+		s.KVCacheUpscaleThreshold <= 0 || s.KVCacheUpscaleThreshold > 1.0 {
+		return fmt.Errorf("kv_cache_upscale_threshold must be finite in (0, 1], got %v", s.KVCacheUpscaleThreshold)
+	}
+	if s.WaitingQueueUpscaleThresh < 0 {
+		return fmt.Errorf("waiting_queue_upscale_threshold must be non-negative, got %d", s.WaitingQueueUpscaleThresh)
+	}
+	if s.MinReplicas < 0 {
+		return fmt.Errorf("min_replicas must be non-negative, got %d", s.MinReplicas)
+	}
+	if s.MaxReplicas < s.MinReplicas {
+		return fmt.Errorf("max_replicas (%d) must be >= min_replicas (%d)", s.MaxReplicas, s.MinReplicas)
+	}
+	return nil
+}
+
+// IsValidRoutingMode reports whether mode matches a supported EPP routing strategy.
+func IsValidRoutingMode(mode string) bool {
+	switch mode {
+	case "pass_through", "composite_score", "least_kv_cache", "least_queue_depth":
+		return true
+	default:
+		return false
+	}
+}
+
 // FromEnv loads EPP configuration with full hierarchical precedence:
-// Environment Variables > Persistent File (~/.config/inferencemesh/config.yaml) > Built-in Defaults.
+// Environment Variables > Persistent File (~/.config/oscar-im/config.yaml) > Built-in Defaults.
 func FromEnv() Settings {
-	// TODO(RB-03): Validate final effective settings before startup: ports in 1..65535,
-	// positive finite scrape timeout, finite normalized KV threshold, nonnegative queue
-	// threshold and 0 <= MinReplicas <= MaxReplicas; numeric parsing alone allows invalid values.
 	// 1. Start with built-in defaults
 	model := "qwen2-5-05b-instruct"
 	namespace := "oscar-svc"
 	httpPort := 9091
 	grpcPort := 9002
 	workerWaitTimeout := 30
+	routingMode := "composite_score"
+	timeoutSec := 1.5
+	metricsMaxAgeSec := 10.0
+	kvThreshold := 0.80
+	queueThreshold := 5
+	minReplicas := 1
+	maxReplicas := 4
 	oscarEndpoint := "https://localhost.direct"
 	oscarClusterID := "local"
 	oscarVerifySSL := false
@@ -63,6 +127,27 @@ func FromEnv() Settings {
 		if fileCfg.Defaults.WorkerWaitTimeout > 0 {
 			workerWaitTimeout = fileCfg.Defaults.WorkerWaitTimeout
 		}
+		if fileCfg.Defaults.RoutingMode != "" {
+			routingMode = fileCfg.Defaults.RoutingMode
+		}
+		if fileCfg.Defaults.MetricsScrapeTimeoutSec > 0 {
+			timeoutSec = fileCfg.Defaults.MetricsScrapeTimeoutSec
+		}
+		if fileCfg.Defaults.MetricsMaxAgeSec > 0 {
+			metricsMaxAgeSec = fileCfg.Defaults.MetricsMaxAgeSec
+		}
+		if fileCfg.Defaults.KVCacheUpscaleThreshold > 0 {
+			kvThreshold = fileCfg.Defaults.KVCacheUpscaleThreshold
+		}
+		if fileCfg.Defaults.WaitingQueueUpscaleThresh != nil {
+			queueThreshold = *fileCfg.Defaults.WaitingQueueUpscaleThresh
+		}
+		if fileCfg.Defaults.MinReplicas != nil {
+			minReplicas = *fileCfg.Defaults.MinReplicas
+		}
+		if fileCfg.Defaults.MaxReplicas != nil {
+			maxReplicas = *fileCfg.Defaults.MaxReplicas
+		}
 		if name, cluster, ok := fileCfg.GetActiveCluster(); ok {
 			oscarClusterID = name
 			if cluster.Endpoint != "" {
@@ -80,9 +165,9 @@ func FromEnv() Settings {
 		fmt.Sprintf("%s-kserve-workload-svc.%s.svc.cluster.local", model, namespace),
 	)
 
-	timeoutSec := envFloatOrDefault("EPP_METRICS_TIMEOUT_SEC", 1.5)
-	metricsMaxAgeSec := envFloatOrDefault("EPP_METRICS_MAX_AGE_SEC", 10.0)
-	routingMode := envOrDefault("EPP_ROUTING_MODE", "composite_score")
+	timeoutSec = envFloatOrDefault("EPP_METRICS_TIMEOUT_SEC", timeoutSec)
+	metricsMaxAgeSec = envFloatOrDefault("EPP_METRICS_MAX_AGE_SEC", metricsMaxAgeSec)
+	routingMode = envOrDefault("EPP_ROUTING_MODE", routingMode)
 
 	return Settings{
 		HTTPHost:                  envOrDefault("EPP_HTTP_HOST", "0.0.0.0"),
@@ -93,17 +178,24 @@ func FromEnv() Settings {
 		DefaultBackendFQDN:        defaultFQDN,
 		DefaultBackendPort:        envIntOrDefault("EPP_DEFAULT_BACKEND_PORT", 8000),
 		RoutingMode:               routingMode,
-		MetricsScrapeTimeout:      time.Duration(timeoutSec * float64(time.Second)),
-		MetricsMaxAge:             time.Duration(metricsMaxAgeSec * float64(time.Second)),
+		MetricsScrapeTimeout:      secondsToDuration(timeoutSec),
+		MetricsMaxAge:             secondsToDuration(metricsMaxAgeSec),
 		WorkerWaitTimeout:         time.Duration(envIntOrDefault("EPP_WORKER_WAIT_TIMEOUT_SEC", workerWaitTimeout)) * time.Second,
 		OscarEndpoint:             envOrDefault("OSCAR_ENDPOINT", oscarEndpoint),
 		OscarClusterID:            envOrDefault("OSCAR_CLUSTER_ID", oscarClusterID),
 		OscarVerifySSL:            envBoolOrDefault("OSCAR_VERIFY_SSL", oscarVerifySSL),
-		KVCacheUpscaleThreshold:   envFloatOrDefault("EPP_KV_CACHE_THRESHOLD", 0.80),
-		WaitingQueueUpscaleThresh: envIntOrDefault("EPP_QUEUE_THRESHOLD", 5),
-		MinReplicas:               envIntOrDefault("EPP_MIN_REPLICAS", 1),
-		MaxReplicas:               envIntOrDefault("EPP_MAX_REPLICAS", 4),
+		KVCacheUpscaleThreshold:   envFloatOrDefault("EPP_KV_CACHE_THRESHOLD", kvThreshold),
+		WaitingQueueUpscaleThresh: envIntOrDefault("EPP_QUEUE_THRESHOLD", queueThreshold),
+		MinReplicas:               envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),
+		MaxReplicas:               envIntOrDefault("EPP_MAX_REPLICAS", maxReplicas),
 	}
+}
+
+func secondsToDuration(sec float64) time.Duration {
+	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec <= 0 {
+		return -1
+	}
+	return time.Duration(sec * float64(time.Second))
 }
 
 func envBoolOrDefault(key string, fallback bool) bool {
