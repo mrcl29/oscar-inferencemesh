@@ -20,6 +20,9 @@ type Settings struct {
 	DefaultBackendFQDN        string        `json:"default_backend_fqdn"`
 	DefaultBackendPort        int           `json:"default_backend_port"`
 	RoutingMode               string        `json:"routing_mode"`
+	CompositeWeightKV         float64       `json:"composite_weight_kv"`
+	CompositeWeightWaiting    float64       `json:"composite_weight_waiting"`
+	CompositeWeightRunning    float64       `json:"composite_weight_running"`
 	MetricsScrapeTimeout      time.Duration `json:"metrics_scrape_timeout"`
 	MetricsMaxAge             time.Duration `json:"metrics_max_age"`
 	WorkerWaitTimeout         time.Duration `json:"worker_wait_timeout"`
@@ -54,6 +57,18 @@ func (s Settings) Validate() error {
 	}
 	if !IsValidRoutingMode(s.RoutingMode) {
 		return fmt.Errorf("invalid routing_mode %q (want pass_through, composite_score, least_kv_cache, or least_queue_depth)", s.RoutingMode)
+	}
+	if err := validateNonNegativeFinite("composite_weight_kv", s.CompositeWeightKV); err != nil {
+		return err
+	}
+	if err := validateNonNegativeFinite("composite_weight_waiting", s.CompositeWeightWaiting); err != nil {
+		return err
+	}
+	if err := validateNonNegativeFinite("composite_weight_running", s.CompositeWeightRunning); err != nil {
+		return err
+	}
+	if s.RoutingMode == "composite_score" && s.CompositeWeightKV+s.CompositeWeightWaiting+s.CompositeWeightRunning <= 0 {
+		return fmt.Errorf("composite_weight sum must be positive when routing_mode is composite_score")
 	}
 	if s.MetricsScrapeTimeout <= 0 {
 		return fmt.Errorf("metrics_scrape_timeout must be positive and finite, got %v", s.MetricsScrapeTimeout)
@@ -100,6 +115,9 @@ func FromEnv() Settings {
 	grpcPort := 9002
 	workerWaitTimeout := 30
 	routingMode := "composite_score"
+	weightKV := 1.0
+	weightWaiting := 0.5
+	weightRunning := 0.1
 	timeoutSec := 1.5
 	metricsMaxAgeSec := 10.0
 	kvThreshold := 0.80
@@ -129,6 +147,15 @@ func FromEnv() Settings {
 		}
 		if fileCfg.Defaults.RoutingMode != "" {
 			routingMode = fileCfg.Defaults.RoutingMode
+		}
+		if fileCfg.Defaults.CompositeWeightKV != nil {
+			weightKV = *fileCfg.Defaults.CompositeWeightKV
+		}
+		if fileCfg.Defaults.CompositeWeightWaiting != nil {
+			weightWaiting = *fileCfg.Defaults.CompositeWeightWaiting
+		}
+		if fileCfg.Defaults.CompositeWeightRunning != nil {
+			weightRunning = *fileCfg.Defaults.CompositeWeightRunning
 		}
 		if fileCfg.Defaults.MetricsScrapeTimeoutSec > 0 {
 			timeoutSec = fileCfg.Defaults.MetricsScrapeTimeoutSec
@@ -178,6 +205,9 @@ func FromEnv() Settings {
 		DefaultBackendFQDN:        defaultFQDN,
 		DefaultBackendPort:        envIntOrDefault("EPP_DEFAULT_BACKEND_PORT", 8000),
 		RoutingMode:               routingMode,
+		CompositeWeightKV:         envFloatOrDefault("EPP_WEIGHT_KV", weightKV),
+		CompositeWeightWaiting:    envFloatOrDefault("EPP_WEIGHT_WAITING", weightWaiting),
+		CompositeWeightRunning:    envFloatOrDefault("EPP_WEIGHT_RUNNING", weightRunning),
 		MetricsScrapeTimeout:      secondsToDuration(timeoutSec),
 		MetricsMaxAge:             secondsToDuration(metricsMaxAgeSec),
 		WorkerWaitTimeout:         time.Duration(envIntOrDefault("EPP_WORKER_WAIT_TIMEOUT_SEC", workerWaitTimeout)) * time.Second,
@@ -189,6 +219,13 @@ func FromEnv() Settings {
 		MinReplicas:               envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),
 		MaxReplicas:               envIntOrDefault("EPP_MAX_REPLICAS", maxReplicas),
 	}
+}
+
+func validateNonNegativeFinite(name string, v float64) error {
+	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+		return fmt.Errorf("%s must be finite and non-negative, got %v", name, v)
+	}
+	return nil
 }
 
 func secondsToDuration(sec float64) time.Duration {

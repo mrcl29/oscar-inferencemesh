@@ -134,18 +134,53 @@ func (s *PassThroughSelector) SelectEndpoint(
 
 const defaultMaxMetricsAge = 10 * time.Second
 
+// CompositeWeights configures the linear scoring weights used in composite_score mode.
+type CompositeWeights struct {
+	KV      float64
+	Waiting float64
+	Running float64
+}
+
+// DefaultCompositeWeights returns the baseline weights for composite_score routing.
+func DefaultCompositeWeights() CompositeWeights {
+	return CompositeWeights{
+		KV:      1.0,
+		Waiting: 0.5,
+		Running: 0.1,
+	}
+}
+
+func sanitizeCompositeWeights(w CompositeWeights) CompositeWeights {
+	if math.IsNaN(w.KV) || math.IsInf(w.KV, 0) || w.KV < 0 ||
+		math.IsNaN(w.Waiting) || math.IsInf(w.Waiting, 0) || w.Waiting < 0 ||
+		math.IsNaN(w.Running) || math.IsInf(w.Running, 0) || w.Running < 0 {
+		return DefaultCompositeWeights()
+	}
+	if w.KV+w.Waiting+w.Running <= 0 {
+		return DefaultCompositeWeights()
+	}
+	return w
+}
+
 // ActiveSelector implements domain.EndpointSelectorPort by ranking ready workers
 // using fresh telemetry (composite_score, least_kv_cache, least_queue_depth),
 // with deterministic tie-breaking and round-robin fallback when telemetry is missing or stale.
 type ActiveSelector struct {
 	mode          domain.RoutingMode
 	maxMetricsAge time.Duration
+	weights       CompositeWeights
 	now           func() time.Time
 	rrCounter     uint64
 }
 
-// NewActiveSelector creates an ActiveSelector configured for the given routing mode and telemetry freshness window.
+// NewActiveSelector creates an ActiveSelector configured with default composite weights.
 func NewActiveSelector(mode domain.RoutingMode, maxMetricsAge time.Duration) *ActiveSelector {
+	return NewActiveSelectorWithWeights(mode, maxMetricsAge, DefaultCompositeWeights())
+}
+
+// NewActiveSelectorWithWeights creates an ActiveSelector with explicit composite_score weights.
+// Invalid (negative, NaN, Inf) or all-zero weights fall back to DefaultCompositeWeights.
+func NewActiveSelectorWithWeights(mode domain.RoutingMode, maxMetricsAge time.Duration, weights CompositeWeights) *ActiveSelector {
 	switch mode {
 	case domain.RoutingModeCompositeScore, domain.RoutingModeLeastKVCache, domain.RoutingModeLeastQueueDepth:
 	default:
@@ -157,6 +192,7 @@ func NewActiveSelector(mode domain.RoutingMode, maxMetricsAge time.Duration) *Ac
 	return &ActiveSelector{
 		mode:          mode,
 		maxMetricsAge: maxMetricsAge,
+		weights:       sanitizeCompositeWeights(weights),
 		now:           func() time.Time { return time.Now().UTC() },
 	}
 }
@@ -209,7 +245,7 @@ func (s *ActiveSelector) SelectEndpoint(
 		scored = append(scored, scoredEndpoint{
 			endpoint: ep,
 			metrics:  m,
-			score:    scoreEndpoint(s.mode, m),
+			score:    scoreEndpoint(s.mode, m, s.weights),
 		})
 	}
 
@@ -298,14 +334,14 @@ func isMetricValidAndFresh(m domain.EndpointMetrics, now time.Time, maxAge time.
 	return true
 }
 
-func scoreEndpoint(mode domain.RoutingMode, m domain.EndpointMetrics) float64 {
+func scoreEndpoint(mode domain.RoutingMode, m domain.EndpointMetrics, w CompositeWeights) float64 {
 	switch mode {
 	case domain.RoutingModeLeastKVCache:
 		return m.KVCacheUsagePerc
 	case domain.RoutingModeLeastQueueDepth:
 		return float64(m.WaitingRequests)
 	default:
-		return m.KVCacheUsagePerc*1.0 + float64(m.WaitingRequests)*0.5 + float64(m.RunningRequests)*0.1
+		return m.KVCacheUsagePerc*w.KV + float64(m.WaitingRequests)*w.Waiting + float64(m.RunningRequests)*w.Running
 	}
 }
 

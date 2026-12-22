@@ -1,17 +1,126 @@
 #!/usr/bin/env python3
 """
 Utility script to patch OSCAR's kind-deploy.sh for non-interactive execution,
-resilient apiserver readiness polling, and internal DNS resolution.
+fail-fast cluster creation, loopback-bound extraPortMappings (avoiding collisions
+with interface-specific listeners like Tailscale on :443), resilient apiserver
+readiness polling, and internal DNS resolution.
 """
 
+import re
 import sys
 
 
+def disable_optional_non_interactive_components(content: str) -> str:
+    """Disable Knative Serving and local Docker registry in non-interactive mode."""
+    content = re.sub(r'^use_knative="y"$', 'use_knative="n"', content, flags=re.MULTILINE)
+    content = re.sub(r'^local_reg="y"$', 'local_reg="n"', content, flags=re.MULTILINE)
+    content = content.replace(
+        'echo "[*] Running in non-interactive mode: Knative, local registry, OSCAR devel branch, and default storage backend ($STORAGE_BACKEND) enabled."',
+        'echo "[*] Running in non-interactive mode: Traefik, KServe, and default storage backend ($STORAGE_BACKEND) enabled (Knative and local registry disabled)."',
+    )
+    return content
+
+
+def wrap_kind_create_cluster(content: str) -> str:
+    """Ensure kind create cluster exits immediately on failure instead of polling."""
+    if re.search(r"^\s*if ! kind create cluster\b", content, re.MULTILINE):
+        return content
+
+    pattern = re.compile(r"^([ \t]*)(kind create cluster[^\n]*)$", re.MULTILINE)
+
+    def _replace(match: re.Match[str]) -> str:
+        indent, cmd = match.group(1), match.group(2)
+        return (
+            f"{indent}if ! {cmd}; then\n"
+            f'{indent}    echo -e "$RED[!]$END_COLOR Failed to create Kind cluster."\n'
+            f'{indent}    [ -f "$CONFIG_FILEPATH" ] && rm -f "$CONFIG_FILEPATH"\n'
+            f"{indent}    exit 1\n"
+            f"{indent}fi"
+        )
+
+    return pattern.sub(_replace, content, count=1)
+
+
+def _ensure_listen_address_on_item(item_lines: list[str]) -> list[str]:
+    if any(re.match(r"^\s*listenAddress:", line) for line in item_lines):
+        return item_lines
+
+    listen_line = '    listenAddress: "127.0.0.1"\n'
+    for idx, line in enumerate(item_lines):
+        if re.match(r"^\s*protocol:", line):
+            return item_lines[:idx] + [listen_line] + item_lines[idx:]
+    return item_lines + [listen_line]
+
+
+def patch_extra_port_mappings(content: str) -> str:
+    """Add Envoy AI Gateway NodePort 30880->8080 and bind every mapping to 127.0.0.1."""
+    lines = content.splitlines(keepends=True)
+    result: list[str] = []
+    i = 0
+
+    while i < len(lines):
+        line = lines[i]
+        if line == "  extraPortMappings:\n":
+            result.append(line)
+            i += 1
+
+            block_lines: list[str] = []
+            while i < len(lines):
+                curr = lines[i]
+                if curr.startswith("  - ") or curr.startswith("    "):
+                    block_lines.append(curr)
+                    i += 1
+                else:
+                    break
+
+            # Split the extraPortMappings block into individual YAML list items
+            items: list[list[str]] = []
+            current_item: list[str] = []
+            for bl in block_lines:
+                if bl.startswith("  - "):
+                    if current_item:
+                        items.append(current_item)
+                    current_item = [bl]
+                else:
+                    current_item.append(bl)
+            if current_item:
+                items.append(current_item)
+
+            has_30880 = any(
+                "containerPort: 30880" in bl for item in items for bl in item
+            )
+            if not has_30880:
+                items.insert(
+                    0,
+                    [
+                        "  - containerPort: 30880\n",
+                        "    hostPort: 8080\n",
+                        '    listenAddress: "127.0.0.1"\n',
+                        "    protocol: TCP\n",
+                    ],
+                )
+
+            for item in items:
+                result.extend(_ensure_listen_address_on_item(item))
+            continue
+
+        result.append(line)
+        i += 1
+
+    return "".join(result)
+
+
 def patch_kind_deploy(filepath: str) -> None:
-    with open(filepath, "r") as f:
+    with open(filepath, "r", encoding="utf-8") as f:
         content = f.read()
 
-    # 1. Inject DNS fix and retry loop in createKindCluster
+    # 0. Disable Knative Serving and local Docker registry (not needed for OSCAR + KServe / oscar-im)
+    content = disable_optional_non_interactive_components(content)
+
+    # 1. Fail fast if kind create cluster fails
+    content = wrap_kind_create_cluster(content)
+
+    # 2. Inject DNS fix and retry loop in createKindCluster
     target1 = """    if ! kubectl cluster-info --context "$KIND_CONTEXT" &> /dev/null; then
         echo -e "$RED[*]$END_COLOR Kind cluster not found."
         echo "Stopping execution ...."
@@ -41,27 +150,17 @@ def patch_kind_deploy(filepath: str) -> None:
     if target1 in content:
         content = content.replace(target1, replacement1)
 
-    # 2. Ensure Traefik status timeout fails with exit 1 instead of continuing
-    target2 = """            echo -e "\\n$RED[!]$END_COLOR Error: Timeout: Traefik pod status: $traefik_status"
-            exit"""
+    # 3. Ensure Traefik status timeout fails with exit 1 instead of continuing
+    content = re.sub(
+        r'(echo -e "\\n\$RED\[!\]\$END_COLOR Error: Timeout: Traefik pod status: \$traefik_status"\n[ \t]*exit)(?=[ \t]*(?:\n|$))',
+        r"\1 1",
+        content,
+    )
 
-    replacement2 = """            echo -e "\\n$RED[!]$END_COLOR Error: Timeout: Traefik pod status: $traefik_status"
-            exit 1"""
+    # 4. Expose Envoy AI Gateway NodePort (30880->8080) and bind all extraPortMappings to 127.0.0.1
+    content = patch_extra_port_mappings(content)
 
-    if target2 in content:
-        content = content.replace(target2, replacement2)
-
-    # 3. Expose Envoy AI Gateway NodePort (30880) on host localhost:8080
-    target3 = "  extraPortMappings:\n"
-    replacement3 = """  extraPortMappings:
-  - containerPort: 30880
-    hostPort: 8080
-    protocol: TCP
-"""
-    if "containerPort: 30880" not in content and target3 in content:
-        content = content.replace(target3, replacement3)
-
-    with open(filepath, "w") as f:
+    with open(filepath, "w", encoding="utf-8") as f:
         f.write(content)
 
 

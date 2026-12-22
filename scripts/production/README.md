@@ -35,6 +35,10 @@ flowchart LR
 ```bash
 export NAMESPACE="oscar-svc"
 export MODEL_NAME="qwen2-5-05b-instruct"
+# Optional composite_score routing weights (defaults shown)
+export EPP_WEIGHT_KV="1"
+export EPP_WEIGHT_WAITING="0.5"
+export EPP_WEIGHT_RUNNING="0.1"
 ./scripts/production/deploy-epp.sh
 ```
 

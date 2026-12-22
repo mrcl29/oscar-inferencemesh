@@ -101,6 +101,12 @@ spec:
               value: "9002"
             - name: EPP_ROUTING_MODE
               value: "${EPP_ROUTING_MODE}"
+            - name: EPP_WEIGHT_KV
+              value: "${EPP_WEIGHT_KV}"
+            - name: EPP_WEIGHT_WAITING
+              value: "${EPP_WEIGHT_WAITING}"
+            - name: EPP_WEIGHT_RUNNING
+              value: "${EPP_WEIGHT_RUNNING}"
             - name: EPP_METRICS_TIMEOUT_SEC
               value: "${EPP_METRICS_TIMEOUT_SEC}"
             - name: EPP_METRICS_MAX_AGE_SEC

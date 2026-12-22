@@ -519,6 +519,9 @@ func handleInit(args []string, isRestart bool) {
 	logStep("4. Deploying EPP as a Kubernetes Pod")
 	metricsTimeoutSec := strconv.FormatFloat(effectiveSettings.MetricsScrapeTimeout.Seconds(), 'f', -1, 64)
 	metricsMaxAgeSec := strconv.FormatFloat(effectiveSettings.MetricsMaxAge.Seconds(), 'f', -1, 64)
+	weightKV := strconv.FormatFloat(effectiveSettings.CompositeWeightKV, 'f', -1, 64)
+	weightWaiting := strconv.FormatFloat(effectiveSettings.CompositeWeightWaiting, 'f', -1, 64)
+	weightRunning := strconv.FormatFloat(effectiveSettings.CompositeWeightRunning, 'f', -1, 64)
 	kvCacheThreshold := strconv.FormatFloat(effectiveSettings.KVCacheUpscaleThreshold, 'f', -1, 64)
 	queueThreshold := strconv.Itoa(effectiveSettings.WaitingQueueUpscaleThresh)
 	minReplicas := strconv.Itoa(effectiveSettings.MinReplicas)
@@ -535,6 +538,9 @@ func handleInit(args []string, isRestart bool) {
 			"OSCAR_CLUSTER_ID":            opts.oscarCluster,
 			"OSCAR_VERIFY_SSL":            oscarVerifySSL,
 			"EPP_ROUTING_MODE":            effectiveSettings.RoutingMode,
+			"EPP_WEIGHT_KV":               weightKV,
+			"EPP_WEIGHT_WAITING":          weightWaiting,
+			"EPP_WEIGHT_RUNNING":          weightRunning,
 			"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
 			"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
 			"EPP_KV_CACHE_THRESHOLD":      kvCacheThreshold,
@@ -562,6 +568,9 @@ func handleInit(args []string, isRestart bool) {
 			OscarClusterID:    opts.oscarCluster,
 			OscarVerifySSL:    oscarVerifySSL,
 			RoutingMode:       effectiveSettings.RoutingMode,
+			WeightKV:          weightKV,
+			WeightWaiting:     weightWaiting,
+			WeightRunning:     weightRunning,
 			MetricsTimeoutSec: metricsTimeoutSec,
 			MetricsMaxAgeSec:  metricsMaxAgeSec,
 			KVCacheThreshold:  kvCacheThreshold,

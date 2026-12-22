@@ -9,8 +9,9 @@ metadata:
     app.kubernetes.io/name: ${EXTENSION_POLICY_NAME}
     app.kubernetes.io/part-of: oscar-inferencemesh
 spec:
-  # TODO(FG-02): Validate rendered policy and negotiated phases against the deployed gateway;
-  # prove selected-worker routing and fail-open fallback with real requests, not diagnostic headers alone.
+  # Note (FG-02): Primary InferencePool E2E routing, 0-worker 503, and outage/recovery proof is
+  # verified via scripts/development/verify-fg02-e2e.sh. This legacy EnvoyExtensionPolicy fallback
+  # remains unverified unless explicitly used on non-InferencePool gateways.
   targetRefs:
     - group: gateway.networking.k8s.io
       kind: Gateway

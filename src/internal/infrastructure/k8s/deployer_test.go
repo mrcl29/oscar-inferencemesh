@@ -19,6 +19,9 @@ func TestDeployGateway_IdempotentSkip(t *testing.T) {
 			if strings.Contains(cmdStr, "get configmap envoy-gateway-config") {
 				return []byte("enableBackend: true\nInferencePool\nai-gateway-controller"), nil
 			}
+			if strings.Contains(cmdStr, "auth can-i list inferencepools.inference.networking.k8s.io") {
+				return []byte("yes\n"), nil
+			}
 			return []byte("ok"), nil
 		},
 		EnvoyGatewayVersion: "1.9.3",
@@ -31,8 +34,8 @@ func TestDeployGateway_IdempotentSkip(t *testing.T) {
 	}
 
 	for _, cmd := range executedCommands {
-		if strings.HasPrefix(cmd, "helm") {
-			t.Fatalf("expected helm not to be called on idempotent skip, but was called: %s", cmd)
+		if strings.HasPrefix(cmd, "helm") || strings.Contains(cmd, "kubectl apply") {
+			t.Fatalf("expected helm and kubectl apply not to be called on idempotent skip, but was called: %s", cmd)
 		}
 	}
 }
@@ -187,6 +190,9 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 		ModelName:         "qwen2-5-05b-instruct",
 		EPPImage:          "epp:v2",
 		RoutingMode:       "least_kv_cache",
+		WeightKV:          "2",
+		WeightWaiting:     "1.25",
+		WeightRunning:     "0",
 		MetricsTimeoutSec: "2.5",
 		MetricsMaxAgeSec:  "15",
 		KVCacheThreshold:  "0.7",
@@ -201,6 +207,11 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 	manifestStr := string(appliedStdin)
 	for _, want := range []string{
 		`value: "least_kv_cache"`,
+		`name: EPP_WEIGHT_KV`,
+		`value: "2"`,
+		`name: EPP_WEIGHT_WAITING`,
+		`value: "1.25"`,
+		`name: EPP_WEIGHT_RUNNING`,
 		`value: "2.5"`,
 		`value: "15"`,
 		`value: "0.7"`,
@@ -488,6 +499,8 @@ func TestDeployGateway_RepairsMissingAIGatewayCRDs(t *testing.T) {
 				return []byte("condition met"), nil
 			case strings.Contains(cmdStr, "get configmap envoy-gateway-config"):
 				return []byte("enableBackend: true\nInferencePool\nai-gateway-controller"), nil
+			case strings.Contains(cmdStr, "auth can-i list inferencepools.inference.networking.k8s.io"):
+				return []byte("yes\n"), nil
 			case strings.Contains(cmdStr, "wait --for=condition=Established") && strings.Contains(cmdStr, "--timeout=1s"):
 				return []byte("not found"), context.DeadlineExceeded
 			case strings.Contains(cmdStr, "get crd ") && strings.Contains(cmdStr, "deletionTimestamp"):
@@ -624,5 +637,159 @@ func TestDeployGateway_ForceConflictsByHelmVersion(t *testing.T) {
 				t.Fatalf("expected eg helm upgrade to end with ' -f -', got %q", helmUpgradeCmds[0])
 			}
 		})
+	}
+}
+
+func TestDeployGateway_AppliesInferencePoolRBACBeforeHelm(t *testing.T) {
+	var commands []string
+	var appliedStdin string
+	deployer := &DefaultKubeDeployer{
+		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+			cmdStr := name + " " + strings.Join(args, " ")
+			commands = append(commands, cmdStr)
+			if cmdStr == "kubectl apply -f -" {
+				appliedStdin = string(stdin)
+			}
+			return []byte("ok"), nil
+		},
+		EnvoyGatewayVersion: "1.9.3",
+		AIGatewayVersion:    "1.2.0",
+	}
+
+	if err := deployer.DeployGateway(context.Background(), true); err != nil {
+		t.Fatalf("DeployGateway failed: %v", err)
+	}
+
+	applyIdx, helmEGIdx, waitEGIdx := -1, -1, -1
+	for i, cmd := range commands {
+		if applyIdx == -1 && cmd == "kubectl apply -f -" {
+			applyIdx = i
+		}
+		if helmEGIdx == -1 && strings.Contains(cmd, "helm upgrade -i eg ") {
+			helmEGIdx = i
+		}
+		if waitEGIdx == -1 && strings.Contains(cmd, "wait --for=condition=Available deployment/envoy-gateway") {
+			waitEGIdx = i
+		}
+	}
+
+	if applyIdx == -1 || helmEGIdx == -1 || waitEGIdx == -1 {
+		t.Fatalf("expected apply, helm upgrade eg, and wait commands; got %v", commands)
+	}
+	if !(applyIdx < helmEGIdx && helmEGIdx < waitEGIdx) {
+		t.Fatalf("expected RBAC apply (%d) before helm upgrade eg (%d) before wait (%d); cmds=%v", applyIdx, helmEGIdx, waitEGIdx, commands)
+	}
+
+	for _, want := range []string{
+		"kind: ClusterRole",
+		"kind: ClusterRoleBinding",
+		"name: envoy-gateway-inferencepool-reader",
+		"inference.networking.k8s.io",
+		"inferencepools",
+		"inferencepools/status",
+		"name: envoy-gateway",
+		"namespace: envoy-gateway-system",
+		"- get",
+		"- list",
+		"- watch",
+	} {
+		if !strings.Contains(appliedStdin, want) {
+			t.Fatalf("expected RBAC manifest to contain %q, got:\n%s", want, appliedStdin)
+		}
+	}
+	for _, forbidden := range []string{"- create", "- delete", "- update", "- patch"} {
+		if strings.Contains(appliedStdin, forbidden) {
+			t.Fatalf("expected least-privilege RBAC manifest without %q, got:\n%s", forbidden, appliedStdin)
+		}
+	}
+}
+
+func TestDeployGateway_RepairsMissingInferencePoolRBAC(t *testing.T) {
+	var appliedRBAC, upgradedEG bool
+	deployer := &DefaultKubeDeployer{
+		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+			cmdStr := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.Contains(cmdStr, "wait --for=condition=Available"):
+				return []byte("condition met"), nil
+			case strings.Contains(cmdStr, "get configmap envoy-gateway-config"):
+				return []byte("enableBackend: true\nInferencePool\nai-gateway-controller"), nil
+			case strings.Contains(cmdStr, "auth can-i list inferencepools.inference.networking.k8s.io"):
+				return []byte("no\n"), context.DeadlineExceeded
+			case cmdStr == "kubectl apply -f -":
+				appliedRBAC = strings.Contains(string(stdin), "envoy-gateway-inferencepool-reader")
+				return []byte("configured"), nil
+			case strings.Contains(cmdStr, "helm upgrade -i eg "):
+				upgradedEG = true
+				return []byte("upgraded"), nil
+			default:
+				return []byte("ok"), nil
+			}
+		},
+		EnvoyGatewayVersion: "1.9.3",
+		AIGatewayVersion:    "1.2.0",
+	}
+
+	if err := deployer.DeployGateway(context.Background(), false); err != nil {
+		t.Fatalf("DeployGateway failed: %v", err)
+	}
+	if !appliedRBAC || !upgradedEG {
+		t.Fatalf("expected missing RBAC to trigger apply and helm upgrade; appliedRBAC=%v upgradedEG=%v", appliedRBAC, upgradedEG)
+	}
+}
+
+func TestDeployGateway_ReturnsErrorWhenInferencePoolRBACApplyFails(t *testing.T) {
+	var helmCalled bool
+	deployer := &DefaultKubeDeployer{
+		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+			cmdStr := name + " " + strings.Join(args, " ")
+			if cmdStr == "kubectl apply -f -" {
+				return []byte("forbidden"), context.DeadlineExceeded
+			}
+			if strings.HasPrefix(cmdStr, "helm upgrade -i eg ") {
+				helmCalled = true
+			}
+			return []byte("ok"), nil
+		},
+		EnvoyGatewayVersion: "1.9.3",
+		AIGatewayVersion:    "1.2.0",
+	}
+
+	err := deployer.DeployGateway(context.Background(), true)
+	if err == nil {
+		t.Fatal("expected error when InferencePool RBAC apply fails")
+	}
+	if !strings.Contains(err.Error(), "InferencePool RBAC") {
+		t.Fatalf("expected error to mention InferencePool RBAC, got: %v", err)
+	}
+	if helmCalled {
+		t.Fatal("expected helm upgrade not to run when RBAC apply fails")
+	}
+}
+
+func TestRemoveGateway_DeletesInferencePoolRBAC(t *testing.T) {
+	var commands []string
+	deployer := &DefaultKubeDeployer{
+		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+			commands = append(commands, name+" "+strings.Join(args, " "))
+			return []byte("ok"), nil
+		},
+	}
+
+	if err := deployer.RemoveGateway(context.Background()); err != nil {
+		t.Fatalf("RemoveGateway failed: %v", err)
+	}
+
+	var deletedBinding, deletedRole bool
+	for _, cmd := range commands {
+		if cmd == "kubectl delete clusterrolebinding envoy-gateway-inferencepool-reader --ignore-not-found=true" {
+			deletedBinding = true
+		}
+		if cmd == "kubectl delete clusterrole envoy-gateway-inferencepool-reader --ignore-not-found=true" {
+			deletedRole = true
+		}
+	}
+	if !deletedBinding || !deletedRole {
+		t.Fatalf("expected ClusterRoleBinding and ClusterRole deletion; deletedBinding=%v deletedRole=%v cmds=%v", deletedBinding, deletedRole, commands)
 	}
 }

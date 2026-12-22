@@ -21,6 +21,9 @@ type EPPDeployOptions struct {
 	OscarClusterID    string
 	OscarVerifySSL    string
 	RoutingMode       string
+	WeightKV          string
+	WeightWaiting     string
+	WeightRunning     string
 	MetricsTimeoutSec string
 	MetricsMaxAgeSec  string
 	KVCacheThreshold  string
@@ -111,6 +114,37 @@ var requiredAIGatewayCRDs = []string{
 	"aiservicebackends.aigateway.envoyproxy.io",
 }
 
+const envoyGatewayInferencePoolRBACName = "envoy-gateway-inferencepool-reader"
+
+const envoyGatewayInferencePoolRBAC = `apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: envoy-gateway-inferencepool-reader
+rules:
+  - apiGroups:
+      - inference.networking.k8s.io
+    resources:
+      - inferencepools
+      - inferencepools/status
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: envoy-gateway-inferencepool-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: envoy-gateway-inferencepool-reader
+subjects:
+  - kind: ServiceAccount
+    name: envoy-gateway
+    namespace: envoy-gateway-system
+`
+
 const envoyGatewayHelmValues = `config:
   envoyGateway:
     gateway:
@@ -176,22 +210,27 @@ func (d *DefaultKubeDeployer) DeployGateway(ctx context.Context, force bool) err
 		return fmt.Errorf("helm not found in PATH: please install helm first")
 	}
 
-	// Idempotency check: are both deployments Available, Backend + InferencePool extensionManager enabled, and AI Gateway CRDs established?
+	// Idempotency check: are both deployments Available, Backend + InferencePool extensionManager enabled, RBAC configured, and AI Gateway CRDs established?
 	if !force {
 		egReady := d.isDeploymentAvailable(ctx, "envoy-gateway-system", "envoy-gateway")
 		aiegReady := d.isDeploymentAvailable(ctx, "envoy-ai-gateway-system", "ai-gateway-controller")
 		backendEnabled := d.isBackendAPIEnabled(ctx)
 		inferencePoolEnabled := d.isInferencePoolExtensionEnabled(ctx)
+		inferencePoolRBACReady := d.isInferencePoolRBACReady(ctx)
 		crdsReady := d.areAIGatewayCRDsEstablished(ctx)
 
-		if egReady && aiegReady && backendEnabled && inferencePoolEnabled && crdsReady {
+		if egReady && aiegReady && backendEnabled && inferencePoolEnabled && inferencePoolRBACReady && crdsReady {
 			return nil
 		}
 	}
 
 	extraArgs := d.helmExtraUpgradeArgs(ctx)
 
-	// 1. Deploy Envoy Gateway (with Backend API + AI Gateway extensionManager + InferencePool v1)
+	// 1. Deploy Envoy Gateway (ensure InferencePool RBAC first so the controller never hits 403 during cache sync)
+	if err := d.applyEnvoyGatewayInferencePoolRBAC(ctx); err != nil {
+		return err
+	}
+
 	egArgs := []string{
 		"upgrade", "-i", "eg", "oci://docker.io/envoyproxy/gateway-helm",
 		"--version", d.EnvoyGatewayVersion,
@@ -462,6 +501,18 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 	if routingMode == "" {
 		routingMode = "composite_score"
 	}
+	weightKV := opts.WeightKV
+	if weightKV == "" {
+		weightKV = "1"
+	}
+	weightWaiting := opts.WeightWaiting
+	if weightWaiting == "" {
+		weightWaiting = "0.5"
+	}
+	weightRunning := opts.WeightRunning
+	if weightRunning == "" {
+		weightRunning = "0.1"
+	}
 	metricsTimeoutSec := opts.MetricsTimeoutSec
 	if metricsTimeoutSec == "" {
 		metricsTimeoutSec = "1.5"
@@ -495,6 +546,9 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		"OSCAR_CLUSTER_ID":            opts.OscarClusterID,
 		"OSCAR_VERIFY_SSL":            opts.OscarVerifySSL,
 		"EPP_ROUTING_MODE":            routingMode,
+		"EPP_WEIGHT_KV":               weightKV,
+		"EPP_WEIGHT_WAITING":          weightWaiting,
+		"EPP_WEIGHT_RUNNING":          weightRunning,
 		"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
 		"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
 		"EPP_KV_CACHE_THRESHOLD":      kvCacheThreshold,
@@ -648,6 +702,9 @@ func (d *DefaultKubeDeployer) RemoveGateway(ctx context.Context) error {
 		}
 	}
 
+	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "clusterrolebinding", envoyGatewayInferencePoolRBACName, "--ignore-not-found=true")
+	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "clusterrole", envoyGatewayInferencePoolRBACName, "--ignore-not-found=true")
+
 	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-ai-gateway-system", "--ignore-not-found=true")
 	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-gateway-system", "--ignore-not-found=true")
 
@@ -671,6 +728,21 @@ func (d *DefaultKubeDeployer) isInferencePoolExtensionEnabled(ctx context.Contex
 		"envoy-gateway-config", "-o", "jsonpath={.data.envoy-gateway\\.yaml}")
 	cfg := string(out)
 	return err == nil && strings.Contains(cfg, "InferencePool") && strings.Contains(cfg, "ai-gateway-controller")
+}
+
+func (d *DefaultKubeDeployer) isInferencePoolRBACReady(ctx context.Context) bool {
+	out, err := d.CommandRunner(ctx, nil, "kubectl", "auth", "can-i",
+		"list", "inferencepools.inference.networking.k8s.io",
+		"--as=system:serviceaccount:envoy-gateway-system:envoy-gateway")
+	return err == nil && strings.EqualFold(strings.TrimSpace(string(out)), "yes")
+}
+
+func (d *DefaultKubeDeployer) applyEnvoyGatewayInferencePoolRBAC(ctx context.Context) error {
+	out, err := d.CommandRunner(ctx, []byte(envoyGatewayInferencePoolRBAC), "kubectl", "apply", "-f", "-")
+	if err != nil {
+		return fmt.Errorf("failed to apply Envoy Gateway InferencePool RBAC: %w (%s)", err, string(out))
+	}
+	return nil
 }
 
 func (d *DefaultKubeDeployer) areAIGatewayCRDsEstablished(ctx context.Context) bool {

@@ -20,6 +20,9 @@ func validBaseSettings() config.Settings {
 		DefaultBackendFQDN:        "qwen2-5-05b-instruct-kserve-workload-svc.oscar-svc.svc.cluster.local",
 		DefaultBackendPort:        8000,
 		RoutingMode:               "composite_score",
+		CompositeWeightKV:         1.0,
+		CompositeWeightWaiting:    0.5,
+		CompositeWeightRunning:    0.1,
 		MetricsScrapeTimeout:      1500 * time.Millisecond,
 		MetricsMaxAge:             10 * time.Second,
 		WorkerWaitTimeout:         30 * time.Second,
@@ -207,6 +210,58 @@ func TestSettingsValidate(t *testing.T) {
 			wantErr:     true,
 			errContains: "max_replicas",
 		},
+		{
+			name: "custom_composite_weights_with_zero_component",
+			mutate: func(s *config.Settings) {
+				s.CompositeWeightKV = 2.0
+				s.CompositeWeightWaiting = 0.0
+				s.CompositeWeightRunning = 0.25
+			},
+		},
+		{
+			name: "negative_composite_weight_rejected",
+			mutate: func(s *config.Settings) {
+				s.CompositeWeightKV = -0.1
+			},
+			wantErr:     true,
+			errContains: "composite_weight_kv",
+		},
+		{
+			name: "nan_composite_weight_rejected",
+			mutate: func(s *config.Settings) {
+				s.CompositeWeightWaiting = math.NaN()
+			},
+			wantErr:     true,
+			errContains: "composite_weight_waiting",
+		},
+		{
+			name: "inf_composite_weight_rejected",
+			mutate: func(s *config.Settings) {
+				s.CompositeWeightRunning = math.Inf(1)
+			},
+			wantErr:     true,
+			errContains: "composite_weight_running",
+		},
+		{
+			name: "all_zero_composite_weights_rejected_in_composite_mode",
+			mutate: func(s *config.Settings) {
+				s.RoutingMode = "composite_score"
+				s.CompositeWeightKV = 0
+				s.CompositeWeightWaiting = 0
+				s.CompositeWeightRunning = 0
+			},
+			wantErr:     true,
+			errContains: "composite_weight",
+		},
+		{
+			name: "all_zero_composite_weights_allowed_outside_composite_mode",
+			mutate: func(s *config.Settings) {
+				s.RoutingMode = "least_kv_cache"
+				s.CompositeWeightKV = 0
+				s.CompositeWeightWaiting = 0
+				s.CompositeWeightRunning = 0
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -279,6 +334,34 @@ func TestFromEnv_ValidationAndFileOverlay(t *testing.T) {
 		t.Setenv("EPP_METRICS_TIMEOUT_SEC", "+Inf")
 		if err := config.FromEnv().Validate(); err == nil {
 			t.Fatal("expected +Inf scrape timeout to fail validation")
+		}
+	})
+
+	t.Run("preserves_zero_weight_from_file_and_env_overrides", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		cfg := config.DefaultFileConfig()
+		zero := 0.0
+		cfg.Defaults.CompositeWeightRunning = &zero
+		if err := config.SaveFileConfig(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("OSCAR_IM_CONFIG", path)
+		t.Setenv("EPP_WEIGHT_KV", "2.5")
+		t.Setenv("EPP_WEIGHT_WAITING", "1.25")
+
+		got := config.FromEnv()
+		if err := got.Validate(); err != nil {
+			t.Fatalf("expected valid settings, got: %v", err)
+		}
+		if got.CompositeWeightKV != 2.5 {
+			t.Fatalf("CompositeWeightKV = %v, want 2.5", got.CompositeWeightKV)
+		}
+		if got.CompositeWeightWaiting != 1.25 {
+			t.Fatalf("CompositeWeightWaiting = %v, want 1.25", got.CompositeWeightWaiting)
+		}
+		if got.CompositeWeightRunning != 0 {
+			t.Fatalf("CompositeWeightRunning = %v, want 0", got.CompositeWeightRunning)
 		}
 	})
 }

@@ -59,6 +59,7 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 	ctx := srv.Context()
 	log.Printf("[EPP-gRPC] New ext_proc bidirectional stream connected from Envoy")
 
+	var lastDecision *domain.RoutingDecision
 	for {
 		select {
 		case <-ctx.Done():
@@ -77,10 +78,13 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 		var resp *extprocv3.ProcessingResponse
 		switch v := req.Request.(type) {
 		case *extprocv3.ProcessingRequest_RequestHeaders:
-			resp = s.handleRequestHeaders(ctx, v.RequestHeaders)
+			var decision domain.RoutingDecision
+			resp, decision = s.processRequestHeaders(ctx, v.RequestHeaders)
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			d := decision
+			lastDecision = &d
 
 		case *extprocv3.ProcessingRequest_RequestBody:
 			resp = &extprocv3.ProcessingResponse{
@@ -97,9 +101,32 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 			}
 
 		case *extprocv3.ProcessingRequest_ResponseHeaders:
+			var headerMutation *extprocv3.HeaderMutation
+			if lastDecision != nil && len(lastDecision.ResponseHeaders) > 0 {
+				var setHeaders []*corev3.HeaderValueOption
+				for k, val := range lastDecision.ResponseHeaders {
+					if strings.EqualFold(k, DestinationEndpointHeader) || !strings.HasPrefix(strings.ToLower(k), "x-oscar-epp-") {
+						continue
+					}
+					setHeaders = append(setHeaders, &corev3.HeaderValueOption{
+						Header: &corev3.HeaderValue{
+							Key:      k,
+							RawValue: []byte(val),
+						},
+						AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+					})
+				}
+				if len(setHeaders) > 0 {
+					headerMutation = &extprocv3.HeaderMutation{SetHeaders: setHeaders}
+				}
+			}
 			resp = &extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_ResponseHeaders{
-					ResponseHeaders: &extprocv3.HeadersResponse{},
+					ResponseHeaders: &extprocv3.HeadersResponse{
+						Response: &extprocv3.CommonResponse{
+							HeaderMutation: headerMutation,
+						},
+					},
 				},
 			}
 
@@ -149,6 +176,14 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 	ctx context.Context,
 	reqHeaders *extprocv3.HttpHeaders,
 ) *extprocv3.ProcessingResponse {
+	resp, _ := s.processRequestHeaders(ctx, reqHeaders)
+	return resp
+}
+
+func (s *GrpcExtProcServer) processRequestHeaders(
+	ctx context.Context,
+	reqHeaders *extprocv3.HttpHeaders,
+) (*extprocv3.ProcessingResponse, domain.RoutingDecision) {
 	headersMap := extractHeaders(reqHeaders)
 
 	reqID := headersMap["x-request-id"]
@@ -176,9 +211,10 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 
 	decision := s.picker.ProcessRequest(ctx, reqCtx)
 	if ctx.Err() != nil {
-		return nil
+		return nil, decision
 	}
 	if decision.Reason == "no_ready_workers" {
+		log.Printf("[EPP-gRPC] Returning 503 for model '%s' (request_id=%s): %s", model, reqID, decision.Reason)
 		return &extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_ImmediateResponse{
 				ImmediateResponse: &extprocv3.ImmediateResponse{
@@ -186,9 +222,10 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 					Body:   []byte("no ready inference workers available"),
 				},
 			},
-		}
+		}, decision
 	}
 	if strings.HasPrefix(decision.Reason, "discovery_error:") {
+		log.Printf("[EPP-gRPC] Returning 503 for model '%s' (request_id=%s): %s", model, reqID, decision.Reason)
 		return &extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_ImmediateResponse{
 				ImmediateResponse: &extprocv3.ImmediateResponse{
@@ -196,10 +233,19 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 					Body:   []byte("inference endpoint discovery failed"),
 				},
 			},
-		}
+		}, decision
 	}
 
 	destinationEndpoint := resolveDestinationEndpoint(decision)
+	log.Printf(
+		"[EPP-gRPC] Routed request_id=%s model='%s' -> endpoint=%s mode=%s telemetry=%s candidates=%d",
+		reqID,
+		model,
+		destinationEndpoint,
+		decision.Mode,
+		decision.ResponseHeaders["x-oscar-epp-telemetry"],
+		decision.CandidateCount,
+	)
 
 	var setHeaders []*corev3.HeaderValueOption
 	for k, v := range decision.ResponseHeaders {
@@ -246,7 +292,7 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 				},
 			},
 		},
-	}
+	}, decision
 }
 
 func extractHeaders(reqHeaders *extprocv3.HttpHeaders) map[string]string {

@@ -25,8 +25,11 @@ type DefaultsConfig struct {
 	HTTPPort                  int     `yaml:"http_port" json:"http_port"`
 	GRPCPort                  int     `yaml:"grpc_port" json:"grpc_port"`
 	WorkerWaitTimeout         int     `yaml:"worker_wait_timeout_sec" json:"worker_wait_timeout_sec"`
-	RoutingMode               string  `yaml:"routing_mode,omitempty" json:"routing_mode,omitempty"`
-	MetricsScrapeTimeoutSec   float64 `yaml:"metrics_scrape_timeout_sec,omitempty" json:"metrics_scrape_timeout_sec,omitempty"`
+	RoutingMode               string   `yaml:"routing_mode,omitempty" json:"routing_mode,omitempty"`
+	CompositeWeightKV         *float64 `yaml:"weight_kv,omitempty" json:"weight_kv,omitempty"`
+	CompositeWeightWaiting    *float64 `yaml:"weight_waiting,omitempty" json:"weight_waiting,omitempty"`
+	CompositeWeightRunning    *float64 `yaml:"weight_running,omitempty" json:"weight_running,omitempty"`
+	MetricsScrapeTimeoutSec   float64  `yaml:"metrics_scrape_timeout_sec,omitempty" json:"metrics_scrape_timeout_sec,omitempty"`
 	MetricsMaxAgeSec          float64 `yaml:"metrics_max_age_sec,omitempty" json:"metrics_max_age_sec,omitempty"`
 	KVCacheUpscaleThreshold   float64 `yaml:"kv_cache_upscale_threshold,omitempty" json:"kv_cache_upscale_threshold,omitempty"`
 	WaitingQueueUpscaleThresh *int    `yaml:"waiting_queue_upscale_threshold,omitempty" json:"waiting_queue_upscale_threshold,omitempty"`
@@ -35,6 +38,10 @@ type DefaultsConfig struct {
 }
 
 func intPtr(v int) *int {
+	return &v
+}
+
+func float64Ptr(v float64) *float64 {
 	return &v
 }
 
@@ -97,6 +104,9 @@ func DefaultFileConfig() *FileConfig {
 			GRPCPort:                  9002,
 			WorkerWaitTimeout:         30,
 			RoutingMode:               "composite_score",
+			CompositeWeightKV:         float64Ptr(1.0),
+			CompositeWeightWaiting:    float64Ptr(0.5),
+			CompositeWeightRunning:    float64Ptr(0.1),
 			MetricsScrapeTimeoutSec:   1.5,
 			MetricsMaxAgeSec:          10.0,
 			KVCacheUpscaleThreshold:   0.80,

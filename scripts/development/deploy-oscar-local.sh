@@ -17,7 +17,7 @@ if [ -n "$existing_cluster" ]; then
             if [ "${ready_replicas:-0}" -ge 1 ]; then
                 log_info "OSCAR is already deployed and ready in '$existing_cluster'. Skipping re-creation."
                 kubectl config use-context "$ctx" &> /dev/null || true
-                bash "$SCRIPT_DIR/deploy-envoy-ai-gateway.sh"
+                log_info "Run 'oscar-im init' to deploy Envoy AI Gateway and EPP on this cluster."
                 exit 0
             fi
         fi
@@ -61,5 +61,5 @@ kubectl -n oscar wait --for=condition=Available deployment/oscar --timeout=180s
 kubectl -n traefik wait --for=condition=Available deployment/traefik --timeout=180s 2> /dev/null || true
 log_info "OSCAR and Traefik deployments verified successfully."
 
-# 6. Deploy Envoy Gateway and Envoy AI Gateway platform infrastructure
-bash "$SCRIPT_DIR/deploy-envoy-ai-gateway.sh"
+# 6. Leave Envoy AI Gateway and EPP deployment to `oscar-im init` (mirrors production OSCAR)
+log_info "OSCAR + KServe cluster is ready. Run 'oscar-im init' to deploy Envoy AI Gateway and EPP."

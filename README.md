@@ -14,7 +14,7 @@ flowchart TD
 ```
 
 - **Envoy AI Gateway**: Ingress proxy handling model routing, API schema validation, token tracking, and rate limiting.
-- **EnvoyExtensionPolicy (`ext_proc`)**: Intercepts requests/responses via gRPC to route them dynamically to the best backend instance.
+- **`InferencePool` + `AIGatewayRoute` (`ext_proc`)**: Attaches the EPP service via `InferencePool.spec.endpointPickerRef` (with `EnvoyExtensionPolicy` kept only as a legacy non-`InferencePool` fallback) so Envoy intercepts requests/responses over TLS gRPC `ext_proc` and routes dynamically to the selected worker pod.
 - **EPP (Endpoint Picker)**: Microservice deployed as an in-cluster Kubernetes Pod (`oscar-inferencemesh-epp:9002`) so Envoy `ext_proc` and vLLM Pod IP `/metrics` scraping operate natively inside the cluster network.
 - **OSCAR**: Serverless computing control plane managing asynchronous workloads, warm pool provisioning, and autoscaling.
 
@@ -87,7 +87,11 @@ go build -C src -o bin/oscar-im ./cmd/oscar-im
 ### 4. Verify Inference
 
 ```bash
+# Simple smoke request
 ./examples/requests/curl-inference.sh "¿Qué es la arquitectura hexagonal?"
+
+# Phase 2.2 (FG-02) end-to-end routing, spoof override, flip, outage/recovery, and 0-worker 503 suite
+./scripts/development/verify-fg02-e2e.sh
 ```
 
 ### 5. Restart or Tear Down

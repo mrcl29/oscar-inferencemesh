@@ -185,6 +185,30 @@ func TestActiveSelector_RejectsStaleUnreachableInvalidAndFallsBackRR(t *testing.
 	}
 }
 
+func TestActiveSelector_MixedFreshAndStaleMetricsPrefersFreshCandidate(t *testing.T) {
+	now := time.Now().UTC()
+	endpoints := []domain.WorkerEndpoint{
+		{Name: "worker-stale", Address: "10.0.0.1", Port: 8000, Ready: true},
+		{Name: "worker-missing", Address: "10.0.0.2", Port: 8000, Ready: true},
+		{Name: "worker-fresh", Address: "10.0.0.3", Port: 8000, Ready: true},
+	}
+	metrics := map[string]domain.EndpointMetrics{
+		"worker-stale": {EndpointName: "worker-stale", KVCacheUsagePerc: 0.0, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: now.Add(-30 * time.Second)},
+		"worker-fresh": {EndpointName: "worker-fresh", KVCacheUsagePerc: 0.70, WaitingRequests: 2, RunningRequests: 1, Reachable: true, ScrapedAt: now},
+	}
+
+	sel := application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second)
+	for i := 0; i < 3; i++ {
+		d := sel.SelectEndpoint(domain.InferenceRequestContext{RequestID: "mixed"}, endpoints, metrics)
+		if d.SelectedEndpoint != "10.0.0.3:8000" {
+			t.Fatalf("iteration %d: expected fresh candidate 10.0.0.3:8000, got %s (%s)", i, d.SelectedEndpoint, d.Reason)
+		}
+		if d.ResponseHeaders["x-oscar-epp-telemetry"] != "fresh" {
+			t.Fatalf("iteration %d: expected fresh telemetry header, got %q", i, d.ResponseHeaders["x-oscar-epp-telemetry"])
+		}
+	}
+}
+
 func TestActiveSelector_DeterministicTieBreakingAndEmptyPool(t *testing.T) {
 	now := time.Now().UTC()
 	sel := application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second)
@@ -237,5 +261,51 @@ func TestPickerService_PreservesDiscoveryError(t *testing.T) {
 	d2 := pickerWithWait.ProcessRequest(context.Background(), domain.InferenceRequestContext{RequestID: "r2", Model: "m"})
 	if !strings.HasPrefix(d2.Reason, "discovery_error:") || !strings.Contains(d2.Reason, "403 forbidden") {
 		t.Fatalf("expected discovery_error with waitTimeout, got %q", d2.Reason)
+	}
+}
+
+func TestActiveSelector_CustomCompositeWeights(t *testing.T) {
+	now := time.Now().UTC()
+	endpoints := []domain.WorkerEndpoint{
+		{Name: "worker-high-kv", Address: "10.0.0.1", Port: 8000, Ready: true},
+		{Name: "worker-high-queue", Address: "10.0.0.2", Port: 8000, Ready: true},
+	}
+	metrics := map[string]domain.EndpointMetrics{
+		"worker-high-kv":    {EndpointName: "worker-high-kv", KVCacheUsagePerc: 0.90, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: now},
+		"worker-high-queue": {EndpointName: "worker-high-queue", KVCacheUsagePerc: 0.10, WaitingRequests: 2, RunningRequests: 0, Reachable: true, ScrapedAt: now},
+	}
+	req := domain.InferenceRequestContext{RequestID: "req-weights", Model: "qwen2-5-05b-instruct"}
+
+	// KV-heavy weights: worker-high-kv = 9.0, worker-high-queue = 1.2 -> picks worker-high-queue.
+	kvHeavy := application.NewActiveSelectorWithWeights(
+		domain.RoutingModeCompositeScore,
+		10*time.Second,
+		application.CompositeWeights{KV: 10.0, Waiting: 0.1, Running: 0.0},
+	)
+	if d := kvHeavy.SelectEndpoint(req, endpoints, metrics); d.SelectedEndpoint != "10.0.0.2:8000" {
+		t.Fatalf("kv-heavy expected 10.0.0.2:8000, got %s (%s)", d.SelectedEndpoint, d.Reason)
+	}
+
+	// Queue-heavy weights: worker-high-kv = 0.09, worker-high-queue = 4.01 -> picks worker-high-kv.
+	queueHeavy := application.NewActiveSelectorWithWeights(
+		domain.RoutingModeCompositeScore,
+		10*time.Second,
+		application.CompositeWeights{KV: 0.1, Waiting: 2.0, Running: 0.0},
+	)
+	if d := queueHeavy.SelectEndpoint(req, endpoints, metrics); d.SelectedEndpoint != "10.0.0.1:8000" {
+		t.Fatalf("queue-heavy expected 10.0.0.1:8000, got %s (%s)", d.SelectedEndpoint, d.Reason)
+	}
+
+	// Invalid (negative / NaN) and all-zero weights fall back to DefaultCompositeWeights (1.0, 0.5, 0.1):
+	// worker-high-kv = 0.90, worker-high-queue = 1.10 -> picks worker-high-kv.
+	for _, bad := range []application.CompositeWeights{
+		{KV: -1.0, Waiting: 0.5, Running: 0.1},
+		{KV: math.NaN(), Waiting: 0.5, Running: 0.1},
+		{KV: 0, Waiting: 0, Running: 0},
+	} {
+		sel := application.NewActiveSelectorWithWeights(domain.RoutingModeCompositeScore, 10*time.Second, bad)
+		if d := sel.SelectEndpoint(req, endpoints, metrics); d.SelectedEndpoint != "10.0.0.1:8000" {
+			t.Fatalf("bad weights %+v expected default fallback 10.0.0.1:8000, got %s (%s)", bad, d.SelectedEndpoint, d.Reason)
+		}
 	}
 }

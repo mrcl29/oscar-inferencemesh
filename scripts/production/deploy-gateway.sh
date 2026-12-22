@@ -17,6 +17,7 @@ log_step() { echo -e "\n${CYAN}${BOLD}===> $1${NC}"; }
 
 ENVOY_GATEWAY_VERSION="${ENVOY_GATEWAY_VERSION:-1.9.3}"
 AI_GATEWAY_VERSION="${AI_GATEWAY_VERSION:-1.2.0}"
+INFERENCE_POOL_RBAC_NAME="envoy-gateway-inferencepool-reader"
 
 UNINSTALL=false
 while [[ $# -gt 0 ]]; do
@@ -97,6 +98,10 @@ if [ "$UNINSTALL" = true ]; then
         helm uninstall eg -n envoy-gateway-system --wait || true
     fi
 
+    log_info "Cleaning up Envoy Gateway InferencePool RBAC..."
+    kubectl delete clusterrolebinding "$INFERENCE_POOL_RBAC_NAME" --ignore-not-found=true
+    kubectl delete clusterrole "$INFERENCE_POOL_RBAC_NAME" --ignore-not-found=true
+
     log_info "Cleaning up namespaces..."
     kubectl delete namespace envoy-ai-gateway-system --ignore-not-found=true
     kubectl delete namespace envoy-gateway-system --ignore-not-found=true
@@ -129,6 +134,7 @@ eg_ready=false
 aieg_ready=false
 backend_enabled=false
 inference_pool_enabled=false
+inference_pool_rbac_ready=false
 aigw_crds_ready=false
 
 if [ "${FORCE:-false}" != "true" ]; then
@@ -145,6 +151,10 @@ if [ "${FORCE:-false}" != "true" ]; then
     if echo "$eg_cfg" | grep -q "InferencePool" && echo "$eg_cfg" | grep -q "ai-gateway-controller"; then
         inference_pool_enabled=true
     fi
+    if kubectl auth can-i list inferencepools.inference.networking.k8s.io \
+        --as=system:serviceaccount:envoy-gateway-system:envoy-gateway &> /dev/null; then
+        inference_pool_rbac_ready=true
+    fi
     if kubectl wait --for=condition=Established \
         crd/aigatewayroutes.aigateway.envoyproxy.io \
         crd/aiservicebackends.aigateway.envoyproxy.io \
@@ -152,7 +162,7 @@ if [ "${FORCE:-false}" != "true" ]; then
         aigw_crds_ready=true
     fi
 
-    if [ "$eg_ready" = true ] && [ "$aieg_ready" = true ] && [ "$backend_enabled" = true ] && [ "$inference_pool_enabled" = true ] && [ "$aigw_crds_ready" = true ]; then
+    if [ "$eg_ready" = true ] && [ "$aieg_ready" = true ] && [ "$backend_enabled" = true ] && [ "$inference_pool_enabled" = true ] && [ "$inference_pool_rbac_ready" = true ] && [ "$aigw_crds_ready" = true ]; then
         log_info "Envoy Gateway and Envoy AI Gateway are already deployed, CRDs established, and Available. Skipping installation."
         exit 0
     fi
@@ -160,6 +170,36 @@ fi
 
 # 1. Deploy Envoy Gateway (with Backend API + AI Gateway extensionManager + InferencePool v1)
 log_step "1. Deploying Envoy Gateway (v${ENVOY_GATEWAY_VERSION})..."
+log_info "Ensuring Envoy Gateway RBAC for InferencePool (inference.networking.k8s.io)..."
+kubectl apply -f - << 'EOF'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: envoy-gateway-inferencepool-reader
+rules:
+  - apiGroups:
+      - inference.networking.k8s.io
+    resources:
+      - inferencepools
+      - inferencepools/status
+    verbs:
+      - get
+      - list
+      - watch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: envoy-gateway-inferencepool-reader
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: envoy-gateway-inferencepool-reader
+subjects:
+  - kind: ServiceAccount
+    name: envoy-gateway
+    namespace: envoy-gateway-system
+EOF
 helm upgrade -i eg oci://docker.io/envoyproxy/gateway-helm \
     --version "$ENVOY_GATEWAY_VERSION" \
     --namespace envoy-gateway-system \

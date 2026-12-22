@@ -44,7 +44,7 @@ flowchart LR
 | Phase | Scope / Domain | Gap IDs | Priority & Rationale | TFM Alignment |
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 1** | Security, startup validation & repo consistency | `RB-01`, `RB-03`, drift | **Done.** In-cluster TLS verification, startup validation, env propagation, and manifest/doc drift cleanup completed. | Sec. 3.1–3.2, baseline reliability |
-| **Phase 2** | Bounded metrics scraping & end-to-end routing proof | `FG-04`, `FG-02` | **Critical.** Proves Envoy actually routes to the EPP-chosen pod using valid, non-blocking telemetry. | Obj. 2 (EPP + Gateway), Ch. 3.2 |
+| **Phase 2** | Bounded metrics scraping & end-to-end routing proof | `FG-04`, `FG-02` | **Mostly done.** Phase 2.2 (`FG-02`) E2E routing & configurable weights completed; Phase 2.1 GPU pod metrics verification remains open. | Obj. 2 (EPP + Gateway), Ch. 3.2 |
 | **Phase 3** | OSCAR control-plane transport & container secret wiring | `FG-06`, container gap | **Critical.** Unblocks real scaling from inside the EPP pod (currently `stub-no-cli` in Alpine). | Obj. 3 (OSCAR integration), Ch. 3.3 |
 | **Phase 4** | Active elastic autoscaling & lifecycle reconciliation | `FG-05`, `FG-07` | **High.** Delivers threshold-based FDL scaling, cooldown, cold-start coalescing, and non-HTTP control loop. | Obj. 3 (cold-start & elasticity), Ch. 3.3 |
 | **Phase 5** | Multi-cluster discovery & cross-cluster routing | `FG-08` | **Medium-High.** Enables federation across OSCAR clusters without pod-name collisions or failure masking. | Proposal core goal, Ch. 2.1.4 & 3.1 |
@@ -106,10 +106,10 @@ flowchart LR
   - New: `src/internal/infrastructure/metrics/vllm_metrics_scraper_test.go`
   - `src/internal/domain/models.go` (if adding token-backlog or prefix-cache fields)
 - **Tasks:**
-  - [ ] Harden `ParsePrometheusText`: check `scanner.Err()`, verify required vLLM gauges were actually parsed, reject `NaN`/`Inf`/negative values, and mark empty, malformed, or incomplete payloads as `Reachable: false` (never zero-load healthy).
-  - [ ] Move repeated serial request-path scraping out of the critical per-request path into bounded concurrent collection and/or a background freshness-aware snapshot cache honoring `MetricsScrapeTimeout` and `MetricsMaxAge`.
-  - [ ] Verify the exact Prometheus metrics exposed by the target vLLM runtime (`ghcr.io/grycap/kserve-vllm-openai-cpu` and GPU images); either scrape explicit token-backlog/prefix-cache metrics if exported or explicitly scope the telemetry contract and document request-queue vs. token-queue semantics.
-  - [ ] Create `vllm_metrics_scraper_test.go` testing valid payloads, empty/malformed payloads, `NaN`/`Inf`/negative values, missing gauges, HTTP errors, context cancellation, concurrency bounds, and cache freshness.
+  - [x] Harden `ParsePrometheusText`: check `scanner.Err()`, verify required vLLM gauges were actually parsed, reject `NaN`/`Inf`/negative values, and mark empty, malformed, or incomplete payloads as `Reachable: false` (never zero-load healthy).
+  - [x] Move repeated serial request-path scraping out of the critical per-request path into bounded concurrent collection and/or a background freshness-aware snapshot cache honoring `MetricsScrapeTimeout` and `MetricsMaxAge`.
+  - [ ] Verify the exact Prometheus metrics exposed by the target vLLM runtime (`ghcr.io/grycap/kserve-vllm-openai-cpu` and GPU images) on a live pod; request-queue vs. token-queue semantics are explicitly scoped and documented in code and README.
+  - [x] Create `vllm_metrics_scraper_test.go` testing valid payloads, empty/malformed payloads, `NaN`/`Inf`/negative values, missing gauges, HTTP errors, context cancellation, concurrency bounds, and cache freshness.
 - **Acceptance criteria:** Request-path latency is decoupled from slow worker scrapes, malformed `/metrics` responses never score as zero load, and `go test ./internal/infrastructure/metrics/...` passes thoroughly.
 
 ### 2.2 Prove Effective Selected-Worker Routing & Fail-Open Behavior (`FG-02`)
@@ -122,12 +122,12 @@ flowchart LR
   - `src/internal/application/picker_service_test.go`
   - `scripts/development/deploy-qwen-two-pods.sh`
 - **Tasks:**
-  - [ ] Validate `InferencePool` + `AIGatewayRoute` + TLS `GrpcExtProcServer` phase negotiation against a deployed Envoy AI Gateway with 2+ vLLM worker replicas.
-  - [ ] Prove real traffic reaches the exact worker pod selected by EPP (correlating EPP selection logs/headers with target pod access logs or per-pod vLLM request counters), not only inspecting `x-oscar-epp-*` headers.
-  - [ ] Verify `FailOpen` behavior when EPP is scaled down/unreachable, and `503 Service Unavailable` behavior when 0 workers are ready.
-  - [ ] Decide on routing scorer completeness vs. thesis scope: either add configurable composite weights and/or prefix-cache affinity (`prefix-cache-scorer`) in `ActiveSelector`, or keep KV/queue/composite scoring as the implemented scope and document prefix-cache trees explicitly in Chapter 5 as future work.
-  - [ ] Add `ActiveSelector` tests in `picker_service_test.go` covering readiness filtering, stale/missing metrics fallback, discovery errors, tie-breaking, and composite/KV/queue modes.
-- **Acceptance criteria:** Real inference requests land on the EPP-selected pod across multi-pod runs, `FailOpen` passes traffic when EPP is absent, and `ActiveSelector` behavior is covered by unit tests.
+  - [x] Validate `InferencePool` + `AIGatewayRoute` + TLS `GrpcExtProcServer` phase negotiation against a deployed Envoy AI Gateway with 2+ worker replicas (verified via [`scripts/development/verify-fg02-e2e.sh`](scripts/development/verify-fg02-e2e.sh)).
+  - [x] Prove real traffic reaches the exact worker pod selected by EPP (telemetry steering, load flip, spoofed `x-gateway-destination-endpoint` override, `x-oscar-epp-*` response headers echoed via `RawValue`, and live `qwen2-5-05b-instruct` `vllm:prompt_tokens_total` + access log correlation).
+  - [x] Verify `503 Service Unavailable` behavior when 0 workers are ready (HTTP `503` in `30s` with EPP body `no ready inference workers available`) and EPP outage/recovery behavior. **Verified upstream limitation:** Envoy Gateway v1.9.3 + AI Gateway v1.2.0 translates `InferencePool.spec.endpointPickerRef.failureMode: FailOpen` as an `ORIGINAL_DST` cluster with `ext_proc` lacking `failure_mode_allow: true`, so scaling EPP to `0` returns HTTP `500` (`ext_proc_error_gRPC_error_14`) and recovers cleanly to HTTP `200` once EPP is restored.
+  - [x] Decide on routing scorer completeness vs. thesis scope: configurable `composite_score` weights (`EPP_WEIGHT_KV`, `EPP_WEIGHT_WAITING`, `EPP_WEIGHT_RUNNING`; defaults `1.0`, `0.5`, `0.1`) implemented and propagated end-to-end; `prefix-cache-scorer` explicitly deferred to Thesis Chapter 5 (Future Work) because vLLM `/metrics` exposes only aggregate prefix-cache counters rather than per-pod prefix radix trees.
+  - [x] Add `ActiveSelector` and `GrpcExtProcServer` tests in `picker_service_test.go` and `grpc_server_test.go` covering readiness filtering, stale/missing/mixed metrics fallback, discovery errors (`503`), spoofed header override/removal, `ResponseHeaders` echo with `RawValue`, tie-breaking, and composite/KV/queue modes.
+- **Acceptance criteria:** Real inference requests land on the EPP-selected pod across multi-pod runs, `0`-worker `503` and EPP outage/recovery behaviors are documented and verified (upstream Envoy Gateway v1.9.3 does not honor `FailOpen` without `failure_mode_allow: true`), and `ActiveSelector` + `GrpcExtProcServer` behavior is covered by unit tests.
 
 ---
 
@@ -275,7 +275,7 @@ flowchart LR
 
 | TFM Objective (Proposal / Thesis Ch.) | Gap IDs | Phase | Primary Files | Current Status |
 | :--- | :--- | :--- | :--- | :--- |
-| Architecture & Gateway API Inference Extension decoupling (Ch. 2, 3.1) | `RB-02`, `FG-02` | Phases 1–2 | `grpc_server.go`, `aigateway-route.yaml`, `deployer.go` | Partial (manifests & gRPC TLS wired; live end-to-end routing proof pending) |
+| Architecture & Gateway API Inference Extension decoupling (Ch. 2, 3.1) | `RB-02`, `FG-02` | Phases 1–2 | `grpc_server.go`, `aigateway-route.yaml`, `deployer.go`, `verify-fg02-e2e.sh` | Done (E2E verified; EG v1.9.3 `FailOpen` limitation & Ch. 5 prefix-cache future work documented) |
 | Intelligent real-time EPP routing by KV-cache & queue saturation (Ch. 3.2) | `FG-01`, `FG-03`, `FG-04` | Phase 2 | `picker_service.go`, `endpoint_discovery.go`, `vllm_metrics_scraper.go` | Partial (`ActiveSelector` & ready-pod discovery done; bounded/strict telemetry pending) |
 | Security & startup config hardening | `RB-01`, `RB-03` | Phase 1 | `endpoint_discovery.go`, `settings.go`, `epp-deployment.yaml` | Done |
 | OSCAR control-plane lifecycle & FDL elastic autoscaling (Ch. 3.3) | `FG-06`, `FG-05`, `FG-07` | Phases 3–4 | `oscar_client.go`, `Dockerfile.epp`, `autoscaler_service.go`, `server.go` | Pending (OSCAR apply is no-op; container lacks `oscar-cli`; controller tied to `/verify`) |

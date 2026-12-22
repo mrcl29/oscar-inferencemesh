@@ -3,6 +3,7 @@ package extproc
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"testing"
 	"time"
@@ -229,5 +230,162 @@ func TestStartGrpcServerServesTLSForInferencePool(t *testing.T) {
 	}
 	if got != "10.244.0.62:8000" {
 		t.Fatalf("got %s=%q, want 10.244.0.62:8000", DestinationEndpointHeader, got)
+	}
+}
+
+type failingDiscovery struct {
+	err error
+}
+
+func (f failingDiscovery) ListEndpoints(context.Context, string) ([]domain.WorkerEndpoint, error) {
+	return nil, f.err
+}
+
+type emptyDestinationSelector struct{}
+
+func (emptyDestinationSelector) SelectEndpoint(
+	reqCtx domain.InferenceRequestContext,
+	_ []domain.WorkerEndpoint,
+	_ map[string]domain.EndpointMetrics,
+) domain.RoutingDecision {
+	return domain.RoutingDecision{
+		RequestID:        reqCtx.RequestID,
+		Model:            reqCtx.Model,
+		Mode:             domain.RoutingModePassThrough,
+		SelectedEndpoint: "",
+		Reason:           "delegate_without_destination_override",
+		CandidateCount:   1,
+		ResponseHeaders: map[string]string{
+			"x-oscar-epp-mode":     string(domain.RoutingModePassThrough),
+			"x-oscar-epp-verified": "true",
+		},
+	}
+}
+
+func TestHandleRequestHeadersOverridesSpoofedDestinationAndRemovesWhenEmpty(t *testing.T) {
+	workers := staticWorkers{
+		{Name: "worker-busy", Address: "10.244.0.10", Port: 8000, ModelName: "qwen2-5-05b-instruct", Ready: true},
+		{Name: "worker-idle", Address: "10.244.0.11", Port: 8000, ModelName: "qwen2-5-05b-instruct", Ready: true},
+	}
+	now := time.Now().UTC()
+	metrics := staticMetrics{
+		"worker-busy": {EndpointName: "worker-busy", KVCacheUsagePerc: 0.90, WaitingRequests: 5, RunningRequests: 2, Reachable: true, ScrapedAt: now},
+		"worker-idle": {EndpointName: "worker-idle", KVCacheUsagePerc: 0.05, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: now},
+	}
+	selector := application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second)
+	picker := application.NewEndpointPickerServiceWithWaitTimeout(workers, metrics, selector, time.Second)
+	srv := NewGrpcExtProcServer(config.Settings{ModelName: "qwen2-5-05b-instruct"}, picker)
+
+	reqHeaders := &extprocv3.HttpHeaders{
+		Headers: &corev3.HeaderMap{
+			Headers: []*corev3.HeaderValue{
+				{Key: "x-ai-eg-model", RawValue: []byte("qwen2-5-05b-instruct")},
+				{Key: DestinationEndpointHeader, RawValue: []byte("10.244.0.10:8000")},
+			},
+		},
+	}
+	resp := srv.handleRequestHeaders(context.Background(), reqHeaders)
+	hm := resp.GetRequestHeaders().GetResponse().GetHeaderMutation()
+	if hm == nil {
+		t.Fatalf("expected HeaderMutation, got %+v", resp)
+	}
+	foundDest := ""
+	for _, opt := range hm.GetSetHeaders() {
+		if opt.GetHeader().GetKey() == DestinationEndpointHeader {
+			foundDest = string(opt.GetHeader().GetRawValue())
+			if opt.GetAppendAction() != corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD {
+				t.Fatalf("expected OVERWRITE_IF_EXISTS_OR_ADD for spoofed %s", DestinationEndpointHeader)
+			}
+		}
+	}
+	if foundDest != "10.244.0.11:8000" {
+		t.Fatalf("expected spoofed destination to be overridden to 10.244.0.11:8000, got %q", foundDest)
+	}
+
+	// Selector returns empty destinationEndpoint -> RemoveHeaders strips caller-supplied destination header.
+	ptPicker := application.NewEndpointPickerService(workers, noMetrics{}, emptyDestinationSelector{})
+	ptSrv := NewGrpcExtProcServer(config.Settings{ModelName: "qwen2-5-05b-instruct"}, ptPicker)
+	ptResp := ptSrv.handleRequestHeaders(context.Background(), reqHeaders)
+	removed := ptResp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders()
+	foundRemoved := false
+	for _, r := range removed {
+		if r == DestinationEndpointHeader {
+			foundRemoved = true
+		}
+	}
+	if !foundRemoved {
+		t.Fatalf("expected %s to be removed when destinationEndpoint is empty, got %v", DestinationEndpointHeader, removed)
+	}
+}
+
+func TestDiscoveryErrorProducesExtProc503(t *testing.T) {
+	picker := application.NewEndpointPickerService(
+		failingDiscovery{err: errors.New("k8s api 403 forbidden")},
+		noMetrics{},
+		application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second),
+	)
+	srv := NewGrpcExtProcServer(config.Settings{ModelName: "qwen2-5-05b-instruct"}, picker)
+	resp := srv.handleRequestHeaders(context.Background(), &extprocv3.HttpHeaders{})
+	if resp.GetImmediateResponse() == nil {
+		t.Fatalf("expected ImmediateResponse 503, got %+v", resp)
+	}
+	if resp.GetImmediateResponse().GetStatus().GetCode() != 503 {
+		t.Fatalf("status = %v, want 503", resp.GetImmediateResponse().GetStatus().GetCode())
+	}
+	if string(resp.GetImmediateResponse().GetBody()) != "inference endpoint discovery failed" {
+		t.Fatalf("body = %q, want discovery failure message", string(resp.GetImmediateResponse().GetBody()))
+	}
+}
+
+func TestProcessEchoesOscarHeadersOnResponseHeadersWithRawValue(t *testing.T) {
+	workers := staticWorkers{
+		{Name: "worker-1", Address: "10.244.0.12", Port: 8000, ModelName: "qwen2-5-05b-instruct", Ready: true},
+	}
+	selector := application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second)
+	picker := application.NewEndpointPickerServiceWithWaitTimeout(workers, noMetrics{}, selector, time.Second)
+	srv := NewGrpcExtProcServer(config.Settings{ModelName: "qwen2-5-05b-instruct"}, picker)
+
+	stream := &mockExtProcStream{
+		ctx: context.Background(),
+		reqs: []*extprocv3.ProcessingRequest{
+			{Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{
+					Headers: []*corev3.HeaderValue{
+						{Key: "x-ai-eg-model", RawValue: []byte("qwen2-5-05b-instruct")},
+						{Key: "x-request-id", RawValue: []byte("req-echo-1")},
+					},
+				},
+			}}},
+			{Request: &extprocv3.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extprocv3.HttpHeaders{}}},
+		},
+	}
+	if err := srv.Process(stream); err != nil {
+		t.Fatalf("Process returned error: %v", err)
+	}
+	if len(stream.sent) != 2 {
+		t.Fatalf("expected 2 responses, got %d", len(stream.sent))
+	}
+	hm := stream.sent[1].GetResponseHeaders().GetResponse().GetHeaderMutation()
+	if hm == nil || len(hm.GetSetHeaders()) == 0 {
+		t.Fatalf("expected ResponseHeaders HeaderMutation with x-oscar-epp-* headers, got %+v", stream.sent[1])
+	}
+	got := map[string]string{}
+	for _, opt := range hm.GetSetHeaders() {
+		if opt.GetHeader().GetValue() != "" {
+			t.Fatalf("expected empty Value when RawValue is set for %s, got %q", opt.GetHeader().GetKey(), opt.GetHeader().GetValue())
+		}
+		if opt.GetAppendAction() != corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD {
+			t.Fatalf("expected OVERWRITE_IF_EXISTS_OR_ADD on %s", opt.GetHeader().GetKey())
+		}
+		if opt.GetHeader().GetKey() == DestinationEndpointHeader {
+			t.Fatalf("must not echo %s in ResponseHeaders", DestinationEndpointHeader)
+		}
+		got[opt.GetHeader().GetKey()] = string(opt.GetHeader().GetRawValue())
+	}
+	if got["x-oscar-epp-selected-worker"] != "worker-1" {
+		t.Fatalf("expected x-oscar-epp-selected-worker=worker-1, got %q", got["x-oscar-epp-selected-worker"])
+	}
+	if got["x-oscar-epp-request-id"] != "req-echo-1" {
+		t.Fatalf("expected x-oscar-epp-request-id=req-echo-1, got %q", got["x-oscar-epp-request-id"])
 	}
 }

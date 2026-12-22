@@ -25,10 +25,18 @@ func buildSelector(settings config.Settings) domain.EndpointSelectorPort {
 	if mode == domain.RoutingModePassThrough {
 		return application.NewPassThroughSelector()
 	}
-	return application.NewActiveSelector(mode, settings.MetricsMaxAge)
+	return application.NewActiveSelectorWithWeights(
+		mode,
+		settings.MetricsMaxAge,
+		application.CompositeWeights{
+			KV:      settings.CompositeWeightKV,
+			Waiting: settings.CompositeWeightWaiting,
+			Running: settings.CompositeWeightRunning,
+		},
+	)
 }
 
-func buildServer(settings config.Settings) *extproc.Server {
+func buildServer(settings config.Settings) (*extproc.Server, func()) {
 	discovery := k8s.NewEndpointDiscoveryAdapter(settings)
 	metricsCollector := metrics.NewVllmPrometheusAdapter(settings)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
@@ -51,7 +59,7 @@ func buildServer(settings config.Settings) *extproc.Server {
 		oscarClient,
 	)
 
-	return extproc.NewServer(settings, pickerService, autoscaler)
+	return extproc.NewServer(settings, pickerService, autoscaler), metricsCollector.Close
 }
 
 func main() {
@@ -75,7 +83,8 @@ func main() {
 		log.Fatalf("[EPP] Invalid configuration: %v", err)
 	}
 
-	server := buildServer(settings)
+	server, cleanup := buildServer(settings)
+	defer cleanup()
 
 	if *selfCheck {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -91,13 +100,18 @@ func main() {
 
 		encoded, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
+			cancel()
+			cleanup()
 			log.Fatalf("failed to serialize verification report: %v", err)
 		}
 		fmt.Println(string(encoded))
+		cancel()
+		cleanup()
 		os.Exit(0)
 	}
 
 	if err := server.ListenAndServe(); err != nil {
+		cleanup()
 		log.Fatalf("[EPP] Server exited with error: %v", err)
 	}
 }
