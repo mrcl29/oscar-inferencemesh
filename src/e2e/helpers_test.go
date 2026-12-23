@@ -197,7 +197,12 @@ func (w *mockVLLMWorker) setDelay(d time.Duration) {
 }
 
 func (w *mockVLLMWorker) endpoint(modelName string) domain.WorkerEndpoint {
+	return w.endpointInCluster("", modelName)
+}
+
+func (w *mockVLLMWorker) endpointInCluster(clusterID, modelName string) domain.WorkerEndpoint {
 	return domain.WorkerEndpoint{
+		ClusterID: clusterID,
 		Name:      w.name,
 		Address:   w.host,
 		Port:      w.port,

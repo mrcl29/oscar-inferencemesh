@@ -356,7 +356,7 @@ func TestVllmPrometheusAdapter_HTTPResponsesAndErrors(t *testing.T) {
 			defer adapter.Close()
 
 			res := adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-			got := res[ep.Name]
+			got := res[ep.Key()]
 			if got.Reachable != tt.reachable {
 				t.Fatalf("expected Reachable=%v, got %v (snapshot=%+v)", tt.reachable, got.Reachable, got)
 			}
@@ -405,8 +405,8 @@ func TestVllmPrometheusAdapter_BoundedConcurrency(t *testing.T) {
 		t.Fatalf("expected %d results, got %d", len(endpoints), len(res))
 	}
 	for _, ep := range endpoints {
-		if !res[ep.Name].Reachable {
-			t.Fatalf("expected %s to be reachable", ep.Name)
+		if !res[ep.Key()].Reachable {
+			t.Fatalf("expected %s to be reachable", ep.Key())
 		}
 	}
 	if gotPeak := atomic.LoadInt32(&peak); gotPeak > 2 {
@@ -438,7 +438,7 @@ func TestVllmPrometheusAdapter_ContextCancellation(t *testing.T) {
 
 		ep := endpointFromURL(t, "worker-0", srv.URL)
 		res := adapter.CollectAll(ctx, []domain.WorkerEndpoint{ep})
-		if res[ep.Name].Reachable {
+		if res[ep.Key()].Reachable {
 			t.Fatalf("expected unreachable snapshot on canceled context")
 		}
 		if gotCalls := atomic.LoadInt32(&calls); gotCalls != 0 {
@@ -478,11 +478,11 @@ func TestVllmPrometheusAdapter_ContextCancellation(t *testing.T) {
 		slowEp := endpointFromURL(t, "slow-worker", slowSrv.URL)
 
 		res := adapter.CollectAll(ctx, []domain.WorkerEndpoint{fastEp, slowEp})
-		if !res[fastEp.Name].Reachable || res[fastEp.Name].KVCacheUsagePerc != 0.25 {
-			t.Fatalf("expected fast worker valid metric to be preserved, got %+v", res[fastEp.Name])
+		if !res[fastEp.Key()].Reachable || res[fastEp.Key()].KVCacheUsagePerc != 0.25 {
+			t.Fatalf("expected fast worker valid metric to be preserved, got %+v", res[fastEp.Key()])
 		}
-		if res[slowEp.Name].Reachable {
-			t.Fatalf("expected slow worker to be unreachable on deadline exceeded, got %+v", res[slowEp.Name])
+		if res[slowEp.Key()].Reachable {
+			t.Fatalf("expected slow worker to be unreachable on deadline exceeded, got %+v", res[slowEp.Key()])
 		}
 	})
 }
@@ -537,11 +537,12 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	defer adapter.Close()
 
 	ep := endpointFromURL(t, "worker-cache", srv.URL)
+	epKey := ep.Key()
 
 	// 1. Cold miss -> scrapes once.
 	res := adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-	if !res[ep.Name].Reachable || res[ep.Name].KVCacheUsagePerc != 0.20 {
-		t.Fatalf("cold miss failed: %+v", res[ep.Name])
+	if !res[epKey].Reachable || res[epKey].KVCacheUsagePerc != 0.20 {
+		t.Fatalf("cold miss failed: %+v", res[epKey])
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("expected 1 call after cold miss, got %d", got)
@@ -551,8 +552,8 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	respKV.Store(0.50)
 	advance(1 * time.Second)
 	res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-	if res[ep.Name].KVCacheUsagePerc != 0.20 {
-		t.Fatalf("expected cached value 0.20, got %v", res[ep.Name].KVCacheUsagePerc)
+	if res[epKey].KVCacheUsagePerc != 0.20 {
+		t.Fatalf("expected cached value 0.20, got %v", res[epKey].KVCacheUsagePerc)
 	}
 	if got := atomic.LoadInt32(&calls); got != 1 {
 		t.Fatalf("expected still 1 call on fresh hit, got %d", got)
@@ -571,14 +572,14 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Fatalf("soft-stale hit blocked request path for %v", elapsed)
 	}
-	if res[ep.Name].KVCacheUsagePerc != 0.20 {
-		t.Fatalf("expected soft-stale cached value 0.20, got %v", res[ep.Name].KVCacheUsagePerc)
+	if res[epKey].KVCacheUsagePerc != 0.20 {
+		t.Fatalf("expected soft-stale cached value 0.20, got %v", res[epKey].KVCacheUsagePerc)
 	}
 
 	// Second call while background refresh is in flight should still not start another scrape.
 	res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-	if res[ep.Name].KVCacheUsagePerc != 0.20 {
-		t.Fatalf("expected soft-stale value during in-flight refresh, got %v", res[ep.Name].KVCacheUsagePerc)
+	if res[epKey].KVCacheUsagePerc != 0.20 {
+		t.Fatalf("expected soft-stale value during in-flight refresh, got %v", res[epKey].KVCacheUsagePerc)
 	}
 
 	// Release background refresh and wait briefly for cache update.
@@ -586,13 +587,13 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(deadline) {
 		res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-		if res[ep.Name].KVCacheUsagePerc == 0.50 {
+		if res[epKey].KVCacheUsagePerc == 0.50 {
 			break
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	if res[ep.Name].KVCacheUsagePerc != 0.50 {
-		t.Fatalf("expected updated value 0.50 after background refresh, got %v", res[ep.Name].KVCacheUsagePerc)
+	if res[epKey].KVCacheUsagePerc != 0.50 {
+		t.Fatalf("expected updated value 0.50 after background refresh, got %v", res[epKey].KVCacheUsagePerc)
 	}
 	if got := atomic.LoadInt32(&calls); got != 2 {
 		t.Fatalf("expected exactly 2 calls after singleflight background refresh, got %d", got)
@@ -606,8 +607,8 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	respKV.Store(0.75)
 	advance(11 * time.Second)
 	res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-	if res[ep.Name].KVCacheUsagePerc != 0.75 {
-		t.Fatalf("expected synchronous refresh value 0.75, got %v", res[ep.Name].KVCacheUsagePerc)
+	if res[epKey].KVCacheUsagePerc != 0.75 {
+		t.Fatalf("expected synchronous refresh value 0.75, got %v", res[epKey].KVCacheUsagePerc)
 	}
 	if got := atomic.LoadInt32(&calls); got != 3 {
 		t.Fatalf("expected 3 calls after hard expiry, got %d", got)
@@ -617,7 +618,7 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	returnError.Store(true)
 	advance(11 * time.Second)
 	res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-	if res[ep.Name].Reachable {
+	if res[epKey].Reachable {
 		t.Fatalf("expected unreachable snapshot on HTTP 503")
 	}
 	if got := atomic.LoadInt32(&calls); got != 4 {
@@ -625,7 +626,7 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	}
 	advance(1 * time.Second) // < failureTTL (2s)
 	res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-	if res[ep.Name].Reachable {
+	if res[epKey].Reachable {
 		t.Fatalf("expected cached unreachable snapshot within failureTTL")
 	}
 	if got := atomic.LoadInt32(&calls); got != 4 {
@@ -637,8 +638,8 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	respKV.Store(0.15)
 	advance(2 * time.Second)
 	res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-	if !res[ep.Name].Reachable || res[ep.Name].KVCacheUsagePerc != 0.15 {
-		t.Fatalf("expected recovery after failureTTL, got %+v", res[ep.Name])
+	if !res[epKey].Reachable || res[epKey].KVCacheUsagePerc != 0.15 {
+		t.Fatalf("expected recovery after failureTTL, got %+v", res[epKey])
 	}
 	if got := atomic.LoadInt32(&calls); got != 5 {
 		t.Fatalf("expected 5 calls after recovery, got %d", got)
@@ -651,8 +652,8 @@ func TestVllmPrometheusAdapter_CacheFreshnessAndBackgroundRefresh(t *testing.T) 
 	defer altSrv.Close()
 	epSameNameNewAddr := endpointFromURL(t, ep.Name, altSrv.URL)
 	res = adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{epSameNameNewAddr})
-	if !res[ep.Name].Reachable || res[ep.Name].KVCacheUsagePerc != 0.88 {
-		t.Fatalf("expected new cache key for updated endpoint address, got %+v", res[ep.Name])
+	if !res[epKey].Reachable || res[epKey].KVCacheUsagePerc != 0.88 {
+		t.Fatalf("expected new cache key for updated endpoint address, got %+v", res[epKey])
 	}
 }
 
@@ -687,7 +688,7 @@ func TestVllmPrometheusAdapter_SingleflightCoalescing(t *testing.T) {
 		go func(idx int) {
 			defer wg.Done()
 			res := adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
-			results[idx] = res[ep.Name]
+			results[idx] = res[ep.Key()]
 		}(i)
 	}
 
@@ -702,5 +703,44 @@ func TestVllmPrometheusAdapter_SingleflightCoalescing(t *testing.T) {
 		if !got.Reachable || got.KVCacheUsagePerc != 0.44 {
 			t.Fatalf("caller %d expected valid coalesced snapshot, got %+v", i, got)
 		}
+	}
+}
+
+func TestVllmPrometheusAdapter_CollisionSafeAcrossClusters(t *testing.T) {
+	srvA := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(formatMetrics(0.95, 8, 4)))
+	}))
+	defer srvA.Close()
+
+	srvB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(formatMetrics(0.05, 0, 0)))
+	}))
+	defer srvB.Close()
+
+	epA := endpointFromURL(t, "worker-0", srvA.URL)
+	epA.ClusterID = "cluster-a"
+	epB := endpointFromURL(t, "worker-0", srvB.URL)
+	epB.ClusterID = "cluster-b"
+
+	adapter := NewVllmPrometheusAdapter(config.Settings{
+		MetricsScrapeTimeout: time.Second,
+		MetricsMaxAge:        5 * time.Second,
+	})
+	defer adapter.Close()
+
+	res := adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{epA, epB})
+	if len(res) != 2 {
+		t.Fatalf("expected 2 distinct metrics entries for equal pod names across clusters, got %d: %+v", len(res), res)
+	}
+	gotA, okA := res[epA.Key()]
+	gotB, okB := res[epB.Key()]
+	if !okA || !okB {
+		t.Fatalf("missing cluster-scoped keys %q / %q in %+v", epA.Key(), epB.Key(), res)
+	}
+	if gotA.ClusterID != "cluster-a" || gotA.EndpointKey != epA.Key() || gotA.KVCacheUsagePerc != 0.95 || gotA.WaitingRequests != 8 {
+		t.Fatalf("unexpected cluster-a snapshot: %+v", gotA)
+	}
+	if gotB.ClusterID != "cluster-b" || gotB.EndpointKey != epB.Key() || gotB.KVCacheUsagePerc != 0.05 || gotB.WaitingRequests != 0 {
+		t.Fatalf("unexpected cluster-b snapshot: %+v", gotB)
 	}
 }

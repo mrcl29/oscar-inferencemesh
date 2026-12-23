@@ -479,3 +479,184 @@ func TestNormalizeInClusterOscarEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsValidate_FederatedClusters(t *testing.T) {
+	tests := []struct {
+		name        string
+		clusters    []config.FederatedClusterConfig
+		wantErr     bool
+		errContains string
+	}{
+		{
+			name: "valid_local_and_remote_api_and_kubeconfig_and_pod_ip",
+			clusters: []config.FederatedClusterConfig{
+				{ClusterID: "local", Local: true},
+				{
+					ClusterID:       "edge-api",
+					Namespace:       "oscar-svc",
+					KubeAPIServer:   "https://edge.example.com:6443",
+					KubeTokenFile:   "/var/secrets/edge-token",
+					KubeCAFile:      "/var/secrets/edge-ca.crt",
+					RoutableAddress: "203.0.113.10",
+					RoutablePort:    8000,
+				},
+				{
+					ClusterID:       "edge-kubeconfig",
+					KubeconfigPath:  "/etc/kube/edge.yaml",
+					KubeContext:     "edge-ctx",
+					RoutableAddress: "pod_ip",
+				},
+			},
+		},
+		{
+			name:        "empty_cluster_id_rejected",
+			clusters:    []config.FederatedClusterConfig{{ClusterID: "   ", Local: true}},
+			wantErr:     true,
+			errContains: "cluster_id must not be empty",
+		},
+		{
+			name: "duplicate_cluster_id_rejected",
+			clusters: []config.FederatedClusterConfig{
+				{ClusterID: "c1", Local: true},
+				{ClusterID: "c1", Local: true},
+			},
+			wantErr:     true,
+			errContains: "duplicate cluster_id",
+		},
+		{
+			name: "out_of_range_routable_port_rejected",
+			clusters: []config.FederatedClusterConfig{
+				{ClusterID: "c1", Local: true, RoutablePort: 70000},
+			},
+			wantErr:     true,
+			errContains: "routable_port",
+		},
+		{
+			name: "remote_missing_k8s_access_rejected",
+			clusters: []config.FederatedClusterConfig{
+				{ClusterID: "remote", RoutableAddress: "203.0.113.10"},
+			},
+			wantErr:     true,
+			errContains: "explicit Kubernetes access",
+		},
+		{
+			name: "remote_non_https_api_server_rejected",
+			clusters: []config.FederatedClusterConfig{
+				{
+					ClusterID:       "remote",
+					KubeAPIServer:   "http://edge.example.com:6443",
+					KubeToken:       "tok",
+					KubeCAFile:      "/etc/ca.crt",
+					RoutableAddress: "203.0.113.10",
+				},
+			},
+			wantErr:     true,
+			errContains: "https://",
+		},
+		{
+			name: "remote_api_server_missing_token_rejected",
+			clusters: []config.FederatedClusterConfig{
+				{
+					ClusterID:       "remote",
+					KubeAPIServer:   "https://edge.example.com:6443",
+					KubeCAFile:      "/etc/ca.crt",
+					RoutableAddress: "203.0.113.10",
+				},
+			},
+			wantErr:     true,
+			errContains: "kube_token",
+		},
+		{
+			name: "remote_api_server_missing_ca_rejected",
+			clusters: []config.FederatedClusterConfig{
+				{
+					ClusterID:       "remote",
+					KubeAPIServer:   "https://edge.example.com:6443",
+					KubeToken:       "tok",
+					RoutableAddress: "203.0.113.10",
+				},
+			},
+			wantErr:     true,
+			errContains: "kube_ca_file",
+		},
+		{
+			name: "remote_missing_routable_address_rejected",
+			clusters: []config.FederatedClusterConfig{
+				{
+					ClusterID:     "remote",
+					KubeAPIServer: "https://edge.example.com:6443",
+					KubeToken:     "tok",
+					KubeCAFile:    "/etc/ca.crt",
+				},
+			},
+			wantErr:     true,
+			errContains: "routable_address",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := validBaseSettings()
+			s.FederatedClusters = tt.clusters
+			err := s.Validate()
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("expected error, got nil")
+				}
+				if tt.errContains != "" && !strings.Contains(err.Error(), tt.errContains) {
+					t.Fatalf("expected error containing %q, got %v", tt.errContains, err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
+	}
+}
+
+func TestFromEnv_FederatedClustersParsingAndRedaction(t *testing.T) {
+	t.Run("redacts_kube_token_in_json", func(t *testing.T) {
+		s := validBaseSettings()
+		s.FederatedClusters = []config.FederatedClusterConfig{
+			{
+				ClusterID:       "remote-a",
+				KubeAPIServer:   "https://a.example.com:6443",
+				KubeToken:       "super-secret-kube-token",
+				KubeCAFile:      "/etc/ca.crt",
+				RoutableAddress: "203.0.113.2",
+			},
+		}
+		encoded, err := json.Marshal(s)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		if strings.Contains(string(encoded), "super-secret-kube-token") || strings.Contains(string(encoded), "kube_token") {
+			t.Fatalf("Settings JSON leaked kube token: %s", string(encoded))
+		}
+	})
+
+	t.Run("malformed_json_env_fails_validate", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		if err := config.SaveFileConfig(cfgPath, config.DefaultFileConfig()); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OSCAR_IM_CONFIG", cfgPath)
+		t.Setenv("EPP_FEDERATED_CLUSTERS_JSON", "{not-an-array")
+		if err := config.FromEnv().Validate(); err == nil {
+			t.Fatal("expected malformed EPP_FEDERATED_CLUSTERS_JSON to fail Validate()")
+		}
+	})
+
+	t.Run("unreadable_file_env_fails_validate", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), "config.yaml")
+		if err := config.SaveFileConfig(cfgPath, config.DefaultFileConfig()); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("OSCAR_IM_CONFIG", cfgPath)
+		t.Setenv("EPP_FEDERATED_CLUSTERS_FILE", filepath.Join(t.TempDir(), "does-not-exist.yaml"))
+		if err := config.FromEnv().Validate(); err == nil {
+			t.Fatal("expected unreadable EPP_FEDERATED_CLUSTERS_FILE to fail Validate()")
+		}
+	})
+}

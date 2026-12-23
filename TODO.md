@@ -47,7 +47,7 @@ flowchart LR
 | **Phase 2** | Bounded metrics scraping & end-to-end routing proof | `FG-04`, `FG-02` | **Mostly done.** Phase 2.2 (`FG-02`) E2E routing & configurable weights completed; Phase 2.1 GPU pod metrics verification remains open. | Obj. 2 (EPP + Gateway), Ch. 3.2 |
 | **Phase 3** | OSCAR control-plane transport & container secret wiring | `FG-06`, container gap | **Done.** Native Go OSCAR v4.4.0 REST client, Secret credential wiring, and live in-cluster verification completed. | Obj. 3 (OSCAR integration), Ch. 3.3 |
 | **Phase 4** | Active elastic autoscaling & lifecycle reconciliation | `FG-05`, `FG-07` | **Done.** Active threshold policy, cooldowns, read-only `/verify`, background controller, lifecycle observation, and cold-start coalescing completed. | Obj. 3 (cold-start & elasticity), Ch. 3.3 |
-| **Phase 5** | Multi-cluster discovery & cross-cluster routing | `FG-08` | **Medium-High.** Enables federation across OSCAR clusters without pod-name collisions or failure masking. | Proposal core goal, Ch. 2.1.4 & 3.1 |
+| **Phase 5** | Multi-cluster discovery & cross-cluster routing | `FG-08` | **Done.** `ClusterID`, collision-safe keys, partial-failure discovery, isolated per-cluster K8s access, reachability check, and E2E-08 completed. | Proposal core goal, Ch. 2.1.4 & 3.1 |
 | **Phase 6** | Experimental evaluation & streaming TTFT harness | `FG-09`, `EA1` | **High.** Generates reproducible TTFT, overhead, and cold-start measurements for the thesis. | Obj. 4 (experimental eval), Ch. 4 |
 | **Phase 7** | CI/CD quality gates, test coverage & thesis sync | CI, docs | **Final.** Automates verification and ensures 1:1 honesty between code and Chapters 3–5. | Ch. 3, 4, 5 & Annex A |
 
@@ -209,11 +209,11 @@ flowchart LR
   - `src/internal/application/autoscaler_service.go`
   - Provisional new file: `src/internal/infrastructure/k8s/multi_cluster_discovery.go`
 - **Tasks:**
-  - [ ] Add `ClusterID` (and a collision-safe `Key()` such as `<clusterID>/<namespace>/<name>`) to `WorkerEndpoint` and `EndpointMetrics`; update `CollectAll`, `ActiveSelector`, and `AutoscalerOrchestrator` to key metrics by unique endpoint key rather than `ep.Name`.
-  - [ ] Evolve `EndpointDiscoveryPort` (or add cluster-scoped result wrappers) to return discovered endpoints alongside per-cluster errors, ensuring a transport error in one cluster never masks healthy clusters or reads as zero replicas.
-  - [ ] Define and validate the per-cluster Kubernetes access & reachability contract (explicit kubeconfig/context or cluster API endpoint + routable worker/ingress address per cluster), keeping credentials strictly isolated between clusters.
-  - [ ] Implement bounded concurrent multi-cluster querying with context cancellation (`multi_cluster_discovery.go`), reusing the hardened single-cluster adapter per target cluster.
-  - [ ] Add unit tests (identical pod names across two clusters, partial-failure cluster isolation, cancellation, unready worker exclusion, credential non-leakage) and an integration check verifying Envoy gateway reachability to remote cluster endpoints.
+  - [x] Add `ClusterID` (and a collision-safe `Key()` such as `<clusterID>/<namespace>/<name>`) to `WorkerEndpoint` and `EndpointMetrics`; update `CollectAll`, `ActiveSelector`, and `AutoscalerOrchestrator` to key metrics by unique endpoint key rather than `ep.Name`.
+  - [x] Evolve `EndpointDiscoveryPort` (or add cluster-scoped result wrappers) to return discovered endpoints alongside per-cluster errors, ensuring a transport error in one cluster never masks healthy clusters or reads as zero replicas.
+  - [x] Define and validate the per-cluster Kubernetes access & reachability contract (explicit kubeconfig/context or cluster API endpoint + routable worker/ingress address per cluster), keeping credentials strictly isolated between clusters.
+  - [x] Implement bounded concurrent multi-cluster querying with context cancellation (`multi_cluster_discovery.go`), reusing the hardened single-cluster adapter per target cluster.
+  - [x] Add unit tests (identical pod names across two clusters, partial-failure cluster isolation, cancellation, unready worker exclusion, credential non-leakage) and an integration check verifying Envoy gateway reachability to remote cluster endpoints.
 - **Acceptance criteria:** Multi-cluster pools route without pod-name/metric collisions, partial cluster outages degrade gracefully without triggering false scale-ups/downs, and gateway-to-remote-worker reachability is explicitly verified.
 
 ---
@@ -279,6 +279,6 @@ flowchart LR
 | Intelligent real-time EPP routing by KV-cache & queue saturation (Ch. 3.2) | `FG-01`, `FG-03`, `FG-04` | Phase 2 | `picker_service.go`, `endpoint_discovery.go`, `vllm_metrics_scraper.go` | Partial (`ActiveSelector` & ready-pod discovery done; bounded/strict telemetry pending) |
 | Security & startup config hardening | `RB-01`, `RB-03` | Phase 1 | `endpoint_discovery.go`, `settings.go`, `epp-deployment.yaml` | Done |
 | OSCAR control-plane lifecycle & FDL elastic autoscaling (Ch. 3.3) | `FG-06`, `FG-05`, `FG-07` | Phases 3–4 | `oscar_client.go`, `epp-deployment.yaml`, `deployer.go`, `autoscaler_service.go`, `worker_lifecycle.go`, `reconciliation_controller.go`, `server.go` | Done (`FG-06` REST + Secret, `FG-05` active autoscaling/cooldown, and `FG-07` background controller + read-only `/verify` + cold-start coalescing complete) |
-| Cross-cluster inference federation (Proposal, Ch. 2.1.4, 3.1) | `FG-08` | Phase 5 | `models.go`, `ports.go`, `k8s/` | Pending |
+| Cross-cluster inference federation (Proposal, Ch. 2.1.4, 3.1) | `FG-08` | Phase 5 | `models.go`, `ports.go`, `settings.go`, `multi_cluster_discovery.go` | Done |
 | Experimental TTFT, interception overhead & cold-start evaluation (Ch. 4) | `FG-09`, `EA1` | Phase 6 | `benchmarks/`, `curl-inference.sh` | Pending (only smoke script exists) |
 | CI quality gates, documentation & thesis completion (Ch. 3–5, Annex A) | CI, Docs | Phase 7 | `.github/workflows/`, `README.md`, `docs/` | Pending |

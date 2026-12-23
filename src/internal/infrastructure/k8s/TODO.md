@@ -1,21 +1,12 @@
-# Proposed multi-cluster discovery
+# Multi-cluster discovery (`FG-08` — Complete)
 
-TODO(FG-08): Extend discovery in this existing package. A possible
-`multi_cluster_discovery.go` filename is provisional; do not add an alternate
-adapter tree before confirming the configured cluster access contract.
+Implemented in [`multi_cluster_discovery.go`](multi_cluster_discovery.go) and
+verified in [`multi_cluster_discovery_test.go`](multi_cluster_discovery_test.go).
 
-Ownership: Kubernetes adapters discover workers; domain ports define cluster
-identity and lifecycle observations; application decides eligibility and scaling.
-Expected behavior: query explicitly selected clusters with bounded cancellation,
-preserve origin identity and partial errors, and never equate transport failure
-with zero replicas. A configured OSCAR endpoint alone does not provide Kubernetes
-credentials or establish cross-cluster worker reachability.
+Key capabilities delivered:
+- Reuses `NewClusterEndpointDiscoveryAdapter` per cluster with strictly isolated credentials and CAs.
+- Queries configured clusters concurrently with bounded parallelism and context cancellation.
+- Returns `domain.FederatedDiscoveryResult` preserving healthy endpoints alongside per-cluster failures (never equating transport failure with zero replicas).
+- Aggregates lifecycle observations across clusters and provides `VerifyEndpointReachability` for explicit TCP reachability checks to remote worker addresses.
 
-Interfaces/dependencies: cluster-scoped discovery inputs/results, collision-safe
-endpoint/metric keys, verified per-cluster access configuration, and routable worker
-addresses. Reuse the current single-cluster adapter after readiness/membership fixes.
-
-Acceptance tests: identical pod names in two clusters remain distinct; one failed
-cluster produces a partial-error result; cancellation terminates queries; unready
-workers never become routing candidates; credentials and destinations never leak
-between clusters. Integration tests must verify gateway reachability explicitly.
+Note: Multi-cluster OSCAR write routing (`OscarClientPort`) remains future work.

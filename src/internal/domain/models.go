@@ -2,7 +2,10 @@
 // OSCAR InferenceMesh Endpoint Picker (EPP). It has zero external dependencies.
 package domain
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // RoutingMode defines the strategy used by the EPP to select a target replica.
 type RoutingMode string
@@ -67,9 +70,8 @@ func (s WorkerLifecycleSnapshot) HasPendingCapacity() bool {
 }
 
 // WorkerEndpoint represents a discoverable vLLM worker replica in the inference pool.
-// TODO(FG-08): Add explicit cluster identity before federating discovery; endpoint and
-// metric keys must not collide for equal pod names in different clusters.
 type WorkerEndpoint struct {
+	ClusterID string            `json:"cluster_id,omitempty"`
 	Name      string            `json:"name"`
 	Address   string            `json:"address"`
 	Port      int               `json:"port"`
@@ -79,6 +81,75 @@ type WorkerEndpoint struct {
 	Labels    map[string]string `json:"labels,omitempty"`
 }
 
+// Key returns a collision-safe canonical identifier (<clusterID>/<namespace>/<name>)
+// for indexing endpoints and metrics across federated clusters.
+func (w WorkerEndpoint) Key() string {
+	cluster := w.ClusterID
+	if cluster == "" {
+		cluster = "local"
+	}
+	ns := w.Namespace
+	if ns == "" {
+		ns = "default"
+	}
+	return cluster + "/" + ns + "/" + w.Name
+}
+
+// ClusterDiscoveryStatus captures the per-cluster outcome of a federated discovery query.
+type ClusterDiscoveryStatus struct {
+	ClusterID     string `json:"cluster_id"`
+	Healthy       bool   `json:"healthy"`
+	EndpointCount int    `json:"endpoint_count"`
+	Error         string `json:"error,omitempty"`
+}
+
+// FederatedDiscoveryResult holds aggregated ready endpoints alongside per-cluster partial failures.
+type FederatedDiscoveryResult struct {
+	Endpoints []WorkerEndpoint         `json:"endpoints"`
+	Clusters  []ClusterDiscoveryStatus `json:"clusters"`
+}
+
+// HasPartialFailure reports whether at least one cluster failed while at least one stayed healthy.
+func (r FederatedDiscoveryResult) HasPartialFailure() bool {
+	var hasHealthy, hasFailed bool
+	for _, c := range r.Clusters {
+		if c.Healthy {
+			hasHealthy = true
+		} else {
+			hasFailed = true
+		}
+	}
+	return hasHealthy && hasFailed
+}
+
+// AllFailed reports whether every queried cluster failed discovery.
+func (r FederatedDiscoveryResult) AllFailed() bool {
+	if len(r.Clusters) == 0 {
+		return false
+	}
+	for _, c := range r.Clusters {
+		if c.Healthy {
+			return false
+		}
+	}
+	return true
+}
+
+// FailedClusterSummary joins failed cluster IDs and errors for logging and status reporting.
+func (r FederatedDiscoveryResult) FailedClusterSummary() string {
+	var parts []string
+	for _, c := range r.Clusters {
+		if !c.Healthy {
+			msg := c.Error
+			if msg == "" {
+				msg = "unknown discovery error"
+			}
+			parts = append(parts, c.ClusterID+": "+msg)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
 // SocketAddress returns the host:port target expected by Envoy routing headers.
 func (w WorkerEndpoint) SocketAddress() string {
 	return w.Address + ":" + itoa(w.Port)
@@ -86,12 +157,14 @@ func (w WorkerEndpoint) SocketAddress() string {
 
 // EndpointMetrics holds real-time saturation and queue telemetry scraped from a vLLM worker.
 type EndpointMetrics struct {
-	EndpointName      string    `json:"endpoint_name"`
-	KVCacheUsagePerc  float64   `json:"kv_cache_usage_perc"`
-	WaitingRequests   int       `json:"waiting_requests"`
-	RunningRequests   int       `json:"running_requests"`
-	Reachable         bool      `json:"reachable"`
-	ScrapedAt         time.Time `json:"scraped_at"`
+	ClusterID        string    `json:"cluster_id,omitempty"`
+	EndpointKey      string    `json:"endpoint_key,omitempty"`
+	EndpointName     string    `json:"endpoint_name"`
+	KVCacheUsagePerc float64   `json:"kv_cache_usage_perc"`
+	WaitingRequests  int       `json:"waiting_requests"`
+	RunningRequests  int       `json:"running_requests"`
+	Reachable        bool      `json:"reachable"`
+	ScrapedAt        time.Time `json:"scraped_at"`
 }
 
 // InferenceRequestContext holds normalized metadata extracted from an incoming request.
@@ -108,6 +181,7 @@ type RoutingDecision struct {
 	RequestID        string            `json:"request_id"`
 	Model            string            `json:"model"`
 	Mode             RoutingMode       `json:"mode"`
+	SelectedCluster  string            `json:"selected_cluster,omitempty"`
 	SelectedEndpoint string            `json:"selected_endpoint,omitempty"`
 	Reason           string            `json:"reason"`
 	CandidateCount   int               `json:"candidate_count"`

@@ -11,11 +11,20 @@ import (
 
 // ClusterConfig holds connection and authentication details for an OSCAR cluster.
 type ClusterConfig struct {
-	Endpoint     string `yaml:"endpoint" json:"endpoint"`
-	AuthUser     string `yaml:"auth_user,omitempty" json:"auth_user,omitempty"`
-	AuthPassword string `yaml:"auth_password,omitempty" json:"auth_password,omitempty"`
-	AuthToken    string `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
-	SSLVerify    bool   `yaml:"ssl_verify" json:"ssl_verify"`
+	Endpoint        string `yaml:"endpoint" json:"endpoint"`
+	AuthUser        string `yaml:"auth_user,omitempty" json:"auth_user,omitempty"`
+	AuthPassword    string `yaml:"auth_password,omitempty" json:"auth_password,omitempty"`
+	AuthToken       string `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
+	SSLVerify       bool   `yaml:"ssl_verify" json:"ssl_verify"`
+	KubeAPIServer   string `yaml:"kube_api_server,omitempty" json:"kube_api_server,omitempty"`
+	KubeContext     string `yaml:"kube_context,omitempty" json:"kube_context,omitempty"`
+	KubeconfigPath  string `yaml:"kubeconfig_path,omitempty" json:"kubeconfig_path,omitempty"`
+	KubeToken       string `yaml:"kube_token,omitempty" json:"-"`
+	KubeTokenFile   string `yaml:"kube_token_file,omitempty" json:"kube_token_file,omitempty"`
+	KubeCAFile      string `yaml:"kube_ca_file,omitempty" json:"kube_ca_file,omitempty"`
+	Namespace       string `yaml:"namespace,omitempty" json:"namespace,omitempty"`
+	RoutableAddress string `yaml:"routable_address,omitempty" json:"routable_address,omitempty"`
+	RoutablePort    int    `yaml:"routable_port,omitempty" json:"routable_port,omitempty"`
 }
 
 // DefaultsConfig defines default parameters for EPP runtime and CLI initialization.
@@ -41,6 +50,7 @@ type DefaultsConfig struct {
 	ReconcileIntervalSec        *int     `yaml:"reconcile_interval_sec,omitempty" json:"reconcile_interval_sec,omitempty"`
 	MinReplicas                 *int     `yaml:"min_replicas,omitempty" json:"min_replicas,omitempty"`
 	MaxReplicas                 *int     `yaml:"max_replicas,omitempty" json:"max_replicas,omitempty"`
+	FederatedClusters           []string `yaml:"federated_clusters,omitempty" json:"federated_clusters,omitempty"`
 }
 
 func intPtr(v int) *int {

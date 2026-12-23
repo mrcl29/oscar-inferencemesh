@@ -127,7 +127,7 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 	var totalRunning int
 	var freshCount int
 	for _, ep := range ready {
-		m, ok := metrics[ep.Name]
+		m, ok := lookupEndpointMetrics(metrics, ep)
 		if !ok || !isMetricValidAndFresh(m, now, p.cfg.MetricsMaxAge) {
 			continue
 		}
@@ -228,6 +228,7 @@ type AutoscalerVerificationState struct {
 	Lifecycle              *domain.WorkerLifecycleSnapshot `json:"lifecycle,omitempty"`
 	PendingColdStart       bool                            `json:"pending_cold_start,omitempty"`
 	ControllerRunning      bool                            `json:"controller_running,omitempty"`
+	ClusterDiscovery       []domain.ClusterDiscoveryStatus `json:"cluster_discovery,omitempty"`
 }
 
 // AutoscalerOrchestrator connects vLLM saturation telemetry with the OSCAR control plane.
@@ -243,10 +244,11 @@ type AutoscalerOrchestrator struct {
 	mu                sync.RWMutex
 	minReplicas       int
 	controllerRunning bool
-	lastError         string
-	lastLifecycle     *domain.WorkerLifecycleSnapshot
-	totalEvaluations  int
-	history           []domain.ScalingDecision
+	lastError           string
+	lastLifecycle       *domain.WorkerLifecycleSnapshot
+	lastClusterStatuses []domain.ClusterDiscoveryStatus
+	totalEvaluations    int
+	history             []domain.ScalingDecision
 }
 
 // NewAutoscalerOrchestrator wires the AutoscalerOrchestrator with its ports.
@@ -318,17 +320,63 @@ func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.Scali
 		}
 	}
 
-	endpoints, err := o.discovery.ListEndpoints(ctx, o.serviceName)
-	if err != nil {
-		decision := domain.ScalingDecision{
-			ServiceName: o.serviceName,
-			Action:      domain.ScalingActionNoOp,
-			Reason:      fmt.Sprintf("discovery_error: %v", err),
-			Error:       err.Error(),
-			EvaluatedAt: now,
+	var endpoints []domain.WorkerEndpoint
+	if fed, ok := o.discovery.(domain.FederatedDiscoveryPort); ok {
+		fedRes, err := fed.DiscoverFederated(ctx, o.serviceName)
+		o.mu.Lock()
+		if len(fedRes.Clusters) > 0 {
+			copied := make([]domain.ClusterDiscoveryStatus, len(fedRes.Clusters))
+			copy(copied, fedRes.Clusters)
+			o.lastClusterStatuses = copied
 		}
-		o.recordDecision(decision, err.Error())
-		return decision
+		o.mu.Unlock()
+		if err != nil || fedRes.AllFailed() {
+			errMsg := ""
+			if err != nil {
+				errMsg = err.Error()
+			} else {
+				errMsg = fedRes.FailedClusterSummary()
+			}
+			decision := domain.ScalingDecision{
+				ServiceName: o.serviceName,
+				Action:      domain.ScalingActionNoOp,
+				Reason:      fmt.Sprintf("discovery_error: %s", errMsg),
+				Error:       errMsg,
+				EvaluatedAt: now,
+			}
+			o.recordDecision(decision, errMsg)
+			return decision
+		}
+		if fedRes.HasPartialFailure() {
+			summary := fedRes.FailedClusterSummary()
+			readyCount := len(filterReadyEndpoints(fedRes.Endpoints))
+			decision := domain.ScalingDecision{
+				ServiceName:     o.serviceName,
+				Action:          domain.ScalingActionNoOp,
+				CurrentReplicas: readyCount,
+				DesiredReplicas: readyCount,
+				Reason:          fmt.Sprintf("partial_discovery_error: %s (scaling paused)", summary),
+				Error:           summary,
+				EvaluatedAt:     now,
+			}
+			o.recordDecision(decision, summary)
+			return decision
+		}
+		endpoints = fedRes.Endpoints
+	} else {
+		var err error
+		endpoints, err = o.discovery.ListEndpoints(ctx, o.serviceName)
+		if err != nil {
+			decision := domain.ScalingDecision{
+				ServiceName: o.serviceName,
+				Action:      domain.ScalingActionNoOp,
+				Reason:      fmt.Sprintf("discovery_error: %v", err),
+				Error:       err.Error(),
+				EvaluatedAt: now,
+			}
+			o.recordDecision(decision, err.Error())
+			return decision
+		}
 	}
 	if len(filterReadyEndpoints(endpoints)) > 0 {
 		o.coldStart.MarkReady()
@@ -449,6 +497,12 @@ func (o *AutoscalerOrchestrator) GetVerificationState(ctx context.Context) Autos
 		lastErr = svcErr.Error()
 	}
 
+	var clusters []domain.ClusterDiscoveryStatus
+	if len(o.lastClusterStatuses) > 0 {
+		clusters = make([]domain.ClusterDiscoveryStatus, len(o.lastClusterStatuses))
+		copy(clusters, o.lastClusterStatuses)
+	}
+
 	return AutoscalerVerificationState{
 		ServiceName:            o.serviceName,
 		TotalEvaluations:       o.totalEvaluations,
@@ -460,5 +514,6 @@ func (o *AutoscalerOrchestrator) GetVerificationState(ctx context.Context) Autos
 		Lifecycle:              lc,
 		PendingColdStart:       o.coldStart.IsPending(),
 		ControllerRunning:      o.controllerRunning,
+		ClusterDiscovery:       clusters,
 	}
 }

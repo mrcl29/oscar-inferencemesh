@@ -40,14 +40,14 @@ func TestE2E_03_TelemetryHardeningAndBoundedScraping(t *testing.T) {
 	if elapsed > 450*time.Millisecond {
 		t.Fatalf("CollectAll blocked on slow worker: elapsed=%v", elapsed)
 	}
-	if !collected["worker-healthy"].Reachable {
-		t.Fatalf("expected healthy worker reachable, got %+v", collected["worker-healthy"])
+	if !collected[eps[0].Key()].Reachable {
+		t.Fatalf("expected healthy worker reachable, got %+v", collected[eps[0].Key()])
 	}
-	if collected["worker-bad"].Reachable {
-		t.Fatalf("expected malformed/NaN worker unreachable, got %+v", collected["worker-bad"])
+	if collected[eps[1].Key()].Reachable {
+		t.Fatalf("expected malformed/NaN worker unreachable, got %+v", collected[eps[1].Key()])
 	}
-	if collected["worker-slow"].Reachable {
-		t.Fatalf("expected slow timed-out worker unreachable, got %+v", collected["worker-slow"])
+	if collected[eps[2].Key()].Reachable {
+		t.Fatalf("expected slow timed-out worker unreachable, got %+v", collected[eps[2].Key()])
 	}
 
 	// ActiveSelector must choose healthy worker instead of malformed/slow zero-load workers.

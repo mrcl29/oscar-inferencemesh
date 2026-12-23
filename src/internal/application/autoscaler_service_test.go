@@ -218,3 +218,63 @@ func TestReconciliationController_RunsAutonomouslyAndStopsCleanly(t *testing.T) 
 		t.Fatalf("expected ControllerRunning=false after Stop()")
 	}
 }
+
+type federatedStubDiscovery struct {
+	res domain.FederatedDiscoveryResult
+	err error
+}
+
+func (f *federatedStubDiscovery) ListEndpoints(context.Context, string) ([]domain.WorkerEndpoint, error) {
+	return f.res.Endpoints, f.err
+}
+
+func (f *federatedStubDiscovery) DiscoverFederated(context.Context, string) (domain.FederatedDiscoveryResult, error) {
+	return f.res, f.err
+}
+
+func TestAutoscalerOrchestrator_PartialClusterFailurePausesScalingAndSurfacesError(t *testing.T) {
+	osc := &recordingOscar{}
+	epA := domain.WorkerEndpoint{ClusterID: "cluster-a", Name: "worker-0", Namespace: "oscar-svc", Address: "10.10.0.1", Port: 8000, Ready: true}
+	now := time.Now().UTC()
+	disc := &federatedStubDiscovery{
+		res: domain.FederatedDiscoveryResult{
+			Endpoints: []domain.WorkerEndpoint{epA},
+			Clusters: []domain.ClusterDiscoveryStatus{
+				{ClusterID: "cluster-a", Healthy: true, EndpointCount: 1},
+				{ClusterID: "cluster-b", Healthy: false, Error: "kubernetes API returned HTTP 500"},
+			},
+		},
+	}
+	metricsMap := &stubMetrics{
+		metrics: map[string]domain.EndpointMetrics{
+			epA.Key(): {ClusterID: "cluster-a", EndpointKey: epA.Key(), EndpointName: "worker-0", KVCacheUsagePerc: 0.99, WaitingRequests: 10, Reachable: true, ScrapedAt: now},
+		},
+	}
+	orch := application.NewAutoscalerOrchestrator(
+		"m",
+		disc,
+		metricsMap,
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold: 0.80,
+			MinReplicas:             1,
+			MaxReplicas:             4,
+		}),
+		osc,
+	)
+
+	dec := orch.ReconcileOnce(context.Background())
+	if dec.Action != domain.ScalingActionNoOp {
+		t.Fatalf("expected scaling paused (no_op) on partial cluster failure, got %+v", dec)
+	}
+	if !strings.Contains(dec.Reason, "partial_discovery_error") || !strings.Contains(dec.Error, "cluster-b") {
+		t.Fatalf("expected partial_discovery_error mentioning cluster-b, got %+v", dec)
+	}
+	if osc.calls() != 0 {
+		t.Fatalf("expected 0 OSCAR apply calls during partial failure, got %d", osc.calls())
+	}
+
+	st := orch.GetVerificationState(context.Background())
+	if st.LastError == "" || len(st.ClusterDiscovery) != 2 {
+		t.Fatalf("expected LastError and 2 ClusterDiscovery statuses, got %+v", st)
+	}
+}

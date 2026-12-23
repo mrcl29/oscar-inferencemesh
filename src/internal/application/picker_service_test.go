@@ -309,3 +309,57 @@ func TestActiveSelector_CustomCompositeWeights(t *testing.T) {
 		}
 	}
 }
+
+func TestActiveSelector_MultiClusterIdenticalPodNamesNoCollision(t *testing.T) {
+	now := time.Now().UTC()
+	epA := domain.WorkerEndpoint{
+		ClusterID: "cluster-a",
+		Name:      "worker-0",
+		Namespace: "oscar-svc",
+		Address:   "10.10.0.1",
+		Port:      8000,
+		Ready:     true,
+	}
+	epB := domain.WorkerEndpoint{
+		ClusterID: "cluster-b",
+		Name:      "worker-0",
+		Namespace: "oscar-svc",
+		Address:   "10.20.0.1",
+		Port:      8000,
+		Ready:     true,
+	}
+	metrics := map[string]domain.EndpointMetrics{
+		epA.Key(): {
+			ClusterID:        "cluster-a",
+			EndpointKey:      epA.Key(),
+			EndpointName:     "worker-0",
+			KVCacheUsagePerc: 0.95,
+			WaitingRequests:  8,
+			RunningRequests:  4,
+			Reachable:        true,
+			ScrapedAt:        now,
+		},
+		epB.Key(): {
+			ClusterID:        "cluster-b",
+			EndpointKey:      epB.Key(),
+			EndpointName:     "worker-0",
+			KVCacheUsagePerc: 0.05,
+			WaitingRequests:  0,
+			RunningRequests:  0,
+			Reachable:        true,
+			ScrapedAt:        now,
+		},
+	}
+
+	sel := application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second)
+	d := sel.SelectEndpoint(domain.InferenceRequestContext{RequestID: "req-mc", Model: "qwen2-5-05b-instruct"}, []domain.WorkerEndpoint{epA, epB}, metrics)
+	if d.SelectedCluster != "cluster-b" {
+		t.Fatalf("expected SelectedCluster=cluster-b, got %q (%s)", d.SelectedCluster, d.Reason)
+	}
+	if d.SelectedEndpoint != "10.20.0.1:8000" {
+		t.Fatalf("expected SelectedEndpoint=10.20.0.1:8000, got %q (%s)", d.SelectedEndpoint, d.Reason)
+	}
+	if d.ResponseHeaders["x-oscar-epp-selected-cluster"] != "cluster-b" {
+		t.Fatalf("expected header x-oscar-epp-selected-cluster=cluster-b, got %+v", d.ResponseHeaders)
+	}
+}

@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/url"
@@ -9,43 +10,63 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"gopkg.in/yaml.v3"
 )
 
 // DefaultInClusterOscarEndpoint is the Kubernetes Service DNS URL for OSCAR inside the cluster.
 const DefaultInClusterOscarEndpoint = "http://oscar.oscar.svc.cluster.local:8080"
 
+// FederatedClusterConfig defines explicit per-cluster Kubernetes access and routable
+// endpoint addressing for cross-cluster discovery. Credentials are redacted from JSON.
+type FederatedClusterConfig struct {
+	ClusterID       string `json:"cluster_id" yaml:"cluster_id"`
+	Namespace       string `json:"namespace,omitempty" yaml:"namespace,omitempty"`
+	KubeAPIServer   string `json:"kube_api_server,omitempty" yaml:"kube_api_server,omitempty"`
+	KubeContext     string `json:"kube_context,omitempty" yaml:"kube_context,omitempty"`
+	KubeconfigPath  string `json:"kubeconfig_path,omitempty" yaml:"kubeconfig_path,omitempty"`
+	KubeToken       string `json:"-" yaml:"kube_token,omitempty"`
+	KubeTokenFile   string `json:"kube_token_file,omitempty" yaml:"kube_token_file,omitempty"`
+	KubeCAFile      string `json:"kube_ca_file,omitempty" yaml:"kube_ca_file,omitempty"`
+	RoutableAddress string `json:"routable_address,omitempty" yaml:"routable_address,omitempty"`
+	RoutablePort    int    `json:"routable_port,omitempty" yaml:"routable_port,omitempty"`
+	Local           bool   `json:"local,omitempty" yaml:"local,omitempty"`
+}
+
 // Settings holds immutable runtime configuration for the Endpoint Picker and OSCAR connector.
 type Settings struct {
-	HTTPHost                  string        `json:"http_host"`
-	HTTPPort                  int           `json:"http_port"`
-	GRPCExtProcPort           int           `json:"grpc_ext_proc_port"`
-	ModelName                 string        `json:"model_name"`
-	Namespace                 string        `json:"namespace"`
-	DefaultBackendFQDN        string        `json:"default_backend_fqdn"`
-	DefaultBackendPort        int           `json:"default_backend_port"`
-	RoutingMode               string        `json:"routing_mode"`
-	CompositeWeightKV         float64       `json:"composite_weight_kv"`
-	CompositeWeightWaiting    float64       `json:"composite_weight_waiting"`
-	CompositeWeightRunning    float64       `json:"composite_weight_running"`
-	MetricsScrapeTimeout      time.Duration `json:"metrics_scrape_timeout"`
-	MetricsMaxAge             time.Duration `json:"metrics_max_age"`
-	WorkerWaitTimeout         time.Duration `json:"worker_wait_timeout"`
-	OscarEndpoint             string        `json:"oscar_endpoint"`
-	OscarClusterID            string        `json:"oscar_cluster_id"`
-	OscarVerifySSL            bool          `json:"oscar_verify_ssl"`
-	OscarAuthUser               string        `json:"-"`
-	OscarAuthPassword           string        `json:"-"`
-	OscarAuthToken              string        `json:"-"`
-	AutoscalerMode              string        `json:"autoscaler_mode"`
-	KVCacheUpscaleThreshold     float64       `json:"kv_cache_upscale_threshold"`
-	KVCacheDownscaleThreshold   float64       `json:"kv_cache_downscale_threshold"`
-	WaitingQueueUpscaleThresh   int           `json:"waiting_queue_upscale_threshold"`
-	WaitingQueueDownscaleThresh int           `json:"waiting_queue_downscale_threshold"`
-	ScaleUpCooldown             time.Duration `json:"scale_up_cooldown"`
-	ScaleDownCooldown           time.Duration `json:"scale_down_cooldown"`
-	ReconcileInterval           time.Duration `json:"reconcile_interval"`
-	MinReplicas                 int           `json:"min_replicas"`
-	MaxReplicas                 int           `json:"max_replicas"`
+	HTTPHost                    string                   `json:"http_host"`
+	HTTPPort                    int                      `json:"http_port"`
+	GRPCExtProcPort             int                      `json:"grpc_ext_proc_port"`
+	ModelName                   string                   `json:"model_name"`
+	Namespace                   string                   `json:"namespace"`
+	DefaultBackendFQDN          string                   `json:"default_backend_fqdn"`
+	DefaultBackendPort          int                      `json:"default_backend_port"`
+	RoutingMode                 string                   `json:"routing_mode"`
+	CompositeWeightKV           float64                  `json:"composite_weight_kv"`
+	CompositeWeightWaiting      float64                  `json:"composite_weight_waiting"`
+	CompositeWeightRunning      float64                  `json:"composite_weight_running"`
+	MetricsScrapeTimeout        time.Duration            `json:"metrics_scrape_timeout"`
+	MetricsMaxAge               time.Duration            `json:"metrics_max_age"`
+	WorkerWaitTimeout           time.Duration            `json:"worker_wait_timeout"`
+	OscarEndpoint               string                   `json:"oscar_endpoint"`
+	OscarClusterID              string                   `json:"oscar_cluster_id"`
+	OscarVerifySSL              bool                     `json:"oscar_verify_ssl"`
+	OscarAuthUser               string                   `json:"-"`
+	OscarAuthPassword           string                   `json:"-"`
+	OscarAuthToken              string                   `json:"-"`
+	AutoscalerMode              string                   `json:"autoscaler_mode"`
+	KVCacheUpscaleThreshold     float64                  `json:"kv_cache_upscale_threshold"`
+	KVCacheDownscaleThreshold   float64                  `json:"kv_cache_downscale_threshold"`
+	WaitingQueueUpscaleThresh   int                      `json:"waiting_queue_upscale_threshold"`
+	WaitingQueueDownscaleThresh int                      `json:"waiting_queue_downscale_threshold"`
+	ScaleUpCooldown             time.Duration            `json:"scale_up_cooldown"`
+	ScaleDownCooldown           time.Duration            `json:"scale_down_cooldown"`
+	ReconcileInterval           time.Duration            `json:"reconcile_interval"`
+	MinReplicas                 int                      `json:"min_replicas"`
+	MaxReplicas                 int                      `json:"max_replicas"`
+	FederatedClusters           []FederatedClusterConfig `json:"federated_clusters,omitempty"`
+	federatedConfigErr          error
 }
 
 // NormalizeInClusterOscarEndpoint maps host-local loopback or Kind ingress aliases
@@ -144,6 +165,61 @@ func (s Settings) Validate() error {
 	if s.MaxReplicas < s.MinReplicas {
 		return fmt.Errorf("max_replicas (%d) must be >= min_replicas (%d)", s.MaxReplicas, s.MinReplicas)
 	}
+	if s.federatedConfigErr != nil {
+		return s.federatedConfigErr
+	}
+	if err := validateFederatedClusters(s.FederatedClusters); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateFederatedClusters(clusters []FederatedClusterConfig) error {
+	if len(clusters) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(clusters))
+	for i, c := range clusters {
+		id := strings.TrimSpace(c.ClusterID)
+		if id == "" {
+			return fmt.Errorf("federated_clusters[%d]: cluster_id must not be empty", i)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("federated_clusters[%d]: duplicate cluster_id %q", i, id)
+		}
+		seen[id] = struct{}{}
+
+		if c.RoutablePort < 0 || c.RoutablePort > 65535 {
+			return fmt.Errorf("federated_clusters[%d] (%s): routable_port must be in 0..65535, got %d", i, id, c.RoutablePort)
+		}
+		if c.Local {
+			continue
+		}
+
+		apiServer := strings.TrimSpace(c.KubeAPIServer)
+		hasAPIServer := apiServer != ""
+		hasKubeconfig := strings.TrimSpace(c.KubeContext) != "" || strings.TrimSpace(c.KubeconfigPath) != ""
+		if hasAPIServer {
+			parsed, err := url.Parse(apiServer)
+			if err != nil || parsed.Scheme != "https" || parsed.Host == "" {
+				return fmt.Errorf("federated_clusters[%d] (%s): kube_api_server must be a valid https:// URL", i, id)
+			}
+			if !hasKubeconfig {
+				if strings.TrimSpace(c.KubeToken) == "" && strings.TrimSpace(c.KubeTokenFile) == "" {
+					return fmt.Errorf("federated_clusters[%d] (%s): remote cluster API server requires kube_token or kube_token_file", i, id)
+				}
+				if strings.TrimSpace(c.KubeCAFile) == "" {
+					return fmt.Errorf("federated_clusters[%d] (%s): remote cluster API server requires kube_ca_file", i, id)
+				}
+			}
+		} else if !hasKubeconfig {
+			return fmt.Errorf("federated_clusters[%d] (%s): remote cluster requires explicit Kubernetes access (kube_api_server with credentials, or kubeconfig_path/kube_context)", i, id)
+		}
+
+		if strings.TrimSpace(c.RoutableAddress) == "" {
+			return fmt.Errorf("federated_clusters[%d] (%s): remote cluster requires routable_address (host/IP or \"pod_ip\" for flat cluster-mesh networks)", i, id)
+		}
+	}
 	return nil
 }
 
@@ -198,6 +274,8 @@ func FromEnv() Settings {
 	oscarAuthUser := ""
 	oscarAuthPassword := ""
 	oscarAuthToken := ""
+	var federatedClusters []FederatedClusterConfig
+	var federatedConfigErr error
 
 	// 2. Overlay persistent file config if present
 	if fileCfg, err := LoadOrCreateFileConfig(""); err == nil && fileCfg != nil {
@@ -274,6 +352,57 @@ func FromEnv() Settings {
 			oscarAuthPassword = cluster.AuthPassword
 			oscarAuthToken = cluster.AuthToken
 		}
+		if len(fileCfg.Defaults.FederatedClusters) > 0 {
+			for _, rawName := range fileCfg.Defaults.FederatedClusters {
+				name := strings.TrimSpace(rawName)
+				cl, ok := fileCfg.Clusters[name]
+				if !ok {
+					federatedConfigErr = fmt.Errorf("federated_clusters references unknown cluster %q in config file", name)
+					break
+				}
+				isLocal := name == fileCfg.CurrentCluster &&
+					strings.TrimSpace(cl.KubeAPIServer) == "" &&
+					strings.TrimSpace(cl.KubeContext) == "" &&
+					strings.TrimSpace(cl.KubeconfigPath) == ""
+				federatedClusters = append(federatedClusters, FederatedClusterConfig{
+					ClusterID:       name,
+					Namespace:       cl.Namespace,
+					KubeAPIServer:   cl.KubeAPIServer,
+					KubeContext:     cl.KubeContext,
+					KubeconfigPath:  cl.KubeconfigPath,
+					KubeToken:       cl.KubeToken,
+					KubeTokenFile:   cl.KubeTokenFile,
+					KubeCAFile:      cl.KubeCAFile,
+					RoutableAddress: cl.RoutableAddress,
+					RoutablePort:    cl.RoutablePort,
+					Local:           isLocal,
+				})
+			}
+		}
+	}
+
+	if filePath := strings.TrimSpace(os.Getenv("EPP_FEDERATED_CLUSTERS_FILE")); filePath != "" {
+		raw, err := os.ReadFile(filePath)
+		if err != nil {
+			federatedConfigErr = fmt.Errorf("failed to read EPP_FEDERATED_CLUSTERS_FILE %q: %w", filePath, err)
+		} else {
+			var parsed []FederatedClusterConfig
+			if err := yaml.Unmarshal(raw, &parsed); err != nil {
+				federatedConfigErr = fmt.Errorf("failed to parse EPP_FEDERATED_CLUSTERS_FILE %q: %w", filePath, err)
+			} else {
+				federatedClusters = parsed
+				federatedConfigErr = nil
+			}
+		}
+	}
+	if rawJSON := strings.TrimSpace(os.Getenv("EPP_FEDERATED_CLUSTERS_JSON")); rawJSON != "" {
+		var parsed []FederatedClusterConfig
+		if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+			federatedConfigErr = fmt.Errorf("failed to parse EPP_FEDERATED_CLUSTERS_JSON: %w", err)
+		} else {
+			federatedClusters = parsed
+			federatedConfigErr = nil
+		}
 	}
 
 	// 3. Overlay Environment Variables (highest non-flag precedence)
@@ -319,6 +448,8 @@ func FromEnv() Settings {
 		ReconcileInterval:           time.Duration(envIntOrDefault("EPP_RECONCILE_INTERVAL_SEC", reconcileIntervalSec)) * time.Second,
 		MinReplicas:                 envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),
 		MaxReplicas:                 envIntOrDefault("EPP_MAX_REPLICAS", maxReplicas),
+		FederatedClusters:           federatedClusters,
+		federatedConfigErr:          federatedConfigErr,
 	}
 }
 

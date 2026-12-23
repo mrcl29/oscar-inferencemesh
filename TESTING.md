@@ -5,7 +5,7 @@ This document specifies **every test a user should run to verify the complete, f
 > [!IMPORTANT]
 > This plan describes the **target final state** after all roadmap phases in [`TODO.md`](TODO.md) are implemented—not only what exists today.
 > The matching executable suite lives in [`src/e2e/`](src/e2e/) under the `e2e` build tag (`//go:build e2e`).
-> **Suites `E2E-01`–`E2E-07` pass against the current codebase; suites `E2E-08`–`E2E-09` are intentionally expected to fail until Phases 5–6 are implemented.**
+> **Suites `E2E-01`–`E2E-08` pass against the current codebase; suite `E2E-09` is intentionally expected to fail until Phase 6.1 is implemented.**
 
 ---
 
@@ -41,7 +41,7 @@ E2E_LIVE_CLUSTER=1 go test -C src -tags=e2e -v ./e2e/... -run TestE2E_LiveCluste
 | **`E2E-05`** | OSCAR Control Plane REST & Security | `RB-01`, `FG-06` | `TestE2E_05_OscarControlPlaneAndSecurity` | Loopback TLS/HTTP | PASS |
 | **`E2E-06`** | Active Elastic Autoscaling & Cooldown | `FG-05` | `TestE2E_06_ActiveAutoscalingAndCooldown` | Loopback HTTP + Subprocess | PASS |
 | **`E2E-07`** | Background Reconciliation & Cold-Start Coalescing | `FG-07` | `TestE2E_07_BackgroundControllerAndColdStartCoalescing` | Real `extproc.Server` + gRPC | PASS |
-| **`E2E-08`** | Multi-Cluster Discovery & Cross-Cluster Federation | `FG-08` | `TestE2E_08_MultiClusterDiscoveryAndFederation` | Loopback HTTP + Domain | FAIL (pending Phase 5.1) |
+| **`E2E-08`** | Multi-Cluster Discovery & Cross-Cluster Federation | `FG-08` | `TestE2E_08_MultiClusterDiscoveryAndFederation` | Loopback TLS/gRPC/HTTP + Domain | PASS |
 | **`E2E-09`** | Streaming TTFT & Interception Overhead Harness | `FG-09`, `EA1` | `TestE2E_09_StreamingTTFTBenchmarkHarness` | Loopback SSE + Harness CLI | FAIL (pending Phase 6.1) |
 | **`LIVE`** | Full In-Cluster Routing, Outage/Recovery & vLLM | `FG-02`, `FG-06` | `TestE2E_LiveClusterSuite` | Live Kubernetes Cluster | SKIP unless `E2E_LIVE_CLUSTER=1` |
 

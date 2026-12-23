@@ -5,10 +5,14 @@ package domain
 import "context"
 
 // EndpointDiscoveryPort discovers active vLLM worker endpoints in the Kubernetes cluster.
-// TODO(FG-08): Define cluster-scoped discovery results and partial-failure semantics
-// before multi-cluster aggregation; preserve single-cluster adapter ownership.
 type EndpointDiscoveryPort interface {
 	ListEndpoints(ctx context.Context, modelName string) ([]WorkerEndpoint, error)
+}
+
+// FederatedDiscoveryPort is an optional extension of EndpointDiscoveryPort that exposes
+// per-cluster partial-failure outcomes alongside discovered ready endpoints.
+type FederatedDiscoveryPort interface {
+	DiscoverFederated(ctx context.Context, modelName string) (FederatedDiscoveryResult, error)
 }
 
 // WorkerLifecycleObserverPort is an optional port for observing absent, provisioning,
@@ -41,7 +45,8 @@ type AutoscalerPolicyPort interface {
 }
 
 // OscarClientPort interacts with the OSCAR serverless platform control plane.
-// TODO(FG-08): Define cluster-scoped client routing before multi-cluster federation.
+// Note: multi-cluster OSCAR write routing remains future work; discovery and routing federation
+// are implemented via FederatedDiscoveryPort and WorkerEndpoint.ClusterID.
 type OscarClientPort interface {
 	GetClusterInfo(ctx context.Context) OscarClusterStatus
 	GetService(ctx context.Context, serviceName string) (*OscarServiceSummary, error)

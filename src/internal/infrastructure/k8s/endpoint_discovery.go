@@ -23,19 +23,32 @@ const (
 	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 )
 
-// EndpointDiscoveryAdapter discovers ready vLLM worker pods in the Kubernetes cluster.
+// EndpointDiscoveryAdapter discovers ready vLLM worker pods in a Kubernetes cluster.
 type EndpointDiscoveryAdapter struct {
-	settings       config.Settings
-	readToken      func() ([]byte, error)
-	readCACert     func() ([]byte, error)
-	inClusterFetch func(ctx context.Context, url, token string) ([]byte, error)
-	kubectlFetch   func(ctx context.Context, namespace string) ([]byte, error)
+	settings        config.Settings
+	clusterID       string
+	apiServerURL    string
+	kubeContext     string
+	kubeconfigPath  string
+	routableAddress string
+	routablePort    int
+	forceAPIServer  bool
+	readToken       func() ([]byte, error)
+	readCACert      func() ([]byte, error)
+	inClusterFetch  func(ctx context.Context, url, token string) ([]byte, error)
+	kubectlFetch    func(ctx context.Context, namespace string) ([]byte, error)
 }
 
-// NewEndpointDiscoveryAdapter creates a new Kubernetes EndpointDiscoveryAdapter.
+// NewEndpointDiscoveryAdapter creates a new Kubernetes EndpointDiscoveryAdapter for the local cluster.
 func NewEndpointDiscoveryAdapter(settings config.Settings) *EndpointDiscoveryAdapter {
+	clusterID := strings.TrimSpace(settings.OscarClusterID)
+	if clusterID == "" {
+		clusterID = "local"
+	}
 	adapter := &EndpointDiscoveryAdapter{
-		settings: settings,
+		settings:     settings,
+		clusterID:    clusterID,
+		apiServerURL: "https://kubernetes.default.svc",
 		readToken: func() ([]byte, error) {
 			return os.ReadFile(serviceAccountTokenPath)
 		},
@@ -43,6 +56,73 @@ func NewEndpointDiscoveryAdapter(settings config.Settings) *EndpointDiscoveryAda
 			return os.ReadFile(serviceAccountCAPath)
 		},
 	}
+	adapter.inClusterFetch = adapter.defaultInClusterFetch
+	adapter.kubectlFetch = adapter.defaultKubectlFetch
+	return adapter
+}
+
+// NewClusterEndpointDiscoveryAdapter creates an isolated EndpointDiscoveryAdapter bound
+// to a single federated cluster's Kubernetes credentials and routable endpoint address.
+func NewClusterEndpointDiscoveryAdapter(
+	baseSettings config.Settings,
+	clusterCfg config.FederatedClusterConfig,
+) *EndpointDiscoveryAdapter {
+	settings := baseSettings
+	if ns := strings.TrimSpace(clusterCfg.Namespace); ns != "" {
+		settings.Namespace = ns
+	}
+	clusterID := strings.TrimSpace(clusterCfg.ClusterID)
+	if clusterID == "" {
+		clusterID = "local"
+	}
+	adapter := &EndpointDiscoveryAdapter{
+		settings:        settings,
+		clusterID:       clusterID,
+		apiServerURL:    "https://kubernetes.default.svc",
+		routableAddress: strings.TrimSpace(clusterCfg.RoutableAddress),
+		routablePort:    clusterCfg.RoutablePort,
+	}
+
+	if clusterCfg.Local {
+		adapter.readToken = func() ([]byte, error) {
+			return os.ReadFile(serviceAccountTokenPath)
+		}
+		adapter.readCACert = func() ([]byte, error) {
+			return os.ReadFile(serviceAccountCAPath)
+		}
+	} else if apiServer := strings.TrimRight(strings.TrimSpace(clusterCfg.KubeAPIServer), "/"); apiServer != "" {
+		adapter.forceAPIServer = true
+		adapter.apiServerURL = apiServer
+		tokenInline := clusterCfg.KubeToken
+		tokenFile := strings.TrimSpace(clusterCfg.KubeTokenFile)
+		adapter.readToken = func() ([]byte, error) {
+			if tokenInline != "" {
+				return []byte(tokenInline), nil
+			}
+			if tokenFile == "" {
+				return nil, fmt.Errorf("missing kube_token_file for cluster %q", clusterID)
+			}
+			return os.ReadFile(tokenFile)
+		}
+		caFile := strings.TrimSpace(clusterCfg.KubeCAFile)
+		adapter.readCACert = func() ([]byte, error) {
+			if caFile == "" {
+				return nil, fmt.Errorf("missing kube_ca_file for cluster %q", clusterID)
+			}
+			return os.ReadFile(caFile)
+		}
+	} else {
+		// Kubeconfig/context mode: never read the local pod's ServiceAccount token.
+		adapter.kubeContext = strings.TrimSpace(clusterCfg.KubeContext)
+		adapter.kubeconfigPath = strings.TrimSpace(clusterCfg.KubeconfigPath)
+		adapter.readToken = func() ([]byte, error) {
+			return nil, os.ErrNotExist
+		}
+		adapter.readCACert = func() ([]byte, error) {
+			return nil, os.ErrNotExist
+		}
+	}
+
 	adapter.inClusterFetch = adapter.defaultInClusterFetch
 	adapter.kubectlFetch = adapter.defaultKubectlFetch
 	return adapter
@@ -95,11 +175,31 @@ func (a *EndpointDiscoveryAdapter) ListEndpoints(
 		targetModel = a.settings.ModelName
 	}
 
-	// 1. If running inside a Kubernetes Pod, query the API server using the mounted ServiceAccount token.
-	if tokenBytes, err := a.readToken(); err == nil {
+	// 1. If running inside a Kubernetes Pod or bound to an explicit API server, query via HTTPS.
+	apiBase := a.apiServerURL
+	if apiBase == "" {
+		apiBase = "https://kubernetes.default.svc"
+	}
+	tokenBytes, readErr := a.readToken()
+	if a.forceAPIServer {
+		if readErr != nil {
+			return nil, fmt.Errorf("cluster %q token read failed: %w", a.clusterID, readErr)
+		}
+		token := strings.TrimSpace(string(tokenBytes))
+		if token == "" {
+			return nil, fmt.Errorf("cluster %q token is empty", a.clusterID)
+		}
+		url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
+		data, err := a.inClusterFetch(ctx, url, token)
+		if err != nil {
+			return nil, fmt.Errorf("cluster %q pod discovery failed: %w", a.clusterID, err)
+		}
+		return a.parsePodsJSON(data, targetModel)
+	}
+	if readErr == nil {
 		token := strings.TrimSpace(string(tokenBytes))
 		if token != "" {
-			url := fmt.Sprintf("https://kubernetes.default.svc/api/v1/namespaces/%s/pods", a.settings.Namespace)
+			url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
 			data, err := a.inClusterFetch(ctx, url, token)
 			if err != nil {
 				return nil, fmt.Errorf("in-cluster pod discovery failed: %w", err)
@@ -108,7 +208,7 @@ func (a *EndpointDiscoveryAdapter) ListEndpoints(
 		}
 	}
 
-	// 2. Otherwise (host/developer machine), query via kubectl.
+	// 2. Otherwise (host/developer machine or kubeconfig/context mode), query via kubectl.
 	data, err := a.kubectlFetch(ctx, a.settings.Namespace)
 	if err != nil {
 		return nil, fmt.Errorf("kubectl pod discovery failed: %w", err)
@@ -178,16 +278,16 @@ func (a *EndpointDiscoveryAdapter) defaultKubectlFetch(
 	cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(
-		cmdCtx,
-		"kubectl",
-		"get",
-		"pods",
-		"-n",
-		namespace,
-		"-o",
-		"json",
-	)
+	args := make([]string, 0, 10)
+	if a.kubeconfigPath != "" {
+		args = append(args, "--kubeconfig", a.kubeconfigPath)
+	}
+	if a.kubeContext != "" {
+		args = append(args, "--context", a.kubeContext)
+	}
+	args = append(args, "get", "pods", "-n", namespace, "-o", "json")
+
+	cmd := exec.CommandContext(cmdCtx, "kubectl", args...)
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -219,10 +319,20 @@ func (a *EndpointDiscoveryAdapter) parsePodsJSON(
 			continue
 		}
 
+		addr := item.Status.PodIP
+		if a.routableAddress != "" && a.routableAddress != "pod_ip" {
+			addr = a.routableAddress
+		}
+		port := a.settings.DefaultBackendPort
+		if a.routablePort > 0 {
+			port = a.routablePort
+		}
+
 		endpoints = append(endpoints, domain.WorkerEndpoint{
+			ClusterID: a.clusterID,
 			Name:      item.Metadata.Name,
-			Address:   item.Status.PodIP,
-			Port:      a.settings.DefaultBackendPort,
+			Address:   addr,
+			Port:      port,
 			Namespace: a.settings.Namespace,
 			ModelName: modelName,
 			Ready:     true,
@@ -246,10 +356,43 @@ func (a *EndpointDiscoveryAdapter) ObserveLifecycle(
 
 	var data []byte
 	var err error
-	if tokenBytes, readErr := a.readToken(); readErr == nil {
+	apiBase := a.apiServerURL
+	if apiBase == "" {
+		apiBase = "https://kubernetes.default.svc"
+	}
+	tokenBytes, readErr := a.readToken()
+	if a.forceAPIServer {
+		if readErr != nil {
+			return domain.WorkerLifecycleSnapshot{
+				State:      domain.WorkerLifecycleAbsent,
+				ObservedAt: time.Now().UTC(),
+				Error:      readErr.Error(),
+			}, fmt.Errorf("cluster %q token read failed: %w", a.clusterID, readErr)
+		}
+		token := strings.TrimSpace(string(tokenBytes))
+		if token == "" {
+			err := fmt.Errorf("cluster %q token is empty", a.clusterID)
+			return domain.WorkerLifecycleSnapshot{
+				State:      domain.WorkerLifecycleAbsent,
+				ObservedAt: time.Now().UTC(),
+				Error:      err.Error(),
+			}, err
+		}
+		url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
+		data, err = a.inClusterFetch(ctx, url, token)
+		if err != nil {
+			return domain.WorkerLifecycleSnapshot{
+				State:      domain.WorkerLifecycleAbsent,
+				ObservedAt: time.Now().UTC(),
+				Error:      err.Error(),
+			}, fmt.Errorf("cluster %q lifecycle observation failed: %w", a.clusterID, err)
+		}
+		return parseLifecycleJSON(data, targetModel)
+	}
+	if readErr == nil {
 		token := strings.TrimSpace(string(tokenBytes))
 		if token != "" {
-			url := fmt.Sprintf("https://kubernetes.default.svc/api/v1/namespaces/%s/pods", a.settings.Namespace)
+			url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
 			data, err = a.inClusterFetch(ctx, url, token)
 			if err != nil {
 				return domain.WorkerLifecycleSnapshot{

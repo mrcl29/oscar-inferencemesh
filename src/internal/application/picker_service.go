@@ -203,6 +203,18 @@ type scoredEndpoint struct {
 	score    float64
 }
 
+func lookupEndpointMetrics(metrics map[string]domain.EndpointMetrics, ep domain.WorkerEndpoint) (domain.EndpointMetrics, bool) {
+	if m, ok := metrics[ep.Key()]; ok {
+		return m, true
+	}
+	if ep.ClusterID == "" {
+		if m, ok := metrics[ep.Name]; ok && m.ClusterID == "" && m.EndpointKey == "" {
+			return m, true
+		}
+	}
+	return domain.EndpointMetrics{}, false
+}
+
 // SelectEndpoint chooses a ready endpoint according to the active routing policy.
 func (s *ActiveSelector) SelectEndpoint(
 	reqCtx domain.InferenceRequestContext,
@@ -212,8 +224,9 @@ func (s *ActiveSelector) SelectEndpoint(
 	now := s.now().UTC()
 	ready := filterReadyEndpoints(endpoints)
 	sort.Slice(ready, func(i, j int) bool {
-		if ready[i].Name != ready[j].Name {
-			return ready[i].Name < ready[j].Name
+		ki, kj := ready[i].Key(), ready[j].Key()
+		if ki != kj {
+			return ki < kj
 		}
 		return ready[i].SocketAddress() < ready[j].SocketAddress()
 	})
@@ -238,7 +251,7 @@ func (s *ActiveSelector) SelectEndpoint(
 
 	scored := make([]scoredEndpoint, 0, len(ready))
 	for _, ep := range ready {
-		m, ok := metrics[ep.Name]
+		m, ok := lookupEndpointMetrics(metrics, ep)
 		if !ok || !isMetricValidAndFresh(m, now, s.maxMetricsAge) {
 			continue
 		}
@@ -270,9 +283,14 @@ func (s *ActiveSelector) SelectEndpoint(
 		idx := int(atomic.AddUint64(&s.rrCounter, 1)-1) % len(tied)
 		chosen := tied[idx]
 		selected = chosen.endpoint
+		clusterLabel := ""
+		if selected.ClusterID != "" {
+			clusterLabel = " in cluster " + selected.ClusterID
+		}
 		reason = fmt.Sprintf(
-			"Selected %s (%s) via %s: score=%.3f (kv=%.3f, waiting=%d, running=%d) across %d/%d telemetry-ready candidates",
+			"Selected %s%s (%s) via %s: score=%.3f (kv=%.3f, waiting=%d, running=%d) across %d/%d telemetry-ready candidates",
 			selected.Name,
+			clusterLabel,
 			selected.SocketAddress(),
 			s.mode,
 			chosen.score,
@@ -286,10 +304,15 @@ func (s *ActiveSelector) SelectEndpoint(
 		telemetryState = "fallback_rr"
 		idx := int(atomic.AddUint64(&s.rrCounter, 1)-1) % len(ready)
 		selected = ready[idx]
+		clusterLabel := ""
+		if selected.ClusterID != "" {
+			clusterLabel = " in cluster " + selected.ClusterID
+		}
 		reason = fmt.Sprintf(
-			"Telemetry unavailable or stale for %d ready candidate(s); fallback round-robin selected %s (%s)",
+			"Telemetry unavailable or stale for %d ready candidate(s); fallback round-robin selected %s%s (%s)",
 			len(ready),
 			selected.Name,
+			clusterLabel,
 			selected.SocketAddress(),
 		)
 	}
@@ -304,11 +327,15 @@ func (s *ActiveSelector) SelectEndpoint(
 		"x-oscar-epp-observed-target":   selected.SocketAddress(),
 		"x-oscar-epp-telemetry":         telemetryState,
 	}
+	if selected.ClusterID != "" {
+		headers["x-oscar-epp-selected-cluster"] = selected.ClusterID
+	}
 
 	return domain.RoutingDecision{
 		RequestID:        reqCtx.RequestID,
 		Model:            reqCtx.Model,
 		Mode:             s.mode,
+		SelectedCluster:  selected.ClusterID,
 		SelectedEndpoint: selected.SocketAddress(),
 		Reason:           reason,
 		CandidateCount:   len(ready),

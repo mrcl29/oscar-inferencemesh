@@ -3,8 +3,10 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"net/http"
@@ -23,6 +25,7 @@ import (
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
 	"github.com/grycap/oscar-inferencemesh/src/internal/domain"
 	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/extproc"
+	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/k8s"
 	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/metrics"
 	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/oscar"
 )
@@ -205,9 +208,18 @@ func TestE2E_07_BackgroundControllerAndColdStartCoalescing(t *testing.T) {
 	})
 }
 
-// TestE2E_08_MultiClusterDiscoveryAndFederation verifies target Phase 5.1 (FG-08) contracts.
-// Expected to FAIL until WorkerEndpoint carries ClusterID and metric keys are collision-safe.
+// TestE2E_08_MultiClusterDiscoveryAndFederation verifies Phase 5.1 (FG-08) contracts.
 func TestE2E_08_MultiClusterDiscoveryAndFederation(t *testing.T) {
+	writeCA := func(t *testing.T, srv *httptest.Server, name string) string {
+		t.Helper()
+		caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		path := filepath.Join(t.TempDir(), name+"-ca.crt")
+		if err := os.WriteFile(path, caPEM, 0600); err != nil {
+			t.Fatalf("write CA: %v", err)
+		}
+		return path
+	}
+
 	t.Run("worker_endpoint_has_cluster_id_and_collision_safe_metrics", func(t *testing.T) {
 		typ := reflect.TypeOf(domain.WorkerEndpoint{})
 		if _, ok := typ.FieldByName("ClusterID"); !ok {
@@ -221,13 +233,170 @@ func TestE2E_08_MultiClusterDiscoveryAndFederation(t *testing.T) {
 			MetricsMaxAge:        5 * time.Second,
 		})
 		t.Cleanup(adapter.Close)
-		eps := []domain.WorkerEndpoint{
-			clusterA.endpoint("qwen2-5-05b-instruct"),
-			clusterB.endpoint("qwen2-5-05b-instruct"),
-		}
+		epA := clusterA.endpointInCluster("cluster-a", "qwen2-5-05b-instruct")
+		epB := clusterB.endpointInCluster("cluster-b", "qwen2-5-05b-instruct")
+		eps := []domain.WorkerEndpoint{epA, epB}
 		collected := adapter.CollectAll(context.Background(), eps)
 		if len(collected) != 2 {
-			t.Fatalf("Phase 5.1 (FG-08) not implemented: identical pod names collided in metrics map (len=%d, want 2)", len(collected))
+			t.Fatalf("identical pod names collided in metrics map (len=%d, want 2)", len(collected))
+		}
+		sel := application.NewActiveSelector(domain.RoutingModeCompositeScore, 5*time.Second)
+		dec := sel.SelectEndpoint(domain.InferenceRequestContext{RequestID: "e2e-08-collision", Model: "qwen2-5-05b-instruct"}, eps, collected)
+		if dec.SelectedCluster != "cluster-b" || dec.ResponseHeaders["x-oscar-epp-selected-cluster"] != "cluster-b" {
+			t.Fatalf("expected cluster-b selected, got %+v", dec)
+		}
+	})
+
+	t.Run("federated_discovery_partial_outage_degrades_gracefully_and_pauses_scaling", func(t *testing.T) {
+		workerA := newMockVLLMWorker(t, "worker-0", 0.95, 9, 4)
+		k8sA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer tok-a-secret" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"name":"worker-0","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"workload"}},"status":{"phase":"Running","podIP":%q,"conditions":[{"type":"Ready","status":"True"}]}}]}`, workerA.host)
+		}))
+		defer k8sA.Close()
+		k8sB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			http.Error(w, "cluster-b down", http.StatusInternalServerError)
+		}))
+		defer k8sB.Close()
+
+		mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
+			"qwen2-5-05b-instruct": {"name": "qwen2-5-05b-instruct", "cluster_id": "local"},
+		})
+		settings := config.Settings{
+			ModelName:            "qwen2-5-05b-instruct",
+			Namespace:            "oscar-svc",
+			DefaultBackendPort:   workerA.port,
+			RoutingMode:          "composite_score",
+			MetricsScrapeTimeout: time.Second,
+			MetricsMaxAge:        5 * time.Second,
+			OscarEndpoint:        mockOsc.server.URL,
+			OscarClusterID:       "local",
+			FederatedClusters: []config.FederatedClusterConfig{
+				{ClusterID: "cluster-a", Namespace: "oscar-svc", KubeAPIServer: k8sA.URL, KubeToken: "tok-a-secret", KubeCAFile: writeCA(t, k8sA, "a"), RoutableAddress: workerA.host, RoutablePort: workerA.port},
+				{ClusterID: "cluster-b", Namespace: "oscar-svc", KubeAPIServer: k8sB.URL, KubeToken: "tok-b-secret", KubeCAFile: writeCA(t, k8sB, "b"), RoutableAddress: "203.0.113.20", RoutablePort: 8000},
+			},
+		}
+		fedDisc := k8s.NewMultiClusterDiscoveryAdapter(settings, settings.FederatedClusters)
+		collector := metrics.NewVllmPrometheusAdapter(settings)
+		t.Cleanup(collector.Close)
+		picker := application.NewEndpointPickerService(fedDisc, collector, application.NewActiveSelector(domain.RoutingModeCompositeScore, 5*time.Second))
+		orch := application.NewAutoscalerOrchestrator(
+			settings.ModelName,
+			fedDisc,
+			collector,
+			application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{KVCacheUpscaleThreshold: 0.80, MinReplicas: 1, MaxReplicas: 4}),
+			oscar.NewControlPlaneAdapter(settings),
+		)
+
+		// Picker still routes to healthy cluster-a.
+		dec := picker.ProcessRequest(context.Background(), domain.InferenceRequestContext{RequestID: "e2e-08-partial", Model: settings.ModelName})
+		if dec.SelectedCluster != "cluster-a" || dec.SelectedEndpoint != workerA.endpointInCluster("cluster-a", settings.ModelName).SocketAddress() {
+			t.Fatalf("expected healthy cluster-a routed during partial outage, got %+v", dec)
+		}
+
+		// Autoscaler pauses scaling instead of mutating OSCAR during partial outage.
+		sc := orch.ReconcileOnce(context.Background())
+		if sc.Action != domain.ScalingActionNoOp || !strings.Contains(sc.Reason, "partial_discovery_error") {
+			t.Fatalf("expected paused no_op on partial outage, got %+v", sc)
+		}
+		if got := mockOsc.getPutCalls(); got != 0 {
+			t.Fatalf("expected 0 OSCAR PUTs during partial outage, got %d", got)
+		}
+
+		// /verify reports degraded status, cluster statuses, and never leaks kube tokens.
+		stack := startRealEPPStack(t, settings, picker, orch)
+		resp, err := http.Get(stack.httpServer.URL + "/verify")
+		if err != nil {
+			t.Fatalf("GET /verify failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var buf bytes.Buffer
+		if _, err := buf.ReadFrom(resp.Body); err != nil {
+			t.Fatalf("read /verify body: %v", err)
+		}
+		raw := buf.String()
+		if strings.Contains(raw, "tok-a-secret") || strings.Contains(raw, "tok-b-secret") {
+			t.Fatalf("/verify leaked federated kube token: %s", raw)
+		}
+		var rep extproc.VerificationReport
+		if err := json.Unmarshal(buf.Bytes(), &rep); err != nil {
+			t.Fatalf("decode /verify failed: %v", err)
+		}
+		if rep.Status != "degraded" || len(rep.Autoscaler.ClusterDiscovery) != 2 {
+			t.Fatalf("expected degraded /verify with 2 cluster statuses, got status=%q clusters=%+v", rep.Status, rep.Autoscaler.ClusterDiscovery)
+		}
+	})
+
+	t.Run("gateway_reachability_to_remote_cluster_worker_end_to_end", func(t *testing.T) {
+		workerA := newMockVLLMWorker(t, "worker-0", 0.95, 8, 4)
+		workerB := newMockVLLMWorker(t, "worker-0", 0.05, 0, 0)
+		k8sA := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"name":"worker-0","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"workload"}},"status":{"phase":"Running","podIP":%q,"conditions":[{"type":"Ready","status":"True"}]}}]}`, workerA.host)
+		}))
+		defer k8sA.Close()
+		k8sB := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"items":[{"metadata":{"name":"worker-0","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"workload"}},"status":{"phase":"Running","podIP":%q,"conditions":[{"type":"Ready","status":"True"}]}}]}`, workerB.host)
+		}))
+		defer k8sB.Close()
+
+		settings := config.Settings{
+			ModelName:            "qwen2-5-05b-instruct",
+			Namespace:            "oscar-svc",
+			DefaultBackendPort:   8000,
+			RoutingMode:          "composite_score",
+			MetricsScrapeTimeout: time.Second,
+			MetricsMaxAge:        5 * time.Second,
+			FederatedClusters: []config.FederatedClusterConfig{
+				{ClusterID: "cluster-a", Namespace: "oscar-svc", KubeAPIServer: k8sA.URL, KubeToken: "ta", KubeCAFile: writeCA(t, k8sA, "a"), RoutableAddress: workerA.host, RoutablePort: workerA.port},
+				{ClusterID: "cluster-b", Namespace: "oscar-svc", KubeAPIServer: k8sB.URL, KubeToken: "tb", KubeCAFile: writeCA(t, k8sB, "b"), RoutableAddress: workerB.host, RoutablePort: workerB.port},
+			},
+		}
+		fedDisc := k8s.NewMultiClusterDiscoveryAdapter(settings, settings.FederatedClusters)
+		eps, err := fedDisc.ListEndpoints(context.Background(), settings.ModelName)
+		if err != nil {
+			t.Fatalf("ListEndpoints failed: %v", err)
+		}
+		reach := k8s.VerifyEndpointReachability(context.Background(), eps, time.Second)
+		for key, rErr := range reach {
+			if rErr != nil {
+				t.Fatalf("expected endpoint %s reachable, got %v", key, rErr)
+			}
+		}
+
+		collector := metrics.NewVllmPrometheusAdapter(settings)
+		t.Cleanup(collector.Close)
+		picker := application.NewEndpointPickerService(fedDisc, collector, application.NewActiveSelector(domain.RoutingModeCompositeScore, 5*time.Second))
+		stack := startRealEPPStack(t, settings, picker, nil)
+
+		reqMut, _, respMut, status, _, _ := callExtProcFullDuplex(
+			t,
+			stack.grpcAddr,
+			map[string]string{"x-ai-eg-model": settings.ModelName},
+			[]byte(`{}`),
+			[]byte(`{}`),
+		)
+		if status != 0 {
+			t.Fatalf("unexpected immediate status %d", status)
+		}
+		dest := reqMut[extproc.DestinationEndpointHeader]
+		wantDest := workerB.endpointInCluster("cluster-b", settings.ModelName).SocketAddress()
+		if dest != wantDest || respMut["x-oscar-epp-selected-cluster"] != "cluster-b" {
+			t.Fatalf("expected ext_proc to route to remote cluster-b %s, got dest=%q resp=%+v", wantDest, dest, respMut)
+		}
+
+		httpResp, err := http.Post("http://"+dest+"/v1/chat/completions", "application/json", strings.NewReader(`{"model":"qwen2-5-05b-instruct"}`))
+		if err != nil {
+			t.Fatalf("gateway reachability POST to %s failed: %v", dest, err)
+		}
+		defer httpResp.Body.Close()
+		if httpResp.StatusCode != http.StatusOK {
+			t.Fatalf("expected HTTP 200 from remote worker, got %d", httpResp.StatusCode)
+		}
+		if workerB.hits.Load() != 1 || workerA.hits.Load() != 0 {
+			t.Fatalf("expected remote workerB hits=1 workerA hits=0, got B=%d A=%d", workerB.hits.Load(), workerA.hits.Load())
 		}
 	})
 }

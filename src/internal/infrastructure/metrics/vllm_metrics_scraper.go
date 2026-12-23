@@ -113,7 +113,7 @@ func (a *VllmPrometheusAdapter) Close() {
 }
 
 func endpointCacheKey(ep domain.WorkerEndpoint) string {
-	return fmt.Sprintf("%s|%s:%d", ep.Name, ep.Address, ep.Port)
+	return fmt.Sprintf("%s|%s:%d", ep.Key(), ep.Address, ep.Port)
 }
 
 type pendingScrape struct {
@@ -137,7 +137,7 @@ func (a *VllmPrometheusAdapter) CollectAll(
 	now := a.now().UTC()
 	if ctx.Err() != nil {
 		for _, ep := range endpoints {
-			results[ep.Name] = unreachableSnapshotAt(ep.Name, now)
+			results[ep.Key()] = unreachableSnapshotForEndpoint(ep, now)
 		}
 		return results
 	}
@@ -156,19 +156,20 @@ func (a *VllmPrometheusAdapter) CollectAll(
 
 	for _, ep := range endpoints {
 		key := endpointCacheKey(ep)
+		epKey := ep.Key()
 		entry, ok := a.cache[key]
 		if ok {
 			age := now.Sub(entry.snapshot.ScrapedAt)
 			if entry.snapshot.Reachable && age >= 0 && age < a.refreshInterval {
-				results[ep.Name] = entry.snapshot
+				results[epKey] = entry.snapshot
 				continue
 			}
 			if !entry.snapshot.Reachable && age >= 0 && age < a.failureTTL {
-				results[ep.Name] = entry.snapshot
+				results[epKey] = entry.snapshot
 				continue
 			}
 			if entry.snapshot.Reachable && age >= a.refreshInterval && age <= a.maxAge {
-				results[ep.Name] = entry.snapshot
+				results[epKey] = entry.snapshot
 				if !a.closed {
 					a.getOrStartFlightLocked(key, ep)
 				}
@@ -177,7 +178,7 @@ func (a *VllmPrometheusAdapter) CollectAll(
 		}
 
 		if a.closed {
-			results[ep.Name] = unreachableSnapshotAt(ep.Name, now)
+			results[epKey] = unreachableSnapshotForEndpoint(ep, now)
 			continue
 		}
 		flight := a.getOrStartFlightLocked(key, ep)
@@ -186,15 +187,16 @@ func (a *VllmPrometheusAdapter) CollectAll(
 	a.mu.Unlock()
 
 	for _, p := range pending {
+		epKey := p.ep.Key()
 		select {
 		case <-p.flight.done:
-			results[p.ep.Name] = p.flight.result
+			results[epKey] = p.flight.result
 		case <-ctx.Done():
 			select {
 			case <-p.flight.done:
-				results[p.ep.Name] = p.flight.result
+				results[epKey] = p.flight.result
 			default:
-				results[p.ep.Name] = unreachableSnapshotAt(p.ep.Name, a.now().UTC())
+				results[epKey] = unreachableSnapshotForEndpoint(p.ep, a.now().UTC())
 			}
 		}
 	}
@@ -222,7 +224,7 @@ func (a *VllmPrometheusAdapter) getOrStartFlightLocked(key string, ep domain.Wor
 			snap = a.scrapeEndpoint(scrapeCtx, ep)
 			<-a.sem
 		case <-scrapeCtx.Done():
-			snap = unreachableSnapshotAt(ep.Name, a.now().UTC())
+			snap = unreachableSnapshotForEndpoint(ep, a.now().UTC())
 		}
 
 		a.mu.Lock()
@@ -246,26 +248,36 @@ func (a *VllmPrometheusAdapter) scrapeEndpoint(
 	url := fmt.Sprintf("http://%s:%d/metrics", ep.Address, ep.Port)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return unreachableSnapshotAt(ep.Name, scrapedAt)
+		return unreachableSnapshotForEndpoint(ep, scrapedAt)
 	}
 
 	resp, err := a.httpClient.Do(req)
 	if err != nil {
-		return unreachableSnapshotAt(ep.Name, a.now().UTC())
+		return unreachableSnapshotForEndpoint(ep, a.now().UTC())
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxErrorDrainBytes))
-		return unreachableSnapshotAt(ep.Name, a.now().UTC())
+		return unreachableSnapshotForEndpoint(ep, a.now().UTC())
 	}
 
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
 	if err != nil {
-		return unreachableSnapshotAt(ep.Name, a.now().UTC())
+		return unreachableSnapshotForEndpoint(ep, a.now().UTC())
 	}
 
-	return parsePrometheusTextAt(ep.Name, string(bodyBytes), a.now().UTC())
+	snap := parsePrometheusTextAt(ep.Name, string(bodyBytes), a.now().UTC())
+	snap.ClusterID = ep.ClusterID
+	snap.EndpointKey = ep.Key()
+	return snap
+}
+
+func unreachableSnapshotForEndpoint(ep domain.WorkerEndpoint, scrapedAt time.Time) domain.EndpointMetrics {
+	snap := unreachableSnapshotAt(ep.Name, scrapedAt)
+	snap.ClusterID = ep.ClusterID
+	snap.EndpointKey = ep.Key()
+	return snap
 }
 
 func unreachableSnapshotAt(endpointName string, scrapedAt time.Time) domain.EndpointMetrics {

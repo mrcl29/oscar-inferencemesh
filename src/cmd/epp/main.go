@@ -54,7 +54,12 @@ func buildAutoscalerPolicy(settings config.Settings) domain.AutoscalerPolicyPort
 }
 
 func buildServer(settings config.Settings) (*extproc.Server, *application.AutoscalerOrchestrator, func()) {
-	discovery := k8s.NewEndpointDiscoveryAdapter(settings)
+	var discovery domain.EndpointDiscoveryPort
+	if len(settings.FederatedClusters) > 0 {
+		discovery = k8s.NewMultiClusterDiscoveryAdapter(settings, settings.FederatedClusters)
+	} else {
+		discovery = k8s.NewEndpointDiscoveryAdapter(settings)
+	}
 	metricsCollector := metrics.NewVllmPrometheusAdapter(settings)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
 
