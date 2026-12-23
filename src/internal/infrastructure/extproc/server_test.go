@@ -87,4 +87,44 @@ func TestVerifyEndpointDoesNotLeakOscarCredentials(t *testing.T) {
 	if report.Autoscaler.OscarCluster.AdapterMode != "oscar-rest" || !report.Autoscaler.OscarCluster.Connected {
 		t.Fatalf("unexpected oscar cluster status: %+v", report.Autoscaler.OscarCluster)
 	}
+	if report.Status != "ok" {
+		t.Fatalf("expected status=ok when OSCAR connected and no error, got %q", report.Status)
+	}
+	if report.Autoscaler.TotalEvaluations != 0 {
+		t.Fatalf("expected read-only GET /verify to leave TotalEvaluations=0, got %d", report.Autoscaler.TotalEvaluations)
+	}
+}
+
+type disconnectedOscar struct{}
+
+func (disconnectedOscar) GetClusterInfo(context.Context) domain.OscarClusterStatus {
+	return domain.OscarClusterStatus{Connected: false, AdapterMode: "oscar-rest-error", Error: "connection refused"}
+}
+
+func (disconnectedOscar) GetService(context.Context, string) (*domain.OscarServiceSummary, error) {
+	return nil, nil
+}
+
+func (disconnectedOscar) ApplyScalingDecision(context.Context, domain.ScalingDecision) error {
+	return nil
+}
+
+func TestVerifyEndpointReportsDegradedWhenOscarDisconnected(t *testing.T) {
+	settings := config.Settings{ModelName: "qwen2-5-05b-instruct", Namespace: "oscar-svc", RoutingMode: "composite_score"}
+	picker := application.NewEndpointPickerService(staticWorkers{}, noMetrics{}, application.NewActiveSelector(domain.RoutingModeCompositeScore, 0))
+	autoscaler := application.NewAutoscalerOrchestrator(settings.ModelName, staticWorkers{}, noMetrics{}, application.NewNoOpAutoscalerPolicy(), disconnectedOscar{})
+	srv := NewServer(settings, picker, autoscaler)
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/verify", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /verify status = %d, want 200", rec.Code)
+	}
+	var report VerificationReport
+	if err := json.Unmarshal(rec.Body.Bytes(), &report); err != nil {
+		t.Fatalf("decode /verify failed: %v", err)
+	}
+	if report.Status != "degraded" && report.Status != "error" {
+		t.Fatalf("expected degraded/error status when OSCAR disconnected, got %q", report.Status)
+	}
 }

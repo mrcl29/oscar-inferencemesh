@@ -111,10 +111,22 @@ spec:
               value: "${EPP_METRICS_TIMEOUT_SEC}"
             - name: EPP_METRICS_MAX_AGE_SEC
               value: "${EPP_METRICS_MAX_AGE_SEC}"
+            - name: EPP_AUTOSCALER_MODE
+              value: "${EPP_AUTOSCALER_MODE}"
             - name: EPP_KV_CACHE_THRESHOLD
               value: "${EPP_KV_CACHE_THRESHOLD}"
+            - name: EPP_KV_CACHE_DOWNSCALE_THRESHOLD
+              value: "${EPP_KV_CACHE_DOWNSCALE_THRESHOLD}"
             - name: EPP_QUEUE_THRESHOLD
               value: "${EPP_QUEUE_THRESHOLD}"
+            - name: EPP_QUEUE_DOWNSCALE_THRESHOLD
+              value: "${EPP_QUEUE_DOWNSCALE_THRESHOLD}"
+            - name: EPP_SCALE_UP_COOLDOWN_SEC
+              value: "${EPP_SCALE_UP_COOLDOWN_SEC}"
+            - name: EPP_SCALE_DOWN_COOLDOWN_SEC
+              value: "${EPP_SCALE_DOWN_COOLDOWN_SEC}"
+            - name: EPP_RECONCILE_INTERVAL_SEC
+              value: "${EPP_RECONCILE_INTERVAL_SEC}"
             - name: EPP_MIN_REPLICAS
               value: "${EPP_MIN_REPLICAS}"
             - name: EPP_MAX_REPLICAS

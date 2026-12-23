@@ -29,10 +29,16 @@ func validBaseSettings() config.Settings {
 		WorkerWaitTimeout:         30 * time.Second,
 		OscarEndpoint:             "https://localhost.direct",
 		OscarClusterID:            "local",
-		KVCacheUpscaleThreshold:   0.80,
-		WaitingQueueUpscaleThresh: 5,
-		MinReplicas:               1,
-		MaxReplicas:               4,
+		AutoscalerMode:              "active",
+		KVCacheUpscaleThreshold:     0.80,
+		KVCacheDownscaleThreshold:   0.30,
+		WaitingQueueUpscaleThresh:   5,
+		WaitingQueueDownscaleThresh: 0,
+		ScaleUpCooldown:             30 * time.Second,
+		ScaleDownCooldown:           120 * time.Second,
+		ReconcileInterval:           10 * time.Second,
+		MinReplicas:                 1,
+		MaxReplicas:                 4,
 	}
 }
 
@@ -262,6 +268,46 @@ func TestSettingsValidate(t *testing.T) {
 				s.CompositeWeightWaiting = 0
 				s.CompositeWeightRunning = 0
 			},
+		},
+		{
+			name: "invalid_autoscaler_mode_rejected",
+			mutate: func(s *config.Settings) {
+				s.AutoscalerMode = "magic"
+			},
+			wantErr:     true,
+			errContains: "autoscaler_mode",
+		},
+		{
+			name: "kv_downscale_ge_upscale_rejected",
+			mutate: func(s *config.Settings) {
+				s.KVCacheDownscaleThreshold = 0.80
+			},
+			wantErr:     true,
+			errContains: "kv_cache_downscale_threshold",
+		},
+		{
+			name: "queue_downscale_gt_upscale_rejected",
+			mutate: func(s *config.Settings) {
+				s.WaitingQueueDownscaleThresh = 6
+			},
+			wantErr:     true,
+			errContains: "waiting_queue_downscale_threshold",
+		},
+		{
+			name: "non_positive_reconcile_interval_rejected",
+			mutate: func(s *config.Settings) {
+				s.ReconcileInterval = 0
+			},
+			wantErr:     true,
+			errContains: "reconcile_interval",
+		},
+		{
+			name: "negative_cooldown_rejected",
+			mutate: func(s *config.Settings) {
+				s.ScaleDownCooldown = -time.Second
+			},
+			wantErr:     true,
+			errContains: "scale_down_cooldown",
 		},
 	}
 

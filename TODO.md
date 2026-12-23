@@ -46,7 +46,7 @@ flowchart LR
 | **Phase 1** | Security, startup validation & repo consistency | `RB-01`, `RB-03`, drift | **Done.** In-cluster TLS verification, startup validation, env propagation, and manifest/doc drift cleanup completed. | Sec. 3.1–3.2, baseline reliability |
 | **Phase 2** | Bounded metrics scraping & end-to-end routing proof | `FG-04`, `FG-02` | **Mostly done.** Phase 2.2 (`FG-02`) E2E routing & configurable weights completed; Phase 2.1 GPU pod metrics verification remains open. | Obj. 2 (EPP + Gateway), Ch. 3.2 |
 | **Phase 3** | OSCAR control-plane transport & container secret wiring | `FG-06`, container gap | **Done.** Native Go OSCAR v4.4.0 REST client, Secret credential wiring, and live in-cluster verification completed. | Obj. 3 (OSCAR integration), Ch. 3.3 |
-| **Phase 4** | Active elastic autoscaling & lifecycle reconciliation | `FG-05`, `FG-07` | **High.** Delivers threshold-based FDL scaling, cooldown, cold-start coalescing, and non-HTTP control loop. | Obj. 3 (cold-start & elasticity), Ch. 3.3 |
+| **Phase 4** | Active elastic autoscaling & lifecycle reconciliation | `FG-05`, `FG-07` | **Done.** Active threshold policy, cooldowns, read-only `/verify`, background controller, lifecycle observation, and cold-start coalescing completed. | Obj. 3 (cold-start & elasticity), Ch. 3.3 |
 | **Phase 5** | Multi-cluster discovery & cross-cluster routing | `FG-08` | **Medium-High.** Enables federation across OSCAR clusters without pod-name collisions or failure masking. | Proposal core goal, Ch. 2.1.4 & 3.1 |
 | **Phase 6** | Experimental evaluation & streaming TTFT harness | `FG-09`, `EA1` | **High.** Generates reproducible TTFT, overhead, and cold-start measurements for the thesis. | Obj. 4 (experimental eval), Ch. 4 |
 | **Phase 7** | CI/CD quality gates, test coverage & thesis sync | CI, docs | **Final.** Automates verification and ensures 1:1 honesty between code and Chapters 3–5. | Ch. 3, 4, 5 & Annex A |
@@ -166,12 +166,12 @@ flowchart LR
   - `src/cmd/epp/main.go`
   - `src/internal/config/settings.go`
 - **Tasks:**
-  - [ ] Implement an active threshold autoscaler policy alongside `NoOpAutoscalerPolicy` (selectable via configuration so `no_op` remains available as an experimental baseline).
-  - [ ] Drive `scale_up` / `scale_down` / `no_op` from `KVCacheUpscaleThreshold`, `WaitingQueueUpscaleThresh`, `MinReplicas` (allowing `0` when scale-to-zero is enabled), and `MaxReplicas`, adding scale-down thresholds, hysteresis, and cooldown windows to prevent flapping.
-  - [ ] Block unsafe scale-down when telemetry is missing, stale, or unreachable; handle 0-replica scale-up triggers explicitly.
-  - [ ] Surface `ListEndpoints`, `GetService`, and `ApplyScalingDecision` errors in `ScalingDecision` / `AutoscalerVerificationState` rather than ignoring them with `_`.
-  - [ ] Wire the active policy in [`src/cmd/epp/main.go`](src/cmd/epp/main.go).
-  - [ ] Add unit tests covering upscale/downscale threshold boundaries, min/max bounds, cooldown enforcement, missing/stale telemetry, and discovery/apply failures.
+  - [x] Implement an active threshold autoscaler policy alongside `NoOpAutoscalerPolicy` (selectable via `EPP_AUTOSCALER_MODE=active|no_op` so `no_op` remains available as an experimental baseline).
+  - [x] Drive `scale_up` / `scale_down` / `no_op` from `KVCacheUpscaleThreshold`, `WaitingQueueUpscaleThresh`, `MinReplicas` (allowing `0` when scale-to-zero is enabled), and `MaxReplicas`, adding scale-down thresholds, hysteresis, and cooldown windows to prevent flapping.
+  - [x] Block unsafe scale-down when telemetry is missing, stale, or unreachable; handle 0-replica scale-up triggers explicitly.
+  - [x] Surface `ListEndpoints`, `GetService`, and `ApplyScalingDecision` errors in `ScalingDecision` / `AutoscalerVerificationState` rather than ignoring them with `_`.
+  - [x] Wire the active policy in [`src/cmd/epp/main.go`](src/cmd/epp/main.go).
+  - [x] Add unit tests covering upscale/downscale threshold boundaries, min/max bounds, cooldown enforcement, missing/stale telemetry, and discovery/apply failures.
 - **Acceptance criteria:** Active policy emits deterministic, cooldown-protected scaling decisions bounded by `[MinReplicas, MaxReplicas]`, and failures are visibly tracked instead of swallowed.
 
 ### 4.2 Decouple Background Lifecycle Reconciliation & Coordinate Cold Starts (`FG-07`)
@@ -185,11 +185,11 @@ flowchart LR
   - `src/internal/application/picker_service.go`
   - Provisional new files in `application`: `reconciliation_controller.go`, `worker_lifecycle.go`
 - **Tasks:**
-  - [ ] Extend domain models and discovery/OSCAR observations to distinguish `absent`, `provisioning`, `model_loading`, `ready`, and `failed` worker states while keeping routing candidates strictly `ready`.
-  - [ ] Implement a dedicated background reconciliation controller (`reconciliation_controller.go` / `worker_lifecycle.go`) running on a bounded interval independent of HTTP traffic, with clean `SIGINT`/`SIGTERM` cancellation in `Server.ListenAndServe()`.
-  - [ ] Make `GET /verify` strictly **read-only** (observing controller state without invoking `ReconcileOnce`), and compute `VerificationReport.Status` (`ok` / `degraded` / `error`) dynamically from dependency and controller health rather than hardcoding `"ok"`.
-  - [ ] Coalesce concurrent cold-start demand when 0 workers are ready into a single pending provisioning action, suppress duplicate provisioning while capacity is `provisioning`/`model_loading`, bound readiness wait/retries, and return `503` cleanly on timeout.
-  - [ ] Add fake-clock tests driving reconciliation without HTTP traffic, verifying shutdown cancellation, concurrent cold-start coalescing, cooldown, bounded retries, and failure visibility.
+  - [x] Extend domain models and discovery/OSCAR observations to distinguish `absent`, `provisioning`, `model_loading`, `ready`, and `failed` worker states while keeping routing candidates strictly `ready`.
+  - [x] Implement a dedicated background reconciliation controller (`reconciliation_controller.go` / `worker_lifecycle.go`) running on a bounded interval independent of HTTP traffic, with clean `SIGINT`/`SIGTERM` cancellation in `Server.ListenAndServe()`.
+  - [x] Make `GET /verify` strictly **read-only** (observing controller state without invoking `ReconcileOnce`), and compute `VerificationReport.Status` (`ok` / `degraded` / `error`) dynamically from dependency and controller health rather than hardcoding `"ok"`.
+  - [x] Coalesce concurrent cold-start demand when 0 workers are ready into a single pending provisioning action, suppress duplicate provisioning while capacity is `provisioning`/`model_loading`, bound readiness wait/retries, and return `503` cleanly on timeout.
+  - [x] Add fake-clock/autonomous tests driving reconciliation without HTTP traffic, verifying shutdown cancellation, concurrent cold-start coalescing, cooldown, bounded retries, and failure visibility.
 - **Acceptance criteria:** Reconciliation runs autonomously on its own ticker, `/verify` never mutates state or masks failures as `"ok"`, and cold-start demand triggers exactly one scale-up while remaining requests wait boundedly or fail with `503`.
 
 ---
@@ -278,7 +278,7 @@ flowchart LR
 | Architecture & Gateway API Inference Extension decoupling (Ch. 2, 3.1) | `RB-02`, `FG-02` | Phases 1–2 | `grpc_server.go`, `aigateway-route.yaml`, `deployer.go`, `verify-fg02-e2e.sh` | Done (E2E verified; EG v1.9.3 `FailOpen` limitation & Ch. 5 prefix-cache future work documented) |
 | Intelligent real-time EPP routing by KV-cache & queue saturation (Ch. 3.2) | `FG-01`, `FG-03`, `FG-04` | Phase 2 | `picker_service.go`, `endpoint_discovery.go`, `vllm_metrics_scraper.go` | Partial (`ActiveSelector` & ready-pod discovery done; bounded/strict telemetry pending) |
 | Security & startup config hardening | `RB-01`, `RB-03` | Phase 1 | `endpoint_discovery.go`, `settings.go`, `epp-deployment.yaml` | Done |
-| OSCAR control-plane lifecycle & FDL elastic autoscaling (Ch. 3.3) | `FG-06`, `FG-05`, `FG-07` | Phases 3–4 | `oscar_client.go`, `epp-deployment.yaml`, `deployer.go`, `autoscaler_service.go`, `server.go` | Partial (`FG-06` native REST client & Secret wiring done and verified live; `FG-05` active policy & `FG-07` background loop pending) |
+| OSCAR control-plane lifecycle & FDL elastic autoscaling (Ch. 3.3) | `FG-06`, `FG-05`, `FG-07` | Phases 3–4 | `oscar_client.go`, `epp-deployment.yaml`, `deployer.go`, `autoscaler_service.go`, `worker_lifecycle.go`, `reconciliation_controller.go`, `server.go` | Done (`FG-06` REST + Secret, `FG-05` active autoscaling/cooldown, and `FG-07` background controller + read-only `/verify` + cold-start coalescing complete) |
 | Cross-cluster inference federation (Proposal, Ch. 2.1.4, 3.1) | `FG-08` | Phase 5 | `models.go`, `ports.go`, `k8s/` | Pending |
 | Experimental TTFT, interception overhead & cold-start evaluation (Ch. 4) | `FG-09`, `EA1` | Phase 6 | `benchmarks/`, `curl-inference.sh` | Pending (only smoke script exists) |
 | CI quality gates, documentation & thesis completion (Ch. 3–5, Annex A) | CI, Docs | Phase 7 | `.github/workflows/`, `README.md`, `docs/` | Pending |

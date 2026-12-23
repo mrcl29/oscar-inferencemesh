@@ -5,10 +5,14 @@ package extproc
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/application"
@@ -49,6 +53,9 @@ func NewServer(
 	picker *application.EndpointPickerService,
 	autoscaler *application.AutoscalerOrchestrator,
 ) *Server {
+	if picker != nil && autoscaler != nil {
+		picker.SetColdStartTrigger(autoscaler.RequestColdStart)
+	}
 	return &Server{
 		settings:   settings,
 		picker:     picker,
@@ -56,19 +63,31 @@ func NewServer(
 	}
 }
 
-// BuildVerificationReport executes a single autoscaler reconciliation and builds a diagnostic report.
+// BuildVerificationReport returns a strictly read-only diagnostic report derived from
+// current dependency health and the latest background reconciliation state.
 func (s *Server) BuildVerificationReport(ctx context.Context) VerificationReport {
-	// TODO(FG-07): Separate observation from reconciliation before scaling becomes active;
-	// derive status from dependency/control-loop failures instead of unconditional "ok".
-	reconciliation := s.autoscaler.ReconcileOnce(ctx)
+	autoscalerState := s.autoscaler.GetVerificationState(ctx)
+	var latest domain.ScalingDecision
+	if autoscalerState.LastScalingDecision != nil {
+		latest = *autoscalerState.LastScalingDecision
+	}
+
+	status := "ok"
+	switch {
+	case !autoscalerState.OscarCluster.Connected && autoscalerState.LastError != "":
+		status = "error"
+	case !autoscalerState.OscarCluster.Connected || autoscalerState.LastError != "":
+		status = "degraded"
+	}
+
 	return VerificationReport{
 		Component:            "oscar-inferencemesh-epp",
-		Status:               "ok",
+		Status:               status,
 		Mode:                 s.settings.RoutingMode,
 		Config:               s.settings,
 		Picker:               s.picker.GetVerificationState(),
-		Autoscaler:           s.autoscaler.GetVerificationState(ctx),
-		LatestReconciliation: reconciliation,
+		Autoscaler:           autoscalerState,
+		LatestReconciliation: latest,
 	}
 }
 
@@ -152,10 +171,16 @@ func (s *Server) Handler() http.Handler {
 	return mux
 }
 
-// ListenAndServe starts both the HTTP verification server and the gRPC ext_proc server.
+// ListenAndServe starts the autonomous reconciliation loop, HTTP verification server,
+// and gRPC ext_proc server with graceful SIGINT/SIGTERM shutdown.
 func (s *Server) ListenAndServe() error {
-	// TODO(FG-07): Start an independently scheduled, cancellable reconciliation loop;
-	// verification requests must not be the controller clock (see application/TODO.md).
+	runCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stopSignals()
+
+	controller := application.NewReconciliationController(s.autoscaler, s.settings.ReconcileInterval)
+	controller.Start(runCtx)
+	defer controller.Stop()
+
 	grpcServer, lis, err := StartGrpcServer(s.settings, s.picker)
 	if err != nil {
 		return fmt.Errorf("failed to initialize gRPC ext_proc server: %w", err)
@@ -178,7 +203,25 @@ func (s *Server) ListenAndServe() error {
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	return httpServer.ListenAndServe()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- httpServer.ListenAndServe()
+	}()
+
+	select {
+	case err := <-errCh:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-runCtx.Done():
+		log.Printf("[EPP] Shutdown signal received; stopping servers and reconciliation controller...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
+		return nil
+	}
 }
 
 func writeJSON(

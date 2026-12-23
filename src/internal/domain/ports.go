@@ -11,6 +11,12 @@ type EndpointDiscoveryPort interface {
 	ListEndpoints(ctx context.Context, modelName string) ([]WorkerEndpoint, error)
 }
 
+// WorkerLifecycleObserverPort is an optional port for observing absent, provisioning,
+// model-loading, ready, and failed worker pods independently of ready routing candidates.
+type WorkerLifecycleObserverPort interface {
+	ObserveLifecycle(ctx context.Context, modelName string) (WorkerLifecycleSnapshot, error)
+}
+
 // MetricsCollectorPort scrapes real-time saturation metrics from vLLM worker replicas.
 type MetricsCollectorPort interface {
 	CollectAll(ctx context.Context, endpoints []WorkerEndpoint) map[string]EndpointMetrics
@@ -35,8 +41,7 @@ type AutoscalerPolicyPort interface {
 }
 
 // OscarClientPort interacts with the OSCAR serverless platform control plane.
-// TODO(FG-08): Define lifecycle observations needed to distinguish desired, pending,
-// model-loading, ready and failed workers before adding cold-start orchestration.
+// TODO(FG-08): Define cluster-scoped client routing before multi-cluster federation.
 type OscarClientPort interface {
 	GetClusterInfo(ctx context.Context) OscarClusterStatus
 	GetService(ctx context.Context, serviceName string) (*OscarServiceSummary, error)

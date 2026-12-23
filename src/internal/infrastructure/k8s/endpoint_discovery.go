@@ -59,10 +59,25 @@ type k8sPodItem struct {
 		Labels            map[string]string `json:"labels"`
 	} `json:"metadata"`
 	Status struct {
-		Phase      string            `json:"phase"`
-		PodIP      string            `json:"podIP"`
-		Conditions []k8sPodCondition `json:"conditions"`
+		Phase             string               `json:"phase"`
+		PodIP             string               `json:"podIP"`
+		Conditions        []k8sPodCondition    `json:"conditions"`
+		ContainerStatuses []k8sContainerStatus `json:"containerStatuses,omitempty"`
 	} `json:"status"`
+}
+
+type k8sContainerStatus struct {
+	Name  string `json:"name"`
+	Ready bool   `json:"ready"`
+	State struct {
+		Waiting *struct {
+			Reason string `json:"reason"`
+		} `json:"waiting,omitempty"`
+		Terminated *struct {
+			ExitCode int    `json:"exitCode"`
+			Reason   string `json:"reason"`
+		} `json:"terminated,omitempty"`
+	} `json:"state"`
 }
 
 type k8sPodCondition struct {
@@ -216,6 +231,112 @@ func (a *EndpointDiscoveryAdapter) parsePodsJSON(
 	}
 
 	return endpoints, nil
+}
+
+// ObserveLifecycle inspects all matching worker pods and classifies them into
+// absent, provisioning, model_loading, ready, and failed lifecycle states.
+func (a *EndpointDiscoveryAdapter) ObserveLifecycle(
+	ctx context.Context,
+	modelName string,
+) (domain.WorkerLifecycleSnapshot, error) {
+	targetModel := modelName
+	if targetModel == "" {
+		targetModel = a.settings.ModelName
+	}
+
+	var data []byte
+	var err error
+	if tokenBytes, readErr := a.readToken(); readErr == nil {
+		token := strings.TrimSpace(string(tokenBytes))
+		if token != "" {
+			url := fmt.Sprintf("https://kubernetes.default.svc/api/v1/namespaces/%s/pods", a.settings.Namespace)
+			data, err = a.inClusterFetch(ctx, url, token)
+			if err != nil {
+				return domain.WorkerLifecycleSnapshot{
+					State:      domain.WorkerLifecycleAbsent,
+					ObservedAt: time.Now().UTC(),
+					Error:      err.Error(),
+				}, fmt.Errorf("in-cluster lifecycle observation failed: %w", err)
+			}
+			return parseLifecycleJSON(data, targetModel)
+		}
+	}
+
+	data, err = a.kubectlFetch(ctx, a.settings.Namespace)
+	if err != nil {
+		return domain.WorkerLifecycleSnapshot{
+			State:      domain.WorkerLifecycleAbsent,
+			ObservedAt: time.Now().UTC(),
+			Error:      err.Error(),
+		}, fmt.Errorf("kubectl lifecycle observation failed: %w", err)
+	}
+	return parseLifecycleJSON(data, targetModel)
+}
+
+func parseLifecycleJSON(data []byte, modelName string) (domain.WorkerLifecycleSnapshot, error) {
+	var podList k8sPodList
+	if err := json.Unmarshal(data, &podList); err != nil {
+		return domain.WorkerLifecycleSnapshot{
+			ObservedAt: time.Now().UTC(),
+			Error:      err.Error(),
+		}, fmt.Errorf("failed to unmarshal pod list: %w", err)
+	}
+
+	snap := domain.WorkerLifecycleSnapshot{
+		State:      domain.WorkerLifecycleAbsent,
+		ObservedAt: time.Now().UTC(),
+	}
+	for _, item := range podList.Items {
+		if item.Metadata.DeletionTimestamp != "" {
+			continue
+		}
+		if !isMatchingWorkerPod(item.Metadata.Name, item.Metadata.Labels, modelName) {
+			continue
+		}
+		snap.TotalCount++
+		switch {
+		case item.Status.Phase == "Running" && item.Status.PodIP != "" && hasPodReadyCondition(item.Status.Conditions):
+			snap.ReadyCount++
+		case isPodFailed(item):
+			snap.FailedCount++
+		case item.Status.Phase == "Running":
+			snap.ModelLoadingCount++
+		default:
+			snap.ProvisioningCount++
+		}
+	}
+
+	switch {
+	case snap.ReadyCount > 0:
+		snap.State = domain.WorkerLifecycleReady
+	case snap.ModelLoadingCount > 0:
+		snap.State = domain.WorkerLifecycleModelLoading
+	case snap.ProvisioningCount > 0:
+		snap.State = domain.WorkerLifecycleProvisioning
+	case snap.FailedCount > 0:
+		snap.State = domain.WorkerLifecycleFailed
+	default:
+		snap.State = domain.WorkerLifecycleAbsent
+	}
+	return snap, nil
+}
+
+func isPodFailed(item k8sPodItem) bool {
+	if item.Status.Phase == "Failed" {
+		return true
+	}
+	for _, cs := range item.Status.ContainerStatuses {
+		if cs.State.Waiting != nil {
+			switch cs.State.Waiting.Reason {
+			case "CrashLoopBackOff", "ErrImagePull", "ImagePullBackOff", "CreateContainerConfigError":
+				return true
+			}
+		}
+		if cs.State.Terminated != nil && cs.State.Terminated.ExitCode != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func hasPodReadyCondition(conditions []k8sPodCondition) bool {

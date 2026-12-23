@@ -33,9 +33,15 @@ type EPPDeployOptions struct {
 	WeightRunning     string
 	MetricsTimeoutSec string
 	MetricsMaxAgeSec  string
-	KVCacheThreshold  string
-	QueueThreshold    string
-	MinReplicas       string
+	AutoscalerMode          string
+	KVCacheThreshold        string
+	KVCacheDownThreshold    string
+	QueueThreshold          string
+	QueueDownThreshold      string
+	ScaleUpCooldownSec      string
+	ScaleDownCooldownSec    string
+	ReconcileIntervalSec    string
+	MinReplicas             string
 	MaxReplicas       string
 	WorkerWaitTimeout string
 	DiskManifestPath  string
@@ -528,13 +534,37 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 	if metricsMaxAgeSec == "" {
 		metricsMaxAgeSec = "10"
 	}
+	autoscalerMode := opts.AutoscalerMode
+	if autoscalerMode == "" {
+		autoscalerMode = "active"
+	}
 	kvCacheThreshold := opts.KVCacheThreshold
 	if kvCacheThreshold == "" {
 		kvCacheThreshold = "0.8"
 	}
+	kvCacheDownThreshold := opts.KVCacheDownThreshold
+	if kvCacheDownThreshold == "" {
+		kvCacheDownThreshold = "0.3"
+	}
 	queueThreshold := opts.QueueThreshold
 	if queueThreshold == "" {
 		queueThreshold = "5"
+	}
+	queueDownThreshold := opts.QueueDownThreshold
+	if queueDownThreshold == "" {
+		queueDownThreshold = "0"
+	}
+	scaleUpCooldownSec := opts.ScaleUpCooldownSec
+	if scaleUpCooldownSec == "" {
+		scaleUpCooldownSec = "30"
+	}
+	scaleDownCooldownSec := opts.ScaleDownCooldownSec
+	if scaleDownCooldownSec == "" {
+		scaleDownCooldownSec = "120"
+	}
+	reconcileIntervalSec := opts.ReconcileIntervalSec
+	if reconcileIntervalSec == "" {
+		reconcileIntervalSec = "10"
 	}
 	minReplicas := opts.MinReplicas
 	if minReplicas == "" {
@@ -566,8 +596,14 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		"EPP_WEIGHT_RUNNING":          weightRunning,
 		"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
 		"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
-		"EPP_KV_CACHE_THRESHOLD":      kvCacheThreshold,
-		"EPP_QUEUE_THRESHOLD":         queueThreshold,
+		"EPP_AUTOSCALER_MODE":              autoscalerMode,
+		"EPP_KV_CACHE_THRESHOLD":           kvCacheThreshold,
+		"EPP_KV_CACHE_DOWNSCALE_THRESHOLD": kvCacheDownThreshold,
+		"EPP_QUEUE_THRESHOLD":              queueThreshold,
+		"EPP_QUEUE_DOWNSCALE_THRESHOLD":    queueDownThreshold,
+		"EPP_SCALE_UP_COOLDOWN_SEC":        scaleUpCooldownSec,
+		"EPP_SCALE_DOWN_COOLDOWN_SEC":      scaleDownCooldownSec,
+		"EPP_RECONCILE_INTERVAL_SEC":       reconcileIntervalSec,
 		"EPP_MIN_REPLICAS":            minReplicas,
 		"EPP_MAX_REPLICAS":            maxReplicas,
 		"EPP_WORKER_WAIT_TIMEOUT_SEC": opts.WorkerWaitTimeout,

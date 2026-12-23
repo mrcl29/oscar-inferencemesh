@@ -523,7 +523,12 @@ func handleInit(args []string, isRestart bool) {
 	weightWaiting := strconv.FormatFloat(effectiveSettings.CompositeWeightWaiting, 'f', -1, 64)
 	weightRunning := strconv.FormatFloat(effectiveSettings.CompositeWeightRunning, 'f', -1, 64)
 	kvCacheThreshold := strconv.FormatFloat(effectiveSettings.KVCacheUpscaleThreshold, 'f', -1, 64)
+	kvCacheDownThreshold := strconv.FormatFloat(effectiveSettings.KVCacheDownscaleThreshold, 'f', -1, 64)
 	queueThreshold := strconv.Itoa(effectiveSettings.WaitingQueueUpscaleThresh)
+	queueDownThreshold := strconv.Itoa(effectiveSettings.WaitingQueueDownscaleThresh)
+	scaleUpCooldownSec := strconv.Itoa(int(effectiveSettings.ScaleUpCooldown.Seconds()))
+	scaleDownCooldownSec := strconv.Itoa(int(effectiveSettings.ScaleDownCooldown.Seconds()))
+	reconcileIntervalSec := strconv.Itoa(int(effectiveSettings.ReconcileInterval.Seconds()))
 	minReplicas := strconv.Itoa(effectiveSettings.MinReplicas)
 	maxReplicas := strconv.Itoa(effectiveSettings.MaxReplicas)
 	oscarVerifySSL := strconv.FormatBool(effectiveSettings.OscarVerifySSL)
@@ -547,8 +552,14 @@ func handleInit(args []string, isRestart bool) {
 			"EPP_WEIGHT_RUNNING":          weightRunning,
 			"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
 			"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
-			"EPP_KV_CACHE_THRESHOLD":      kvCacheThreshold,
-			"EPP_QUEUE_THRESHOLD":         queueThreshold,
+			"EPP_AUTOSCALER_MODE":              effectiveSettings.AutoscalerMode,
+			"EPP_KV_CACHE_THRESHOLD":           kvCacheThreshold,
+			"EPP_KV_CACHE_DOWNSCALE_THRESHOLD": kvCacheDownThreshold,
+			"EPP_QUEUE_THRESHOLD":              queueThreshold,
+			"EPP_QUEUE_DOWNSCALE_THRESHOLD":    queueDownThreshold,
+			"EPP_SCALE_UP_COOLDOWN_SEC":        scaleUpCooldownSec,
+			"EPP_SCALE_DOWN_COOLDOWN_SEC":      scaleDownCooldownSec,
+			"EPP_RECONCILE_INTERVAL_SEC":       reconcileIntervalSec,
 			"EPP_MIN_REPLICAS":            minReplicas,
 			"EPP_MAX_REPLICAS":            maxReplicas,
 			"FORCE":                       strconv.FormatBool(opts.force),
@@ -580,8 +591,14 @@ func handleInit(args []string, isRestart bool) {
 			WeightRunning:     weightRunning,
 			MetricsTimeoutSec: metricsTimeoutSec,
 			MetricsMaxAgeSec:  metricsMaxAgeSec,
-			KVCacheThreshold:  kvCacheThreshold,
-			QueueThreshold:    queueThreshold,
+			AutoscalerMode:       effectiveSettings.AutoscalerMode,
+			KVCacheThreshold:     kvCacheThreshold,
+			KVCacheDownThreshold: kvCacheDownThreshold,
+			QueueThreshold:       queueThreshold,
+			QueueDownThreshold:   queueDownThreshold,
+			ScaleUpCooldownSec:   scaleUpCooldownSec,
+			ScaleDownCooldownSec: scaleDownCooldownSec,
+			ReconcileIntervalSec: reconcileIntervalSec,
 			MinReplicas:       minReplicas,
 			MaxReplicas:       maxReplicas,
 			WorkerWaitTimeout: strconv.Itoa(opts.workerWaitTimeout),

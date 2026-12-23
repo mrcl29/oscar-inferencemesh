@@ -360,9 +360,26 @@ type EndpointPickerService struct {
 	maxHistory  int
 	waitTimeout time.Duration
 
-	mu             sync.RWMutex
-	totalProcessed int
-	history        []domain.RoutingDecision
+	mu               sync.RWMutex
+	coldStartTrigger func(context.Context, string) error
+	totalProcessed   int
+	history          []domain.RoutingDecision
+}
+
+// SetColdStartTrigger registers a coalesced cold-start callback invoked when 0 ready workers exist.
+func (s *EndpointPickerService) SetColdStartTrigger(fn func(context.Context, string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.coldStartTrigger = fn
+}
+
+func (s *EndpointPickerService) triggerColdStart(ctx context.Context, modelName string) {
+	s.mu.RLock()
+	fn := s.coldStartTrigger
+	s.mu.RUnlock()
+	if fn != nil {
+		_ = fn(ctx, modelName)
+	}
 }
 
 // NewEndpointPickerServiceWithWaitTimeout configures bounded waiting for ready workers.
@@ -395,8 +412,14 @@ func (s *EndpointPickerService) ProcessRequest(
 	var endpoints []domain.WorkerEndpoint
 	if s.waitTimeout > 0 {
 		var err error
+		var triggeredColdStart bool
 		endpoints, err = WaitForReadyEndpoints(ctx, s.waitTimeout, 250*time.Millisecond, func(ctx context.Context) ([]domain.WorkerEndpoint, error) {
-			return s.discovery.ListEndpoints(ctx, reqCtx.Model)
+			discovered, listErr := s.discovery.ListEndpoints(ctx, reqCtx.Model)
+			if listErr == nil && len(filterReadyEndpoints(discovered)) == 0 && !triggeredColdStart {
+				triggeredColdStart = true
+				s.triggerColdStart(ctx, reqCtx.Model)
+			}
+			return discovered, listErr
 		})
 		if err != nil {
 			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -444,6 +467,7 @@ func (s *EndpointPickerService) ProcessRequest(
 		}
 		endpoints = filterReadyEndpoints(discovered)
 		if len(endpoints) == 0 {
+			s.triggerColdStart(ctx, reqCtx.Model)
 			return domain.RoutingDecision{
 				RequestID: reqCtx.RequestID,
 				Model:     reqCtx.Model,

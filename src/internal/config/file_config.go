@@ -29,12 +29,18 @@ type DefaultsConfig struct {
 	CompositeWeightKV         *float64 `yaml:"weight_kv,omitempty" json:"weight_kv,omitempty"`
 	CompositeWeightWaiting    *float64 `yaml:"weight_waiting,omitempty" json:"weight_waiting,omitempty"`
 	CompositeWeightRunning    *float64 `yaml:"weight_running,omitempty" json:"weight_running,omitempty"`
-	MetricsScrapeTimeoutSec   float64  `yaml:"metrics_scrape_timeout_sec,omitempty" json:"metrics_scrape_timeout_sec,omitempty"`
-	MetricsMaxAgeSec          float64 `yaml:"metrics_max_age_sec,omitempty" json:"metrics_max_age_sec,omitempty"`
-	KVCacheUpscaleThreshold   float64 `yaml:"kv_cache_upscale_threshold,omitempty" json:"kv_cache_upscale_threshold,omitempty"`
-	WaitingQueueUpscaleThresh *int    `yaml:"waiting_queue_upscale_threshold,omitempty" json:"waiting_queue_upscale_threshold,omitempty"`
-	MinReplicas               *int    `yaml:"min_replicas,omitempty" json:"min_replicas,omitempty"`
-	MaxReplicas               *int    `yaml:"max_replicas,omitempty" json:"max_replicas,omitempty"`
+	MetricsScrapeTimeoutSec     float64  `yaml:"metrics_scrape_timeout_sec,omitempty" json:"metrics_scrape_timeout_sec,omitempty"`
+	MetricsMaxAgeSec            float64  `yaml:"metrics_max_age_sec,omitempty" json:"metrics_max_age_sec,omitempty"`
+	AutoscalerMode              string   `yaml:"autoscaler_mode,omitempty" json:"autoscaler_mode,omitempty"`
+	KVCacheUpscaleThreshold     float64  `yaml:"kv_cache_upscale_threshold,omitempty" json:"kv_cache_upscale_threshold,omitempty"`
+	KVCacheDownscaleThreshold   *float64 `yaml:"kv_cache_downscale_threshold,omitempty" json:"kv_cache_downscale_threshold,omitempty"`
+	WaitingQueueUpscaleThresh   *int     `yaml:"waiting_queue_upscale_threshold,omitempty" json:"waiting_queue_upscale_threshold,omitempty"`
+	WaitingQueueDownscaleThresh *int     `yaml:"waiting_queue_downscale_threshold,omitempty" json:"waiting_queue_downscale_threshold,omitempty"`
+	ScaleUpCooldownSec          *int     `yaml:"scale_up_cooldown_sec,omitempty" json:"scale_up_cooldown_sec,omitempty"`
+	ScaleDownCooldownSec        *int     `yaml:"scale_down_cooldown_sec,omitempty" json:"scale_down_cooldown_sec,omitempty"`
+	ReconcileIntervalSec        *int     `yaml:"reconcile_interval_sec,omitempty" json:"reconcile_interval_sec,omitempty"`
+	MinReplicas                 *int     `yaml:"min_replicas,omitempty" json:"min_replicas,omitempty"`
+	MaxReplicas                 *int     `yaml:"max_replicas,omitempty" json:"max_replicas,omitempty"`
 }
 
 func intPtr(v int) *int {
@@ -107,12 +113,18 @@ func DefaultFileConfig() *FileConfig {
 			CompositeWeightKV:         float64Ptr(1.0),
 			CompositeWeightWaiting:    float64Ptr(0.5),
 			CompositeWeightRunning:    float64Ptr(0.1),
-			MetricsScrapeTimeoutSec:   1.5,
-			MetricsMaxAgeSec:          10.0,
-			KVCacheUpscaleThreshold:   0.80,
-			WaitingQueueUpscaleThresh: intPtr(5),
-			MinReplicas:               intPtr(1),
-			MaxReplicas:               intPtr(4),
+			MetricsScrapeTimeoutSec:     1.5,
+			MetricsMaxAgeSec:            10.0,
+			AutoscalerMode:              "active",
+			KVCacheUpscaleThreshold:     0.80,
+			KVCacheDownscaleThreshold:   float64Ptr(0.30),
+			WaitingQueueUpscaleThresh:   intPtr(5),
+			WaitingQueueDownscaleThresh: intPtr(0),
+			ScaleUpCooldownSec:          intPtr(30),
+			ScaleDownCooldownSec:        intPtr(120),
+			ReconcileIntervalSec:        intPtr(10),
+			MinReplicas:                 intPtr(1),
+			MaxReplicas:                 intPtr(4),
 		},
 	}
 }

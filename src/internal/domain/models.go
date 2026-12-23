@@ -30,6 +30,42 @@ const (
 	ScalingActionScaleDown ScalingAction = "scale_down"
 )
 
+// WorkerLifecycleState describes the observed provisioning state of a model worker pool.
+type WorkerLifecycleState string
+
+const (
+	// WorkerLifecycleAbsent indicates no matching worker pods exist.
+	WorkerLifecycleAbsent WorkerLifecycleState = "absent"
+	// WorkerLifecycleProvisioning indicates pods exist but are still pending/scheduling.
+	WorkerLifecycleProvisioning WorkerLifecycleState = "provisioning"
+	// WorkerLifecycleModelLoading indicates pods are running but not yet Ready.
+	WorkerLifecycleModelLoading WorkerLifecycleState = "model_loading"
+	// WorkerLifecycleReady indicates at least one worker pod is Ready to serve traffic.
+	WorkerLifecycleReady WorkerLifecycleState = "ready"
+	// WorkerLifecycleFailed indicates matching pods exist only in a failed/crashlooping state.
+	WorkerLifecycleFailed WorkerLifecycleState = "failed"
+)
+
+// WorkerLifecycleSnapshot summarizes lifecycle counts for matching worker pods of a model.
+type WorkerLifecycleSnapshot struct {
+	State             WorkerLifecycleState `json:"state"`
+	ReadyCount        int                  `json:"ready_count"`
+	ProvisioningCount int                  `json:"provisioning_count"`
+	ModelLoadingCount int                  `json:"model_loading_count"`
+	FailedCount       int                  `json:"failed_count"`
+	TotalCount        int                  `json:"total_count"`
+	ObservedAt        time.Time            `json:"observed_at"`
+	Error             string               `json:"error,omitempty"`
+}
+
+// HasPendingCapacity reports whether capacity is currently provisioning or loading.
+func (s WorkerLifecycleSnapshot) HasPendingCapacity() bool {
+	return s.ProvisioningCount > 0 ||
+		s.ModelLoadingCount > 0 ||
+		s.State == WorkerLifecycleProvisioning ||
+		s.State == WorkerLifecycleModelLoading
+}
+
 // WorkerEndpoint represents a discoverable vLLM worker replica in the inference pool.
 // TODO(FG-08): Add explicit cluster identity before federating discovery; endpoint and
 // metric keys must not collide for equal pod names in different clusters.
@@ -88,6 +124,8 @@ type ScalingDecision struct {
 	AvgKVCachePerc       float64       `json:"avg_kv_cache_perc"`
 	TotalWaitingRequests int           `json:"total_waiting_requests"`
 	Reason               string        `json:"reason"`
+	Applied              bool          `json:"applied,omitempty"`
+	Error                string        `json:"error,omitempty"`
 	EvaluatedAt          time.Time     `json:"evaluated_at"`
 }
 

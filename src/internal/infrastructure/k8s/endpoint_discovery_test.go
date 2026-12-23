@@ -355,3 +355,39 @@ func TestDefaultInClusterFetch_TLSVerification(t *testing.T) {
 		})
 	}
 }
+
+func TestObserveLifecycle_ClassifiesAllStates(t *testing.T) {
+	adapter := NewEndpointDiscoveryAdapter(config.Settings{
+		Namespace:          "oscar-svc",
+		ModelName:          "qwen2-5-05b-instruct",
+		DefaultBackendPort: 8000,
+	})
+	adapter.readToken = func() ([]byte, error) { return nil, errors.New("no token") }
+
+	podsJSON := `{
+		"items": [
+			{"metadata":{"name":"w-pending","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"workload"}},"status":{"phase":"Pending"}},
+			{"metadata":{"name":"w-loading","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"workload"}},"status":{"phase":"Running","podIP":"10.0.0.2","conditions":[{"type":"Ready","status":"False"}]}},
+			{"metadata":{"name":"w-failed","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"workload"}},"status":{"phase":"Running","containerStatuses":[{"name":"main","state":{"waiting":{"reason":"CrashLoopBackOff"}}}]}},
+			{"metadata":{"name":"w-ready","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"workload"}},"status":{"phase":"Running","podIP":"10.0.0.4","conditions":[{"type":"Ready","status":"True"}]}},
+			{"metadata":{"name":"qwen2-5-05b-instruct-router-scheduler","labels":{"app.kubernetes.io/name":"qwen2-5-05b-instruct","kserve.io/component":"router-scheduler"}},"status":{"phase":"Running","podIP":"10.0.0.5","conditions":[{"type":"Ready","status":"True"}]}}
+		]
+	}`
+	adapter.kubectlFetch = func(context.Context, string) ([]byte, error) { return []byte(podsJSON), nil }
+
+	snap, err := adapter.ObserveLifecycle(context.Background(), "qwen2-5-05b-instruct")
+	if err != nil {
+		t.Fatalf("ObserveLifecycle failed: %v", err)
+	}
+	if snap.State != "ready" || snap.ReadyCount != 1 || snap.ModelLoadingCount != 1 || snap.ProvisioningCount != 1 || snap.FailedCount != 1 || snap.TotalCount != 4 {
+		t.Fatalf("unexpected lifecycle snapshot: %+v", snap)
+	}
+
+	eps, err := adapter.ListEndpoints(context.Background(), "qwen2-5-05b-instruct")
+	if err != nil {
+		t.Fatalf("ListEndpoints failed: %v", err)
+	}
+	if len(eps) != 1 || eps[0].Name != "w-ready" {
+		t.Fatalf("ListEndpoints must return only ready worker w-ready, got %+v", eps)
+	}
+}

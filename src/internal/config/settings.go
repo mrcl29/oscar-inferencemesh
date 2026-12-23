@@ -33,13 +33,19 @@ type Settings struct {
 	OscarEndpoint             string        `json:"oscar_endpoint"`
 	OscarClusterID            string        `json:"oscar_cluster_id"`
 	OscarVerifySSL            bool          `json:"oscar_verify_ssl"`
-	OscarAuthUser             string        `json:"-"`
-	OscarAuthPassword         string        `json:"-"`
-	OscarAuthToken            string        `json:"-"`
-	KVCacheUpscaleThreshold   float64       `json:"kv_cache_upscale_threshold"`
-	WaitingQueueUpscaleThresh int           `json:"waiting_queue_upscale_threshold"`
-	MinReplicas               int           `json:"min_replicas"`
-	MaxReplicas               int           `json:"max_replicas"`
+	OscarAuthUser               string        `json:"-"`
+	OscarAuthPassword           string        `json:"-"`
+	OscarAuthToken              string        `json:"-"`
+	AutoscalerMode              string        `json:"autoscaler_mode"`
+	KVCacheUpscaleThreshold     float64       `json:"kv_cache_upscale_threshold"`
+	KVCacheDownscaleThreshold   float64       `json:"kv_cache_downscale_threshold"`
+	WaitingQueueUpscaleThresh   int           `json:"waiting_queue_upscale_threshold"`
+	WaitingQueueDownscaleThresh int           `json:"waiting_queue_downscale_threshold"`
+	ScaleUpCooldown             time.Duration `json:"scale_up_cooldown"`
+	ScaleDownCooldown           time.Duration `json:"scale_down_cooldown"`
+	ReconcileInterval           time.Duration `json:"reconcile_interval"`
+	MinReplicas                 int           `json:"min_replicas"`
+	MaxReplicas                 int           `json:"max_replicas"`
 }
 
 // NormalizeInClusterOscarEndpoint maps host-local loopback or Kind ingress aliases
@@ -106,12 +112,31 @@ func (s Settings) Validate() error {
 	if s.WorkerWaitTimeout < 0 {
 		return fmt.Errorf("worker_wait_timeout must be non-negative, got %v", s.WorkerWaitTimeout)
 	}
+	if !IsValidAutoscalerMode(s.AutoscalerMode) {
+		return fmt.Errorf("invalid autoscaler_mode %q (want active or no_op)", s.AutoscalerMode)
+	}
 	if math.IsNaN(s.KVCacheUpscaleThreshold) || math.IsInf(s.KVCacheUpscaleThreshold, 0) ||
 		s.KVCacheUpscaleThreshold <= 0 || s.KVCacheUpscaleThreshold > 1.0 {
 		return fmt.Errorf("kv_cache_upscale_threshold must be finite in (0, 1], got %v", s.KVCacheUpscaleThreshold)
 	}
+	if math.IsNaN(s.KVCacheDownscaleThreshold) || math.IsInf(s.KVCacheDownscaleThreshold, 0) ||
+		s.KVCacheDownscaleThreshold < 0 || s.KVCacheDownscaleThreshold >= s.KVCacheUpscaleThreshold {
+		return fmt.Errorf("kv_cache_downscale_threshold must be finite in [0, %v), got %v", s.KVCacheUpscaleThreshold, s.KVCacheDownscaleThreshold)
+	}
 	if s.WaitingQueueUpscaleThresh < 0 {
 		return fmt.Errorf("waiting_queue_upscale_threshold must be non-negative, got %d", s.WaitingQueueUpscaleThresh)
+	}
+	if s.WaitingQueueDownscaleThresh < 0 || s.WaitingQueueDownscaleThresh > s.WaitingQueueUpscaleThresh {
+		return fmt.Errorf("waiting_queue_downscale_threshold must be in [0, %d], got %d", s.WaitingQueueUpscaleThresh, s.WaitingQueueDownscaleThresh)
+	}
+	if s.ScaleUpCooldown < 0 {
+		return fmt.Errorf("scale_up_cooldown must be non-negative, got %v", s.ScaleUpCooldown)
+	}
+	if s.ScaleDownCooldown < 0 {
+		return fmt.Errorf("scale_down_cooldown must be non-negative, got %v", s.ScaleDownCooldown)
+	}
+	if s.ReconcileInterval <= 0 {
+		return fmt.Errorf("reconcile_interval must be positive, got %v", s.ReconcileInterval)
 	}
 	if s.MinReplicas < 0 {
 		return fmt.Errorf("min_replicas must be non-negative, got %d", s.MinReplicas)
@@ -120,6 +145,16 @@ func (s Settings) Validate() error {
 		return fmt.Errorf("max_replicas (%d) must be >= min_replicas (%d)", s.MaxReplicas, s.MinReplicas)
 	}
 	return nil
+}
+
+// IsValidAutoscalerMode reports whether mode matches a supported autoscaler policy.
+func IsValidAutoscalerMode(mode string) bool {
+	switch mode {
+	case "active", "no_op":
+		return true
+	default:
+		return false
+	}
 }
 
 // IsValidRoutingMode reports whether mode matches a supported EPP routing strategy.
@@ -147,8 +182,14 @@ func FromEnv() Settings {
 	weightRunning := 0.1
 	timeoutSec := 1.5
 	metricsMaxAgeSec := 10.0
+	autoscalerMode := "active"
 	kvThreshold := 0.80
+	kvDownThreshold := 0.30
 	queueThreshold := 5
+	queueDownThreshold := 0
+	scaleUpCooldownSec := 30
+	scaleDownCooldownSec := 120
+	reconcileIntervalSec := 10
 	minReplicas := 1
 	maxReplicas := 4
 	oscarEndpoint := "https://localhost.direct"
@@ -193,11 +234,29 @@ func FromEnv() Settings {
 		if fileCfg.Defaults.MetricsMaxAgeSec > 0 {
 			metricsMaxAgeSec = fileCfg.Defaults.MetricsMaxAgeSec
 		}
+		if fileCfg.Defaults.AutoscalerMode != "" {
+			autoscalerMode = fileCfg.Defaults.AutoscalerMode
+		}
 		if fileCfg.Defaults.KVCacheUpscaleThreshold > 0 {
 			kvThreshold = fileCfg.Defaults.KVCacheUpscaleThreshold
 		}
+		if fileCfg.Defaults.KVCacheDownscaleThreshold != nil {
+			kvDownThreshold = *fileCfg.Defaults.KVCacheDownscaleThreshold
+		}
 		if fileCfg.Defaults.WaitingQueueUpscaleThresh != nil {
 			queueThreshold = *fileCfg.Defaults.WaitingQueueUpscaleThresh
+		}
+		if fileCfg.Defaults.WaitingQueueDownscaleThresh != nil {
+			queueDownThreshold = *fileCfg.Defaults.WaitingQueueDownscaleThresh
+		}
+		if fileCfg.Defaults.ScaleUpCooldownSec != nil {
+			scaleUpCooldownSec = *fileCfg.Defaults.ScaleUpCooldownSec
+		}
+		if fileCfg.Defaults.ScaleDownCooldownSec != nil {
+			scaleDownCooldownSec = *fileCfg.Defaults.ScaleDownCooldownSec
+		}
+		if fileCfg.Defaults.ReconcileIntervalSec != nil {
+			reconcileIntervalSec = *fileCfg.Defaults.ReconcileIntervalSec
 		}
 		if fileCfg.Defaults.MinReplicas != nil {
 			minReplicas = *fileCfg.Defaults.MinReplicas
@@ -250,10 +309,16 @@ func FromEnv() Settings {
 		OscarAuthUser:             envOrDefault("OSCAR_AUTH_USER", oscarAuthUser),
 		OscarAuthPassword:         envOrDefault("OSCAR_AUTH_PASSWORD", oscarAuthPassword),
 		OscarAuthToken:            envOrDefault("OSCAR_AUTH_TOKEN", oscarAuthToken),
-		KVCacheUpscaleThreshold:   envFloatOrDefault("EPP_KV_CACHE_THRESHOLD", kvThreshold),
-		WaitingQueueUpscaleThresh: envIntOrDefault("EPP_QUEUE_THRESHOLD", queueThreshold),
-		MinReplicas:               envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),
-		MaxReplicas:               envIntOrDefault("EPP_MAX_REPLICAS", maxReplicas),
+		AutoscalerMode:              envOrDefault("EPP_AUTOSCALER_MODE", autoscalerMode),
+		KVCacheUpscaleThreshold:     envFloatOrDefault("EPP_KV_CACHE_THRESHOLD", kvThreshold),
+		KVCacheDownscaleThreshold:   envFloatOrDefault("EPP_KV_CACHE_DOWNSCALE_THRESHOLD", kvDownThreshold),
+		WaitingQueueUpscaleThresh:   envIntOrDefault("EPP_QUEUE_THRESHOLD", queueThreshold),
+		WaitingQueueDownscaleThresh: envIntOrDefault("EPP_QUEUE_DOWNSCALE_THRESHOLD", queueDownThreshold),
+		ScaleUpCooldown:             time.Duration(envIntOrDefault("EPP_SCALE_UP_COOLDOWN_SEC", scaleUpCooldownSec)) * time.Second,
+		ScaleDownCooldown:           time.Duration(envIntOrDefault("EPP_SCALE_DOWN_COOLDOWN_SEC", scaleDownCooldownSec)) * time.Second,
+		ReconcileInterval:           time.Duration(envIntOrDefault("EPP_RECONCILE_INTERVAL_SEC", reconcileIntervalSec)) * time.Second,
+		MinReplicas:                 envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),
+		MaxReplicas:                 envIntOrDefault("EPP_MAX_REPLICAS", maxReplicas),
 	}
 }
 

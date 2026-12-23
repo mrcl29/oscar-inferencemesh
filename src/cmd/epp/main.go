@@ -36,7 +36,24 @@ func buildSelector(settings config.Settings) domain.EndpointSelectorPort {
 	)
 }
 
-func buildServer(settings config.Settings) (*extproc.Server, func()) {
+func buildAutoscalerPolicy(settings config.Settings) domain.AutoscalerPolicyPort {
+	if settings.AutoscalerMode == "no_op" {
+		return application.NewNoOpAutoscalerPolicy()
+	}
+	return application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+		KVCacheUpscaleThreshold:     settings.KVCacheUpscaleThreshold,
+		KVCacheDownscaleThreshold:   settings.KVCacheDownscaleThreshold,
+		WaitingQueueUpscaleThresh:   settings.WaitingQueueUpscaleThresh,
+		WaitingQueueDownscaleThresh: settings.WaitingQueueDownscaleThresh,
+		MinReplicas:                 settings.MinReplicas,
+		MaxReplicas:                 settings.MaxReplicas,
+		ScaleUpCooldown:             settings.ScaleUpCooldown,
+		ScaleDownCooldown:           settings.ScaleDownCooldown,
+		MetricsMaxAge:               settings.MetricsMaxAge,
+	})
+}
+
+func buildServer(settings config.Settings) (*extproc.Server, *application.AutoscalerOrchestrator, func()) {
 	discovery := k8s.NewEndpointDiscoveryAdapter(settings)
 	metricsCollector := metrics.NewVllmPrometheusAdapter(settings)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
@@ -49,8 +66,7 @@ func buildServer(settings config.Settings) (*extproc.Server, func()) {
 		settings.WorkerWaitTimeout,
 	)
 
-	// TODO(FG-05): Wire configured scaling thresholds and replica bounds into an active policy; keep no-op available.
-	autoscalerPolicy := application.NewNoOpAutoscalerPolicy()
+	autoscalerPolicy := buildAutoscalerPolicy(settings)
 	autoscaler := application.NewAutoscalerOrchestrator(
 		settings.ModelName,
 		discovery,
@@ -58,8 +74,9 @@ func buildServer(settings config.Settings) (*extproc.Server, func()) {
 		autoscalerPolicy,
 		oscarClient,
 	)
+	autoscaler.SetMinReplicas(settings.MinReplicas)
 
-	return extproc.NewServer(settings, pickerService, autoscaler), metricsCollector.Close
+	return extproc.NewServer(settings, pickerService, autoscaler), autoscaler, metricsCollector.Close
 }
 
 func main() {
@@ -83,7 +100,7 @@ func main() {
 		log.Fatalf("[EPP] Invalid configuration: %v", err)
 	}
 
-	server, cleanup := buildServer(settings)
+	server, autoscaler, cleanup := buildServer(settings)
 	defer cleanup()
 
 	if *selfCheck {
@@ -95,6 +112,7 @@ func main() {
 			Model:     settings.ModelName,
 			Prompt:    "Verify Golang EPP pass-through pipeline and OSCAR connectivity",
 		})
+		_ = autoscaler.ReconcileOnce(ctx)
 		report := server.BuildVerificationReport(ctx)
 		report.SimulatedRoutingOutcome = &simDecision
 

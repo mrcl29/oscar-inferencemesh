@@ -1,23 +1,10 @@
-# Proposed lifecycle and controller work
+# Application Lifecycle & Controller Status
 
-TODO(FG-05, FG-07): Application owns lifecycle-aware reconciliation, not the HTTP
-verification endpoint. A future `reconciliation_controller.go` and
-`worker_lifecycle.go` are provisional filenames within this package, not new layers.
+Phase 4 (`FG-05`, `FG-07`) has been implemented in this package:
 
-Expected behavior: reconcile on a bounded interval independently of requests;
-cancel on shutdown; distinguish absent, provisioning, model-loading, ready and
-failed capacity. Coalesce concurrent cold-start demand, bound readiness waits,
-surface timeouts, and avoid repeated provisioning while capacity is pending.
-Define request behavior while no worker is ready explicitly before implementation;
-do not silently invent a ready endpoint or unbounded request queue.
+- [`autoscaler_service.go`](autoscaler_service.go): `ActiveAutoscalerPolicy` (thresholds, hysteresis, `[MinReplicas, MaxReplicas]`, cooldowns, stale/missing telemetry guard), `NoOpAutoscalerPolicy` baseline, and error-surfacing `AutoscalerOrchestrator` with lifecycle suppression.
+- [`worker_lifecycle.go`](worker_lifecycle.go): `ColdStartCoordinator` coalescing concurrent cold-start demand into a single provisioning action with retry bounds and cooldown.
+- [`reconciliation_controller.go`](reconciliation_controller.go): `ReconciliationController` driving `ReconcileOnce` autonomously on a bounded interval with clean context cancellation.
+- [`autoscaler_service_test.go`](autoscaler_service_test.go): unit tests covering thresholds, bounds, cooldown, stale telemetry, error surfacing, provisioning suppression, cold-start coalescing, and autonomous controller shutdown.
 
-Interfaces: evolve existing discovery and OSCAR ports with lifecycle observations
-and explicit errors; keep policy evaluation separate from control-plane effects.
-Dependencies: honest endpoint discovery, valid/fresh metrics, configured policy
-thresholds and bounds, idempotent OSCAR actions, and a server-owned cancellation
-context. Do not make verification reads trigger mutations.
-
-Acceptance tests: fake clock drives reconciliation without HTTP traffic; shutdown
-cancels work; concurrent demand produces one pending action; readiness gates
-routing; failed/timed-out provisioning is observable; retries are bounded;
-cooldown prevents oscillation; pass-through/no-op behavior remains testable.
+See the root [`TODO.md`](../../../TODO.md) for remaining roadmap items (Phases 5–7).
