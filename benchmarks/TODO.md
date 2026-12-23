@@ -1,23 +1,11 @@
-# Proposed inference experiment harness
+# Inference experiment harness (`FG-09` — Harness Complete)
 
-TODO(FG-09): Add an experimental harness here; a future `streaming_ttft.py` (or
-equivalent script) is provisional, not a required language or new runtime module.
-Keep examples/requests/curl-inference.sh as the simple smoke request.
+The reproducible SSE streaming harness and local fixture tests are implemented:
+- [`streaming_ttft.py`](streaming_ttft.py): stdlib-only TTFT/TPOT/latency/throughput harness with deterministic seeded prompts, strict first-token parsing, error accounting, metadata capture, and JSON/CSV export.
+- [`run_matrix.py`](run_matrix.py): multi-scenario comparison matrix runner verifying shared `prompt_sha256` and generating `matrix_summary.json` / `matrix_summary.md` (with `overhead_vs_direct_vllm` deltas).
+- [`test_streaming_ttft.py`](test_streaming_ttft.py): deterministic local SSE fixture tests.
 
-Ownership: benchmark tooling measures the existing inference path without changing
-selection or control-loop behavior. Compare direct-worker, gateway pass-through,
-and active-selection runs only when the latter is actually implemented.
+Keep `examples/requests/curl-inference.sh` as the simple smoke request.
 
-Inputs/interfaces: explicit authorized endpoints, model, prompt/output sizes,
-concurrency, repetitions, seed, warmup and timeout; streaming completion events
-must distinguish first generated token from headers or metadata. Report TTFT,
-end-to-end latency, throughput, errors and selected-worker evidence, with workload,
-versions and raw samples. Separate warm steady-state from measured cold starts.
-
-Dependencies: streaming-capable model API, reachable test workers/gateway, effective
-routing validation and a controlled workload. Do not execute remote experiments
-without separate authorization or assert performance improvements in advance.
-
-Acceptance tests: deterministic local stream fixtures cover metadata-only events,
-first token, failed/truncated streams and timeout; identical workload parameters
-are used across comparison paths; failed requests are counted rather than dropped.
+Remaining work (requires authorized target hardware/cluster):
+- Execute the Chapter 4 comparison matrix (direct vLLM, gateway `pass_through`, active routing modes, separated warm vs. cold-start runs, and multi-cluster if available) and archive raw JSON/CSV artifacts.

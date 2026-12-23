@@ -48,7 +48,7 @@ flowchart LR
 | **Phase 3** | OSCAR control-plane transport & container secret wiring | `FG-06`, container gap | **Done.** Native Go OSCAR v4.4.0 REST client, Secret credential wiring, and live in-cluster verification completed. | Obj. 3 (OSCAR integration), Ch. 3.3 |
 | **Phase 4** | Active elastic autoscaling & lifecycle reconciliation | `FG-05`, `FG-07` | **Done.** Active threshold policy, cooldowns, read-only `/verify`, background controller, lifecycle observation, and cold-start coalescing completed. | Obj. 3 (cold-start & elasticity), Ch. 3.3 |
 | **Phase 5** | Multi-cluster discovery & cross-cluster routing | `FG-08` | **Done.** `ClusterID`, collision-safe keys, partial-failure discovery, isolated per-cluster K8s access, reachability check, and E2E-08 completed. | Proposal core goal, Ch. 2.1.4 & 3.1 |
-| **Phase 6** | Experimental evaluation & streaming TTFT harness | `FG-09`, `EA1` | **High.** Generates reproducible TTFT, overhead, and cold-start measurements for the thesis. | Obj. 4 (experimental eval), Ch. 4 |
+| **Phase 6** | Experimental evaluation & streaming TTFT harness | `FG-09`, `EA1` | **Harness done.** `streaming_ttft.py`, `run_matrix.py`, fixture tests, and `E2E-09` complete; live Chapter 4 campaign execution pending target hardware. | Obj. 4 (experimental eval), Ch. 4 |
 | **Phase 7** | CI/CD quality gates, test coverage & thesis sync | CI, docs | **Final.** Automates verification and ensures 1:1 honesty between code and Chapters 3–5. | Ch. 3, 4, 5 & Annex A |
 
 ---
@@ -227,10 +227,10 @@ flowchart LR
   - `examples/requests/curl-inference.sh` (keep as simple smoke test)
   - New harness & tests under `benchmarks/` (e.g., `benchmarks/streaming_ttft.py` or Go benchmark CLI + local stream fixture tests)
 - **Tasks:**
-  - [ ] Implement a streaming benchmark harness accepting explicit endpoint URL, model, prompt/output token sizes, concurrency, repetitions, random seed, warmup count, and request timeout.
-  - [ ] Parse OpenAI-compatible SSE streams (`data: {...}`) so **TTFT** is measured at the **first generated token chunk** (distinguishing HTTP headers, role-only frames, or usage/metadata-only events from actual token output), alongside end-to-end latency, inter-token latency/TPOT, throughput, HTTP/stream error counts (counting failures, never dropping them), and selected-worker evidence (`x-oscar-epp-*` / pod identity).
-  - [ ] Automate metadata capture per run (hardware specs, cluster/software versions, routing mode, workload parameters, and raw per-request samples) to satisfy experimental reproducibility requirements (`EA1`).
-  - [ ] Add deterministic local SSE stream fixture tests covering metadata-only chunks, normal first-token arrival, truncated/failed streams, and client timeouts.
+  - [x] Implement a streaming benchmark harness accepting explicit endpoint URL, model, prompt/output token sizes, concurrency, repetitions, random seed, warmup count, and request timeout (`benchmarks/streaming_ttft.py`, `benchmarks/run_matrix.py`).
+  - [x] Parse OpenAI-compatible SSE streams (`data: {...}`) so **TTFT** is measured at the **first generated token chunk** (distinguishing HTTP headers, role-only frames, or usage/metadata-only events from actual token output), alongside end-to-end latency, inter-token latency/TPOT, throughput, HTTP/stream error counts (counting failures, never dropping them), and selected-worker evidence (`x-oscar-epp-*` / pod identity).
+  - [x] Automate metadata capture per run (hardware specs, cluster/software versions, routing mode, workload parameters, and raw per-request samples) to satisfy experimental reproducibility requirements (`EA1`).
+  - [x] Add deterministic local SSE stream fixture tests covering metadata-only chunks, normal first-token arrival, truncated/failed streams, and client timeouts (`benchmarks/test_streaming_ttft.py`).
   - [ ] Execute and record the Chapter 4 comparison matrix using identical workloads across paths:
     1. **Direct vLLM worker** baseline.
     2. **Envoy AI Gateway + EPP (`pass_through`)** to isolate `ext_proc` interception overhead (Thesis Sec. 4.2.2).
@@ -280,5 +280,5 @@ flowchart LR
 | Security & startup config hardening | `RB-01`, `RB-03` | Phase 1 | `endpoint_discovery.go`, `settings.go`, `epp-deployment.yaml` | Done |
 | OSCAR control-plane lifecycle & FDL elastic autoscaling (Ch. 3.3) | `FG-06`, `FG-05`, `FG-07` | Phases 3–4 | `oscar_client.go`, `epp-deployment.yaml`, `deployer.go`, `autoscaler_service.go`, `worker_lifecycle.go`, `reconciliation_controller.go`, `server.go` | Done (`FG-06` REST + Secret, `FG-05` active autoscaling/cooldown, and `FG-07` background controller + read-only `/verify` + cold-start coalescing complete) |
 | Cross-cluster inference federation (Proposal, Ch. 2.1.4, 3.1) | `FG-08` | Phase 5 | `models.go`, `ports.go`, `settings.go`, `multi_cluster_discovery.go` | Done |
-| Experimental TTFT, interception overhead & cold-start evaluation (Ch. 4) | `FG-09`, `EA1` | Phase 6 | `benchmarks/`, `curl-inference.sh` | Pending (only smoke script exists) |
+| Experimental TTFT, interception overhead & cold-start evaluation (Ch. 4) | `FG-09`, `EA1` | Phase 6 | `benchmarks/streaming_ttft.py`, `benchmarks/run_matrix.py`, `benchmarks/test_streaming_ttft.py` | Harness done (live Ch. 4 runs pending target hardware) |
 | CI quality gates, documentation & thesis completion (Ch. 3–5, Annex A) | CI, Docs | Phase 7 | `.github/workflows/`, `README.md`, `docs/` | Pending |

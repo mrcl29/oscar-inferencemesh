@@ -401,12 +401,11 @@ func TestE2E_08_MultiClusterDiscoveryAndFederation(t *testing.T) {
 	})
 }
 
-// TestE2E_09_StreamingTTFTBenchmarkHarness verifies target Phase 6.1 (FG-09 / EA1) contracts.
-// Expected to FAIL until a streaming SSE TTFT benchmark harness exists under benchmarks/.
+// TestE2E_09_StreamingTTFTBenchmarkHarness verifies Phase 6.1 (FG-09 / EA1) contracts.
 func TestE2E_09_StreamingTTFTBenchmarkHarness(t *testing.T) {
 	harnessPath := filepath.Join(repoRootDir(t), "benchmarks", "streaming_ttft.py")
 	if _, err := os.Stat(harnessPath); err != nil {
-		t.Fatalf("Phase 6.1 (FG-09) not implemented: benchmark harness not found at %s", harnessPath)
+		t.Fatalf("benchmark harness not found at %s", harnessPath)
 	}
 
 	var reqCount atomic.Int32
@@ -435,13 +434,68 @@ func TestE2E_09_StreamingTTFTBenchmarkHarness(t *testing.T) {
 	}))
 	defer sseSrv.Close()
 
-	outFile := filepath.Join(t.TempDir(), "results.json")
-	cmd := exec.Command("python3", harnessPath, "--url", sseSrv.URL+"/v1/chat/completions", "--model", "qwen2-5-05b-instruct", "--output", outFile)
+	tmpDir := t.TempDir()
+	outFile := filepath.Join(tmpDir, "results.json")
+	csvFile := filepath.Join(tmpDir, "results.csv")
+	cmd := exec.Command(
+		"python3", harnessPath,
+		"--url", sseSrv.URL+"/v1/chat/completions",
+		"--model", "qwen2-5-05b-instruct",
+		"--output", outFile,
+		"--csv-output", csvFile,
+	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("benchmark harness failed: %v\n%s", err, string(out))
 	}
-	if _, err := os.Stat(outFile); err != nil {
+
+	rawJSON, err := os.ReadFile(outFile)
+	if err != nil {
 		t.Fatalf("expected raw results artifact at %s: %v", outFile, err)
+	}
+	var report struct {
+		Metadata struct {
+			Workload struct {
+				PromptSHA256 string `json:"prompt_sha256"`
+			} `json:"workload"`
+		} `json:"metadata"`
+		Summary struct {
+			TotalRequests      int            `json:"total_requests"`
+			SuccessfulRequests int            `json:"successful_requests"`
+			FailedRequests     int            `json:"failed_requests"`
+			ErrorCounts        map[string]int `json:"error_counts"`
+			TTFTMS             struct {
+				Min float64 `json:"min"`
+			} `json:"ttft_ms"`
+			SelectedWorkers map[string]int `json:"selected_workers"`
+		} `json:"summary"`
+		Samples []map[string]any `json:"samples"`
+	}
+	if err := json.Unmarshal(rawJSON, &report); err != nil {
+		t.Fatalf("invalid results.json: %v", err)
+	}
+	if report.Summary.TotalRequests != 3 || report.Summary.SuccessfulRequests != 2 || report.Summary.FailedRequests != 1 {
+		t.Fatalf("unexpected request counts: %+v", report.Summary)
+	}
+	if report.Summary.ErrorCounts["truncated_stream"] != 1 {
+		t.Fatalf("expected truncated_stream=1, got %+v", report.Summary.ErrorCounts)
+	}
+	if report.Summary.TTFTMS.Min < 100.0 {
+		t.Fatalf("expected TTFT min >= 100ms (ignoring role-only delta), got %.2fms", report.Summary.TTFTMS.Min)
+	}
+	if report.Summary.SelectedWorkers["bench-worker-0"] < 2 {
+		t.Fatalf("expected bench-worker-0 evidence, got %+v", report.Summary.SelectedWorkers)
+	}
+	if report.Metadata.Workload.PromptSHA256 == "" || len(report.Samples) != 3 {
+		t.Fatalf("expected prompt_sha256 and 3 raw samples, got sha=%q len=%d", report.Metadata.Workload.PromptSHA256, len(report.Samples))
+	}
+
+	rawCSV, err := os.ReadFile(csvFile)
+	if err != nil {
+		t.Fatalf("expected CSV artifact at %s: %v", csvFile, err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(rawCSV)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 CSV lines (header + 3 samples), got %d", len(lines))
 	}
 }
