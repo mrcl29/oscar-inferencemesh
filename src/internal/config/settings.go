@@ -4,11 +4,15 @@ package config
 import (
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
 )
+
+// DefaultInClusterOscarEndpoint is the Kubernetes Service DNS URL for OSCAR inside the cluster.
+const DefaultInClusterOscarEndpoint = "http://oscar.oscar.svc.cluster.local:8080"
 
 // Settings holds immutable runtime configuration for the Endpoint Picker and OSCAR connector.
 type Settings struct {
@@ -29,10 +33,33 @@ type Settings struct {
 	OscarEndpoint             string        `json:"oscar_endpoint"`
 	OscarClusterID            string        `json:"oscar_cluster_id"`
 	OscarVerifySSL            bool          `json:"oscar_verify_ssl"`
+	OscarAuthUser             string        `json:"-"`
+	OscarAuthPassword         string        `json:"-"`
+	OscarAuthToken            string        `json:"-"`
 	KVCacheUpscaleThreshold   float64       `json:"kv_cache_upscale_threshold"`
 	WaitingQueueUpscaleThresh int           `json:"waiting_queue_upscale_threshold"`
 	MinReplicas               int           `json:"min_replicas"`
 	MaxReplicas               int           `json:"max_replicas"`
+}
+
+// NormalizeInClusterOscarEndpoint maps host-local loopback or Kind ingress aliases
+// to the in-cluster OSCAR Service DNS URL while leaving remote endpoints unchanged.
+func NormalizeInClusterOscarEndpoint(endpoint string) string {
+	trimmed := strings.TrimSpace(endpoint)
+	if trimmed == "" {
+		return DefaultInClusterOscarEndpoint
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Host == "" {
+		return trimmed
+	}
+	host := strings.ToLower(parsed.Hostname())
+	switch host {
+	case "localhost", "127.0.0.1", "localhost.direct":
+		return DefaultInClusterOscarEndpoint
+	default:
+		return strings.TrimRight(trimmed, "/")
+	}
 }
 
 // Validate checks that effective startup settings satisfy all runtime invariants.
@@ -127,6 +154,9 @@ func FromEnv() Settings {
 	oscarEndpoint := "https://localhost.direct"
 	oscarClusterID := "local"
 	oscarVerifySSL := false
+	oscarAuthUser := ""
+	oscarAuthPassword := ""
+	oscarAuthToken := ""
 
 	// 2. Overlay persistent file config if present
 	if fileCfg, err := LoadOrCreateFileConfig(""); err == nil && fileCfg != nil {
@@ -181,6 +211,9 @@ func FromEnv() Settings {
 				oscarEndpoint = cluster.Endpoint
 			}
 			oscarVerifySSL = cluster.SSLVerify
+			oscarAuthUser = cluster.AuthUser
+			oscarAuthPassword = cluster.AuthPassword
+			oscarAuthToken = cluster.AuthToken
 		}
 	}
 
@@ -214,6 +247,9 @@ func FromEnv() Settings {
 		OscarEndpoint:             envOrDefault("OSCAR_ENDPOINT", oscarEndpoint),
 		OscarClusterID:            envOrDefault("OSCAR_CLUSTER_ID", oscarClusterID),
 		OscarVerifySSL:            envBoolOrDefault("OSCAR_VERIFY_SSL", oscarVerifySSL),
+		OscarAuthUser:             envOrDefault("OSCAR_AUTH_USER", oscarAuthUser),
+		OscarAuthPassword:         envOrDefault("OSCAR_AUTH_PASSWORD", oscarAuthPassword),
+		OscarAuthToken:            envOrDefault("OSCAR_AUTH_TOKEN", oscarAuthToken),
 		KVCacheUpscaleThreshold:   envFloatOrDefault("EPP_KV_CACHE_THRESHOLD", kvThreshold),
 		WaitingQueueUpscaleThresh: envIntOrDefault("EPP_QUEUE_THRESHOLD", queueThreshold),
 		MinReplicas:               envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),

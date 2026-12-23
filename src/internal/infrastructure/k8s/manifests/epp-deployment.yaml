@@ -127,6 +127,24 @@ spec:
               value: "${OSCAR_CLUSTER_ID}"
             - name: OSCAR_VERIFY_SSL
               value: "${OSCAR_VERIFY_SSL}"
+            - name: OSCAR_AUTH_USER
+              valueFrom:
+                secretKeyRef:
+                  name: oscar-inferencemesh-epp-oscar-auth
+                  key: auth_user
+                  optional: true
+            - name: OSCAR_AUTH_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: oscar-inferencemesh-epp-oscar-auth
+                  key: auth_password
+                  optional: true
+            - name: OSCAR_AUTH_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: oscar-inferencemesh-epp-oscar-auth
+                  key: auth_token
+                  optional: true
           resources:
             requests:
               cpu: 50m

@@ -527,6 +527,7 @@ func handleInit(args []string, isRestart bool) {
 	minReplicas := strconv.Itoa(effectiveSettings.MinReplicas)
 	maxReplicas := strconv.Itoa(effectiveSettings.MaxReplicas)
 	oscarVerifySSL := strconv.FormatBool(effectiveSettings.OscarVerifySSL)
+	inClusterOscarEndpoint := config.NormalizeInClusterOscarEndpoint(opts.oscarEndpoint)
 
 	deployEppScript := filepath.Join(repoRoot, "scripts", "production", "deploy-epp.sh")
 	if fileExists(deployEppScript) {
@@ -534,9 +535,12 @@ func handleInit(args []string, isRestart bool) {
 			"NAMESPACE":                   opts.namespace,
 			"MODEL_NAME":                  opts.modelName,
 			"EPP_IMAGE":                   opts.eppImage,
-			"OSCAR_ENDPOINT":              opts.oscarEndpoint,
+			"OSCAR_ENDPOINT":              inClusterOscarEndpoint,
 			"OSCAR_CLUSTER_ID":            opts.oscarCluster,
 			"OSCAR_VERIFY_SSL":            oscarVerifySSL,
+			"OSCAR_AUTH_USER":             effectiveSettings.OscarAuthUser,
+			"OSCAR_AUTH_PASSWORD":         effectiveSettings.OscarAuthPassword,
+			"OSCAR_AUTH_TOKEN":            effectiveSettings.OscarAuthToken,
 			"EPP_ROUTING_MODE":            effectiveSettings.RoutingMode,
 			"EPP_WEIGHT_KV":               weightKV,
 			"EPP_WEIGHT_WAITING":          weightWaiting,
@@ -564,9 +568,12 @@ func handleInit(args []string, isRestart bool) {
 			Namespace:         opts.namespace,
 			ModelName:         opts.modelName,
 			EPPImage:          opts.eppImage,
-			OscarEndpoint:     opts.oscarEndpoint,
+			OscarEndpoint:     inClusterOscarEndpoint,
 			OscarClusterID:    opts.oscarCluster,
 			OscarVerifySSL:    oscarVerifySSL,
+			OscarAuthUser:     effectiveSettings.OscarAuthUser,
+			OscarAuthPassword: effectiveSettings.OscarAuthPassword,
+			OscarAuthToken:    effectiveSettings.OscarAuthToken,
 			RoutingMode:       effectiveSettings.RoutingMode,
 			WeightKV:          weightKV,
 			WeightWaiting:     weightWaiting,

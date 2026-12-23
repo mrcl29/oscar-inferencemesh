@@ -19,9 +19,22 @@ log_step() { echo -e "\n${CYAN}${BOLD}===> $1${NC}"; }
 export NAMESPACE="${NAMESPACE:-oscar-svc}"
 export MODEL_NAME="${MODEL_NAME:-qwen2-5-05b-instruct}"
 export EPP_IMAGE="${EPP_IMAGE:-oscar-inferencemesh-epp:latest}"
-export OSCAR_ENDPOINT="${OSCAR_ENDPOINT:-https://localhost.direct}"
+export OSCAR_ENDPOINT="${EPP_OSCAR_ENDPOINT:-${OSCAR_ENDPOINT:-http://oscar.oscar.svc.cluster.local:8080}}"
 export OSCAR_CLUSTER_ID="${OSCAR_CLUSTER_ID:-local}"
 export OSCAR_VERIFY_SSL="${OSCAR_VERIFY_SSL:-false}"
+OSCAR_AUTH_SECRET_NAME="oscar-inferencemesh-epp-oscar-auth"
+OSCAR_AUTH_USER="${OSCAR_AUTH_USER:-}"
+OSCAR_AUTH_PASSWORD="${OSCAR_AUTH_PASSWORD:-}"
+OSCAR_AUTH_TOKEN="${OSCAR_AUTH_TOKEN:-}"
+
+# Map host-local ingress/loopback aliases to in-cluster OSCAR Service DNS for Pod networking.
+if [ -z "${EPP_OSCAR_ENDPOINT:-}" ]; then
+    case "$OSCAR_ENDPOINT" in
+        http://localhost* | https://localhost* | http://127.0.0.1* | https://127.0.0.1*)
+            export OSCAR_ENDPOINT="http://oscar.oscar.svc.cluster.local:8080"
+            ;;
+    esac
+fi
 export EPP_ROUTING_MODE="${EPP_ROUTING_MODE:-composite_score}"
 export EPP_WEIGHT_KV="${EPP_WEIGHT_KV:-1}"
 export EPP_WEIGHT_WAITING="${EPP_WEIGHT_WAITING:-0.5}"
@@ -83,6 +96,7 @@ if [ "$DELETE_MODE" = true ]; then
     log_step "Deleting EPP Deployment and Service from namespace '$NAMESPACE'..."
     kubectl delete deployment oscar-inferencemesh-epp -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete service oscar-inferencemesh-epp -n "$NAMESPACE" --ignore-not-found=true
+    kubectl delete secret "$OSCAR_AUTH_SECRET_NAME" -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete rolebinding oscar-inferencemesh-epp-rolebinding -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete role oscar-inferencemesh-epp-role -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete serviceaccount oscar-inferencemesh-epp -n "$NAMESPACE" --ignore-not-found=true
@@ -117,8 +131,35 @@ if [ "$NO_BUILD" = false ]; then
     fi
 fi
 
-# 2. Deploy EPP Deployment, Service, and RBAC
-log_step "2. Applying EPP Deployment & Service manifests..."
+# 2. Sync OSCAR credentials Secret (stdin only, never CLI flags or logs)
+if [ -z "$OSCAR_AUTH_USER" ] && [ -z "$OSCAR_AUTH_PASSWORD" ] && [ -z "$OSCAR_AUTH_TOKEN" ]; then
+    if kubectl -n oscar get deployment oscar &> /dev/null; then
+        OSCAR_AUTH_USER=$(kubectl -n oscar get deployment oscar -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OSCAR_USERNAME")].value}' 2> /dev/null || true)
+        OSCAR_AUTH_PASSWORD=$(kubectl -n oscar get deployment oscar -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OSCAR_PASSWORD")].value}' 2> /dev/null || true)
+    fi
+fi
+
+if [ -n "$OSCAR_AUTH_USER" ] || [ -n "$OSCAR_AUTH_PASSWORD" ] || [ -n "$OSCAR_AUTH_TOKEN" ]; then
+    log_step "2. Applying OSCAR auth Secret '$OSCAR_AUTH_SECRET_NAME' in namespace '$NAMESPACE'..."
+    {
+        printf 'apiVersion: v1\nkind: Secret\ntype: Opaque\nmetadata:\n'
+        printf '  name: %s\n  namespace: %s\n' "$OSCAR_AUTH_SECRET_NAME" "$NAMESPACE"
+        printf '  labels:\n    app.kubernetes.io/name: oscar-inferencemesh-epp\n    app.kubernetes.io/part-of: oscar-inferencemesh\n'
+        printf 'stringData:\n'
+        if [ -n "$OSCAR_AUTH_USER" ]; then
+            printf '  auth_user: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$OSCAR_AUTH_USER")"
+        fi
+        if [ -n "$OSCAR_AUTH_PASSWORD" ]; then
+            printf '  auth_password: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$OSCAR_AUTH_PASSWORD")"
+        fi
+        if [ -n "$OSCAR_AUTH_TOKEN" ]; then
+            printf '  auth_token: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$OSCAR_AUTH_TOKEN")"
+        fi
+    } | kubectl apply -f -
+fi
+
+# 3. Deploy EPP Deployment, Service, and RBAC
+log_step "3. Applying EPP Deployment & Service manifests..."
 if [ ! -f "$EPP_YAML" ]; then
     log_err "Manifest file not found: $EPP_YAML"
     exit 1

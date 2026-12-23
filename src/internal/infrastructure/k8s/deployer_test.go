@@ -172,13 +172,17 @@ func TestDeployEPP_ApplyEmbeddedManifest(t *testing.T) {
 
 func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 	var appliedStdin []byte
+	var appliedManifests []string
+	var cmdLines []string
 	deployer := &DefaultKubeDeployer{
 		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
 			cmdStr := name + " " + strings.Join(args, " ")
+			cmdLines = append(cmdLines, cmdStr)
 			if strings.Contains(cmdStr, "wait --for=condition=Available") {
 				return nil, context.DeadlineExceeded
 			}
 			if strings.Contains(cmdStr, "apply -f -") {
+				appliedManifests = append(appliedManifests, string(stdin))
 				appliedStdin = stdin
 			}
 			return []byte("ok"), nil
@@ -189,6 +193,9 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 		Namespace:         "oscar-svc",
 		ModelName:         "qwen2-5-05b-instruct",
 		EPPImage:          "epp:v2",
+		OscarEndpoint:     "http://localhost.direct",
+		OscarAuthUser:     "oscar",
+		OscarAuthPassword: "secret-pass-value",
 		RoutingMode:       "least_kv_cache",
 		WeightKV:          "2",
 		WeightWaiting:     "1.25",
@@ -204,8 +211,24 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 	if err != nil {
 		t.Fatalf("DeployEPP failed: %v", err)
 	}
+	if len(appliedManifests) != 2 {
+		t.Fatalf("expected 2 applied manifests (Secret + EPP), got %d", len(appliedManifests))
+	}
+	secretStr := appliedManifests[0]
+	if !strings.Contains(secretStr, "name: oscar-inferencemesh-epp-oscar-auth") ||
+		!strings.Contains(secretStr, "auth_password: secret-pass-value") {
+		t.Fatalf("unexpected OSCAR auth Secret YAML:\n%s", secretStr)
+	}
+	for _, cmdLine := range cmdLines {
+		if strings.Contains(cmdLine, "secret-pass-value") {
+			t.Fatalf("credentials leaked into command arguments: %s", cmdLine)
+		}
+	}
 	manifestStr := string(appliedStdin)
 	for _, want := range []string{
+		`value: "http://oscar.oscar.svc.cluster.local:8080"`,
+		`name: oscar-inferencemesh-epp-oscar-auth`,
+		`key: auth_password`,
 		`value: "least_kv_cache"`,
 		`name: EPP_WEIGHT_KV`,
 		`value: "2"`,
@@ -223,6 +246,19 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 		if !strings.Contains(manifestStr, want) {
 			t.Fatalf("expected explicit env var value %q in rendered EPP manifest:\n%s", want, manifestStr)
 		}
+	}
+
+	if err := deployer.RemoveEPP(context.Background(), EPPDeployOptions{Namespace: "oscar-svc"}); err != nil {
+		t.Fatalf("RemoveEPP failed: %v", err)
+	}
+	sawSecretDelete := false
+	for _, cmdLine := range cmdLines {
+		if strings.Contains(cmdLine, "delete secret oscar-inferencemesh-epp-oscar-auth") {
+			sawSecretDelete = true
+		}
+	}
+	if !sawSecretDelete {
+		t.Fatalf("expected RemoveEPP to delete secret oscar-inferencemesh-epp-oscar-auth, got commands: %v", cmdLines)
 	}
 }
 
@@ -338,8 +374,8 @@ func TestRemoveEPP(t *testing.T) {
 		t.Fatalf("expected nil error on remove EPP, got: %v", err)
 	}
 
-	if len(executed) != 5 {
-		t.Fatalf("expected 5 resource deletions, got: %d (%v)", len(executed), executed)
+	if len(executed) != 6 {
+		t.Fatalf("expected 6 resource deletions, got: %d (%v)", len(executed), executed)
 	}
 	if !strings.Contains(executed[0], "delete deployment oscar-inferencemesh-epp -n test-ns") {
 		t.Fatalf("expected deployment deletion first, got: %s", executed[0])

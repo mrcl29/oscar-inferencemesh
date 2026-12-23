@@ -45,7 +45,7 @@ flowchart LR
 | :--- | :--- | :--- | :--- | :--- |
 | **Phase 1** | Security, startup validation & repo consistency | `RB-01`, `RB-03`, drift | **Done.** In-cluster TLS verification, startup validation, env propagation, and manifest/doc drift cleanup completed. | Sec. 3.1–3.2, baseline reliability |
 | **Phase 2** | Bounded metrics scraping & end-to-end routing proof | `FG-04`, `FG-02` | **Mostly done.** Phase 2.2 (`FG-02`) E2E routing & configurable weights completed; Phase 2.1 GPU pod metrics verification remains open. | Obj. 2 (EPP + Gateway), Ch. 3.2 |
-| **Phase 3** | OSCAR control-plane transport & container secret wiring | `FG-06`, container gap | **Critical.** Unblocks real scaling from inside the EPP pod (currently `stub-no-cli` in Alpine). | Obj. 3 (OSCAR integration), Ch. 3.3 |
+| **Phase 3** | OSCAR control-plane transport & container secret wiring | `FG-06`, container gap | **Done.** Native Go OSCAR v4.4.0 REST client, Secret credential wiring, and live in-cluster verification completed. | Obj. 3 (OSCAR integration), Ch. 3.3 |
 | **Phase 4** | Active elastic autoscaling & lifecycle reconciliation | `FG-05`, `FG-07` | **High.** Delivers threshold-based FDL scaling, cooldown, cold-start coalescing, and non-HTTP control loop. | Obj. 3 (cold-start & elasticity), Ch. 3.3 |
 | **Phase 5** | Multi-cluster discovery & cross-cluster routing | `FG-08` | **Medium-High.** Enables federation across OSCAR clusters without pod-name collisions or failure masking. | Proposal core goal, Ch. 2.1.4 & 3.1 |
 | **Phase 6** | Experimental evaluation & streaming TTFT harness | `FG-09`, `EA1` | **High.** Generates reproducible TTFT, overhead, and cold-start measurements for the thesis. | Obj. 4 (experimental eval), Ch. 4 |
@@ -147,12 +147,12 @@ flowchart LR
   - `src/internal/config/settings.go`
   - `src/internal/infrastructure/extproc/server.go`
 - **Tasks:**
-  - [ ] Verify the target OSCAR REST API contract for cluster info, service inspection, and replica/FDL updates (e.g., `GET /system/info`, `GET /system/services`, `PUT /system/services` or supported scaling endpoint) against the deployed OSCAR version.
-  - [ ] Implement a native Go **OSCAR REST client** (preferred inside containers over bundling `oscar-cli`) bound explicitly to `settings.OscarEndpoint`, `settings.OscarClusterID`, and `settings.OscarVerifySSL`, verifying the returned cluster identity.
-  - [ ] Pass OSCAR authentication credentials into the in-cluster EPP via a Kubernetes `Secret` referenced by `epp-deployment.yaml`; mark secret fields `json:"-"` in `config.Settings` so `GET /verify` never leaks credentials.
-  - [ ] Implement idempotent `ApplyScalingDecision` for `scale_up` and `scale_down` with explicit cluster targeting, bounded timeouts, and observable errors (never silently returning `nil` on mutation failure).
-  - [ ] Add `oscar_client_test.go` using `httptest.Server` (covering auth headers, TLS verification, cluster mismatch, FDL/service update payloads, idempotency, and HTTP error surfacing).
-- **Acceptance criteria:** In-cluster EPP connects to OSCAR with verified identity (not `stub-no-cli`), executes idempotent scaling mutations against OSCAR, never leaks credentials in `/verify`, and passes unit tests.
+  - [x] Verify the target OSCAR REST API contract for cluster info, service inspection, and replica/FDL updates (`GET /system/info`, `GET /system/services`, `GET /system/services/{name}`, `PUT /system/services`) against the deployed OSCAR `v4.4.0` (`d7053064`).
+  - [x] Implement a native Go **OSCAR REST client** (`ControlPlaneAdapter`) bound explicitly to `settings.OscarEndpoint`, `settings.OscarClusterID`, and `settings.OscarVerifySSL`, verifying the returned cluster identity (`adapter_mode: "oscar-rest"`).
+  - [x] Pass OSCAR authentication credentials into the in-cluster EPP via Kubernetes `Secret/oscar-inferencemesh-epp-oscar-auth` referenced by `epp-deployment.yaml` (with `NormalizeInClusterOscarEndpoint` mapping host-local aliases to `http://oscar.oscar.svc.cluster.local:8080`); mark secret fields `json:"-"` in `config.Settings` so `GET /verify` never leaks credentials.
+  - [x] Implement idempotent `ApplyScalingDecision` for `scale_up` and `scale_down` via `GET` + `PUT /system/services` preserving all unrelated fields, verifying `cluster_id`, skipping redundant `PUT`s when unchanged, and surfacing observable errors without leaking credentials.
+  - [x] Add `oscar_client_test.go` using `httptest.Server` / `httptest.NewTLSServer` (covering Basic/Bearer auth precedence, TLS verification, cluster mismatch, FDL/service update payloads, idempotency, and HTTP error surfacing) and `extproc/server_test.go` (non-leakage on `/verify`).
+- **Acceptance criteria:** In-cluster EPP connects to OSCAR with verified identity (`adapter_mode: "oscar-rest"`, `connected: true`, `oscar_service_registered: true`), executes idempotent scaling mutations against OSCAR, never leaks credentials in `/verify`, and passes unit tests.
 
 ---
 
@@ -278,7 +278,7 @@ flowchart LR
 | Architecture & Gateway API Inference Extension decoupling (Ch. 2, 3.1) | `RB-02`, `FG-02` | Phases 1–2 | `grpc_server.go`, `aigateway-route.yaml`, `deployer.go`, `verify-fg02-e2e.sh` | Done (E2E verified; EG v1.9.3 `FailOpen` limitation & Ch. 5 prefix-cache future work documented) |
 | Intelligent real-time EPP routing by KV-cache & queue saturation (Ch. 3.2) | `FG-01`, `FG-03`, `FG-04` | Phase 2 | `picker_service.go`, `endpoint_discovery.go`, `vllm_metrics_scraper.go` | Partial (`ActiveSelector` & ready-pod discovery done; bounded/strict telemetry pending) |
 | Security & startup config hardening | `RB-01`, `RB-03` | Phase 1 | `endpoint_discovery.go`, `settings.go`, `epp-deployment.yaml` | Done |
-| OSCAR control-plane lifecycle & FDL elastic autoscaling (Ch. 3.3) | `FG-06`, `FG-05`, `FG-07` | Phases 3–4 | `oscar_client.go`, `Dockerfile.epp`, `autoscaler_service.go`, `server.go` | Pending (OSCAR apply is no-op; container lacks `oscar-cli`; controller tied to `/verify`) |
+| OSCAR control-plane lifecycle & FDL elastic autoscaling (Ch. 3.3) | `FG-06`, `FG-05`, `FG-07` | Phases 3–4 | `oscar_client.go`, `epp-deployment.yaml`, `deployer.go`, `autoscaler_service.go`, `server.go` | Partial (`FG-06` native REST client & Secret wiring done and verified live; `FG-05` active policy & `FG-07` background loop pending) |
 | Cross-cluster inference federation (Proposal, Ch. 2.1.4, 3.1) | `FG-08` | Phase 5 | `models.go`, `ports.go`, `k8s/` | Pending |
 | Experimental TTFT, interception overhead & cold-start evaluation (Ch. 4) | `FG-09`, `EA1` | Phase 6 | `benchmarks/`, `curl-inference.sh` | Pending (only smoke script exists) |
 | CI quality gates, documentation & thesis completion (Ch. 3–5, Annex A) | CI, Docs | Phase 7 | `.github/workflows/`, `README.md`, `docs/` | Pending |

@@ -26,6 +26,7 @@ flowchart TD
 | [`scripts/`](scripts)                        | Automation scripts for production deployment (`scripts/production`) and local development (`scripts/development`).          |
 | [`src/`](src)                                | Go source code implementing `oscar-im` CLI, EPP gRPC daemon, Clean Architecture domain models, and infrastructure adapters. |
 | [`examples/`](examples)                      | Sample scripts and curl requests to test inference.                                                                         |
+| [`TESTING.md`](TESTING.md)                   | Final-state user test plan and E2E suite map covering all roadmap features (`E2E-01`–`E2E-09` + live cluster).              |
 | [`TODO.md`](TODO.md)                         | Master roadmap centralizing remaining development, verification, benchmarking, and thesis tasks.                            |
 
 ## Dependencies & Minimum Versions

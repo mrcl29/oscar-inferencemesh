@@ -10,3 +10,4 @@ This package implements the TLS gRPC Envoy `ext_proc` ExternalProcessor server a
 | [`server.go`](server.go) | Go Source | Implements `GET /healthz`, `GET /verify`, and `POST /v1/ext_proc/simulate` (or `POST /pick`) returning `x-oscar-epp-*` decision headers and runtime config/diagnostic state. |
 | [`grpc_server_test.go`](grpc_server_test.go) | Go Test | Unit tests verifying `RawValue` header parsing/mutations, all 6 negotiated `ext_proc` phases, TLS gRPC `InferencePool` connectivity, spoofed header override/removal, `discovery_error:` → `503`, and `ResponseHeaders` echo. |
 | [`no_capacity_test.go`](no_capacity_test.go) | Go Test | Unit tests verifying `no_ready_workers` produces `ImmediateResponse` HTTP `503` and canceled requests do not fabricate a `503`. |
+| [`server_test.go`](server_test.go) | Go Test | Unit tests verifying `GET /verify` reports `oscar_cluster.adapter_mode` without leaking `OscarAuthUser`, `OscarAuthPassword`, or `OscarAuthToken`. |

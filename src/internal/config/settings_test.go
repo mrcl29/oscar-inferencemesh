@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"encoding/json"
 	"math"
 	"path/filepath"
 	"strings"
@@ -364,4 +365,71 @@ func TestFromEnv_ValidationAndFileOverlay(t *testing.T) {
 			t.Fatalf("CompositeWeightRunning = %v, want 0", got.CompositeWeightRunning)
 		}
 	})
+
+	t.Run("loads_oscar_auth_from_file_env_override_and_redacts_json", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		cfg := config.DefaultFileConfig()
+		cfg.Clusters["local"] = config.ClusterConfig{
+			Endpoint:     "http://localhost.direct",
+			AuthUser:     "file-user",
+			AuthPassword: "file-password-secret",
+			AuthToken:    "file-token-secret",
+			SSLVerify:    true,
+		}
+		if err := config.SaveFileConfig(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+
+		t.Setenv("OSCAR_IM_CONFIG", path)
+		t.Setenv("OSCAR_AUTH_PASSWORD", "env-password-secret")
+
+		got := config.FromEnv()
+		if got.OscarAuthUser != "file-user" {
+			t.Fatalf("OscarAuthUser = %q, want file-user", got.OscarAuthUser)
+		}
+		if got.OscarAuthPassword != "env-password-secret" {
+			t.Fatalf("OscarAuthPassword = %q, want env-password-secret", got.OscarAuthPassword)
+		}
+		if got.OscarAuthToken != "file-token-secret" {
+			t.Fatalf("OscarAuthToken = %q, want file-token-secret", got.OscarAuthToken)
+		}
+
+		encoded, err := json.Marshal(got)
+		if err != nil {
+			t.Fatalf("json.Marshal failed: %v", err)
+		}
+		text := string(encoded)
+		for _, forbidden := range []string{
+			"file-user",
+			"file-password-secret",
+			"env-password-secret",
+			"file-token-secret",
+			"oscar_auth_user",
+			"oscar_auth_password",
+			"oscar_auth_token",
+		} {
+			if strings.Contains(text, forbidden) {
+				t.Fatalf("marshaled Settings leaked %q: %s", forbidden, text)
+			}
+		}
+	})
+}
+
+func TestNormalizeInClusterOscarEndpoint(t *testing.T) {
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"", config.DefaultInClusterOscarEndpoint},
+		{"http://localhost.direct", config.DefaultInClusterOscarEndpoint},
+		{"https://localhost.direct/", config.DefaultInClusterOscarEndpoint},
+		{"http://127.0.0.1:8080", config.DefaultInClusterOscarEndpoint},
+		{"http://localhost:8080", config.DefaultInClusterOscarEndpoint},
+		{"https://oscar.prod.example.com:8443/", "https://oscar.prod.example.com:8443"},
+	}
+	for _, tt := range tests {
+		if got := config.NormalizeInClusterOscarEndpoint(tt.input); got != tt.want {
+			t.Errorf("NormalizeInClusterOscarEndpoint(%q) = %q, want %q", tt.input, got, tt.want)
+		}
+	}
 }

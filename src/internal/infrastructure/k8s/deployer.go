@@ -9,8 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/grycap/oscar-inferencemesh/src/internal/config"
 	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/k8s/manifests"
+	"gopkg.in/yaml.v3"
 )
+
+const oscarAuthSecretName = "oscar-inferencemesh-epp-oscar-auth"
 
 // EPPDeployOptions contains configuration settings for deploying the Endpoint Picker.
 type EPPDeployOptions struct {
@@ -20,6 +24,9 @@ type EPPDeployOptions struct {
 	OscarEndpoint     string
 	OscarClusterID    string
 	OscarVerifySSL    string
+	OscarAuthUser     string
+	OscarAuthPassword string
+	OscarAuthToken    string
 	RoutingMode       string
 	WeightKV          string
 	WeightWaiting     string
@@ -538,11 +545,19 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		maxReplicas = "4"
 	}
 
+	oscarEndpoint := config.NormalizeInClusterOscarEndpoint(opts.OscarEndpoint)
+
+	if opts.OscarAuthUser != "" || opts.OscarAuthPassword != "" || opts.OscarAuthToken != "" {
+		if err := d.applyOscarAuthSecret(ctx, ns, opts.OscarAuthUser, opts.OscarAuthPassword, opts.OscarAuthToken); err != nil {
+			return err
+		}
+	}
+
 	vars := map[string]string{
 		"NAMESPACE":                   ns,
 		"MODEL_NAME":                  opts.ModelName,
 		"EPP_IMAGE":                   opts.EPPImage,
-		"OSCAR_ENDPOINT":              opts.OscarEndpoint,
+		"OSCAR_ENDPOINT":              oscarEndpoint,
 		"OSCAR_CLUSTER_ID":            opts.OscarClusterID,
 		"OSCAR_VERIFY_SSL":            opts.OscarVerifySSL,
 		"EPP_ROUTING_MODE":            routingMode,
@@ -662,6 +677,7 @@ func (d *DefaultKubeDeployer) RemoveEPP(ctx context.Context, opts EPPDeployOptio
 	}{
 		{"deployment", "oscar-inferencemesh-epp"},
 		{"service", "oscar-inferencemesh-epp"},
+		{"secret", oscarAuthSecretName},
 		{"rolebinding", "oscar-inferencemesh-epp-rolebinding"},
 		{"role", "oscar-inferencemesh-epp-role"},
 		{"serviceaccount", "oscar-inferencemesh-epp"},
@@ -708,6 +724,41 @@ func (d *DefaultKubeDeployer) RemoveGateway(ctx context.Context) error {
 	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-ai-gateway-system", "--ignore-not-found=true")
 	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-gateway-system", "--ignore-not-found=true")
 
+	return nil
+}
+
+func (d *DefaultKubeDeployer) applyOscarAuthSecret(ctx context.Context, ns, user, password, token string) error {
+	stringData := make(map[string]string)
+	if user != "" {
+		stringData["auth_user"] = user
+	}
+	if password != "" {
+		stringData["auth_password"] = password
+	}
+	if token != "" {
+		stringData["auth_token"] = token
+	}
+	secretObj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"type":       "Opaque",
+		"metadata": map[string]any{
+			"name":      oscarAuthSecretName,
+			"namespace": ns,
+			"labels": map[string]string{
+				"app.kubernetes.io/name":    "oscar-inferencemesh-epp",
+				"app.kubernetes.io/part-of": "oscar-inferencemesh",
+			},
+		},
+		"stringData": stringData,
+	}
+	secretYAML, err := yaml.Marshal(secretObj)
+	if err != nil {
+		return fmt.Errorf("failed to serialize OSCAR auth secret: %w", err)
+	}
+	if out, err := d.CommandRunner(ctx, secretYAML, "kubectl", "apply", "-f", "-"); err != nil {
+		return fmt.Errorf("failed to apply OSCAR auth secret: %w (%s)", err, string(out))
+	}
 	return nil
 }
 
