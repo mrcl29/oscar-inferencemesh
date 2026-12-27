@@ -161,13 +161,7 @@ func handleStatus(args []string) {
 	fs.BoolVar(&jsonOut, "json", false, "Print full diagnostic report as JSON")
 	_ = fs.Parse(args)
 
-	settings := config.Settings{
-		OscarEndpoint:      opts.OscarEndpoint,
-		OscarClusterID:     opts.OscarClusterID,
-		ModelName:          opts.ModelName,
-		Namespace:          opts.Namespace,
-		DefaultBackendPort: 8000,
-	}
+	settings := buildCLISettings(fileCfg, opts.OscarEndpoint, opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
 	discovery := k8s.NewEndpointDiscoveryAdapter(settings)
 	inspector := k8s.NewDefaultMeshInspector(oscarClient, discovery)
@@ -391,14 +385,10 @@ func handleInit(args []string, isRestart bool) {
 		logErr("--worker-wait-timeout must be greater than zero")
 		os.Exit(1)
 	}
-	effectiveSettings := config.FromEnv()
-	effectiveSettings.ModelName = opts.modelName
-	effectiveSettings.Namespace = opts.namespace
+	effectiveSettings := buildCLISettings(fileCfg, opts.oscarEndpoint, opts.oscarCluster, opts.modelName, opts.namespace, 0)
 	effectiveSettings.HTTPPort = opts.httpPort
 	effectiveSettings.GRPCExtProcPort = opts.grpcPort
 	effectiveSettings.WorkerWaitTimeout = time.Duration(opts.workerWaitTimeout) * time.Second
-	effectiveSettings.OscarEndpoint = opts.oscarEndpoint
-	effectiveSettings.OscarClusterID = opts.oscarCluster
 	if err := effectiveSettings.Validate(); err != nil {
 		logErr(fmt.Sprintf("invalid configuration: %v", err))
 		os.Exit(1)
@@ -450,13 +440,7 @@ func handleInit(args []string, isRestart bool) {
 
 	// 2. Validate OSCAR connectivity
 	logStep("2. Validating OSCAR Control Plane connectivity")
-	settings := config.Settings{
-		OscarEndpoint:  opts.oscarEndpoint,
-		OscarClusterID: opts.oscarCluster,
-		ModelName:      opts.modelName,
-		Namespace:      opts.namespace,
-	}
-	oscarClient := oscar.NewControlPlaneAdapter(settings)
+	oscarClient := oscar.NewControlPlaneAdapter(effectiveSettings)
 	oscarCtx, cancelOscar := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelOscar()
 
@@ -901,6 +885,49 @@ func printModelUsage() {
 	fmt.Println("  list     List connected models and unconnected OSCAR/KServe models (alias: ls)")
 }
 
+func buildCLISettings(
+	fileCfg *config.FileConfig,
+	oscarEndpoint string,
+	oscarClusterID string,
+	modelName string,
+	namespace string,
+	defaultBackendPort int,
+) config.Settings {
+	settings := config.FromEnv()
+	if fileCfg != nil && oscarClusterID != "" && oscarClusterID != fileCfg.CurrentCluster {
+		if cl, ok := fileCfg.Clusters[oscarClusterID]; ok {
+			if os.Getenv("OSCAR_VERIFY_SSL") == "" {
+				settings.OscarVerifySSL = cl.SSLVerify
+			}
+			if os.Getenv("OSCAR_AUTH_USER") == "" {
+				settings.OscarAuthUser = cl.AuthUser
+			}
+			if os.Getenv("OSCAR_AUTH_PASSWORD") == "" {
+				settings.OscarAuthPassword = cl.AuthPassword
+			}
+			if os.Getenv("OSCAR_AUTH_TOKEN") == "" {
+				settings.OscarAuthToken = cl.AuthToken
+			}
+		}
+	}
+	if oscarEndpoint != "" {
+		settings.OscarEndpoint = oscarEndpoint
+	}
+	if oscarClusterID != "" {
+		settings.OscarClusterID = oscarClusterID
+	}
+	if modelName != "" {
+		settings.ModelName = modelName
+	}
+	if namespace != "" {
+		settings.Namespace = namespace
+	}
+	if defaultBackendPort > 0 {
+		settings.DefaultBackendPort = defaultBackendPort
+	}
+	return settings
+}
+
 func loadModelDefaults() (namespace, model, endpoint, cluster string) {
 	namespace = "oscar-svc"
 	model = "qwen2-5-05b-instruct"
@@ -975,13 +1002,8 @@ func handleModelConnect(args []string) {
 
 	logStep(fmt.Sprintf("Connecting model '%s' to Gateway '%s/%s'", opts.ModelName, opts.GatewayNamespace, opts.GatewayName))
 
-	settings := config.Settings{
-		OscarEndpoint:      oscarEndpoint,
-		OscarClusterID:     oscarCluster,
-		ModelName:          opts.ModelName,
-		Namespace:          opts.Namespace,
-		DefaultBackendPort: opts.TargetBackendPort,
-	}
+	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	settings := buildCLISettings(fileCfg, oscarEndpoint, oscarCluster, opts.ModelName, opts.Namespace, opts.TargetBackendPort)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
 	if info := oscarClient.GetClusterInfo(ctx); info.Connected {
 		if svc, _ := oscarClient.GetService(ctx, opts.ModelName); svc != nil {
@@ -1056,13 +1078,8 @@ func handleModelList(args []string) {
 	fs.StringVar(&opts.OscarClusterID, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", defaultCluster), "OSCAR cluster ID")
 	_ = fs.Parse(args)
 
-	settings := config.Settings{
-		OscarEndpoint:      opts.OscarEndpoint,
-		OscarClusterID:     opts.OscarClusterID,
-		ModelName:          opts.ModelName,
-		Namespace:          opts.Namespace,
-		DefaultBackendPort: 8000,
-	}
+	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	settings := buildCLISettings(fileCfg, opts.OscarEndpoint, opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
 	inspector := k8s.NewDefaultMeshInspector(oscar.NewControlPlaneAdapter(settings), k8s.NewEndpointDiscoveryAdapter(settings))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
