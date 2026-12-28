@@ -940,7 +940,7 @@ func (m *menuModel) View() string {
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: select • s: save • q: exit"))
 
 	case stateSwitchCluster:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select an OSCAR cluster to activate:\n\n"))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select an OSCAR cluster to activate:") + "\n\n")
 		var items []string
 		for _, name := range m.clusterList {
 			prefix := "[ ] "
@@ -955,7 +955,7 @@ func (m *menuModel) View() string {
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: activate • esc: back"))
 
 	case stateClusterListForEdit:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select a cluster to edit or add a new one:\n\n"))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select a cluster to edit or add a new one:") + "\n\n")
 		var items []string
 		for _, name := range m.clusterList {
 			cl := m.cfg.Clusters[name]
@@ -971,7 +971,7 @@ func (m *menuModel) View() string {
 		if m.targetClusterName != "" {
 			title = fmt.Sprintf("Edit Cluster '%s'", m.targetClusterName)
 		}
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title + "\n\n"))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title) + "\n\n")
 
 		labels := []string{
 			"Cluster Name / ID:   ",
@@ -1013,7 +1013,7 @@ func (m *menuModel) View() string {
 		b.WriteString(helpStyle.Render("tab/↓: next field • shift-tab/↑: prev field • space: toggle SSL • ctrl+s: save • esc: cancel"))
 
 	case stateDeleteClusterList:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F87171")).Render("Select a cluster to DELETE:\n\n"))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F87171")).Render("Select a cluster to DELETE:") + "\n\n")
 		var items []string
 		for _, name := range m.clusterList {
 			items = append(items, fmt.Sprintf("%-16s (%s)", name, m.cfg.Clusters[name].Endpoint))
@@ -1025,10 +1025,10 @@ func (m *menuModel) View() string {
 	case stateConfirmDeleteCluster:
 		b.WriteString(errorNoticeStyle.Render(fmt.Sprintf("Are you sure you want to permanently delete cluster '%s'?", m.targetClusterName)))
 		b.WriteString("\n\n")
-		b.WriteString(metaValueStyle.Render("Press [y / enter] to confirm, or [n / esc] to cancel.\n"))
+		b.WriteString(metaValueStyle.Render("Press [y / enter] to confirm, or [n / esc] to cancel.") + "\n")
 
 	case stateEditDefaults:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Edit runtime defaults:\n\n"))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Edit runtime defaults:") + "\n\n")
 		b.WriteString(m.renderList(m.defaultsItems, m.defaultsCursor))
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: edit/toggle • esc: back"))
 
@@ -1044,19 +1044,20 @@ func (m *menuModel) View() string {
 		case fieldGRPCPort:
 			title = "Enter EPP gRPC ext_proc Port:"
 		}
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title + "\n\n"))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title) + "\n\n")
 		b.WriteString(activeCursorStyle.Render("▸ ") + m.fieldInput.View() + "\n\n")
 		b.WriteString(helpStyle.Render("enter: apply • esc: cancel"))
 
 	case stateShowYAML:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Configuration YAML Preview:\n\n"))
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Configuration YAML Preview:") + "\n\n")
 		encoded, _ := yaml.Marshal(m.cfg)
-		b.WriteString(normalItemStyle.Render(string(encoded)))
+		b.WriteString(normalItemStyle.Render(strings.TrimRight(string(encoded), "\n")))
+		b.WriteString("\n")
 		b.WriteString("\n")
 		b.WriteString(helpStyle.Render("enter / esc / q: return to main menu"))
 
 	case stateConfirmExit:
-		b.WriteString(warnNoticeStyle.Render("You have unsaved changes. What would you like to do?\n\n"))
+		b.WriteString(warnNoticeStyle.Render("You have unsaved changes. What would you like to do?") + "\n\n")
 		b.WriteString(m.renderList(m.confirmExitList, m.confirmExitIdx))
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: choose • esc: return"))
 	}
