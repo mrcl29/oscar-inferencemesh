@@ -128,3 +128,46 @@ func TestVerifyEndpointReportsDegradedWhenOscarDisconnected(t *testing.T) {
 		t.Fatalf("expected degraded/error status when OSCAR disconnected, got %q", report.Status)
 	}
 }
+
+func TestHealthAndProbeEndpoints(t *testing.T) {
+	settings := config.Settings{ModelName: "qwen2-5-05b-instruct", Namespace: "oscar-svc", RoutingMode: "composite_score"}
+	picker := application.NewEndpointPickerService(staticWorkers{}, noMetrics{}, application.NewActiveSelector(domain.RoutingModeCompositeScore, 0))
+	autoscaler := application.NewAutoscalerOrchestrator(settings.ModelName, staticWorkers{}, noMetrics{}, application.NewNoOpAutoscalerPolicy(), verifyStubOscar{})
+	srv := NewServer(settings, picker, autoscaler)
+
+	tests := []struct {
+		name       string
+		method     string
+		path       string
+		grpcReady  bool
+		wantCode   int
+		wantStatus string
+	}{
+		{name: "healthz_ok", method: http.MethodGet, path: "/healthz", grpcReady: false, wantCode: http.StatusOK, wantStatus: "healthy"},
+		{name: "livez_ok_before_grpc", method: http.MethodGet, path: "/livez", grpcReady: false, wantCode: http.StatusOK, wantStatus: "alive"},
+		{name: "readyz_503_when_grpc_not_ready", method: http.MethodGet, path: "/readyz", grpcReady: false, wantCode: http.StatusServiceUnavailable, wantStatus: "not_ready"},
+		{name: "readyz_200_when_grpc_ready", method: http.MethodGet, path: "/readyz", grpcReady: true, wantCode: http.StatusOK, wantStatus: "ready"},
+		{name: "livez_method_not_allowed", method: http.MethodPost, path: "/livez", grpcReady: true, wantCode: http.StatusMethodNotAllowed},
+		{name: "readyz_method_not_allowed", method: http.MethodPost, path: "/readyz", grpcReady: true, wantCode: http.StatusMethodNotAllowed},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv.SetGRPCReady(tt.grpcReady)
+			rec := httptest.NewRecorder()
+			srv.Handler().ServeHTTP(rec, httptest.NewRequest(tt.method, tt.path, nil))
+			if rec.Code != tt.wantCode {
+				t.Fatalf("%s %s status = %d, want %d (body=%s)", tt.method, tt.path, rec.Code, tt.wantCode, rec.Body.String())
+			}
+			if tt.wantStatus != "" {
+				var body map[string]any
+				if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+					t.Fatalf("decode JSON failed: %v", err)
+				}
+				if body["status"] != tt.wantStatus {
+					t.Fatalf("status field = %v, want %q", body["status"], tt.wantStatus)
+				}
+			}
+		})
+	}
+}

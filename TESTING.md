@@ -81,18 +81,20 @@ Verify every CLI entrypoint, configuration source, override order, and startup i
 
 Verify install, connect, inspect, restart, and clean teardown workflows.
 
-- [ ] `oscar-im init` deploys Envoy Gateway, Envoy AI Gateway, `Secret/oscar-inferencemesh-epp-oscar-auth` (via stdin, never CLI args), and `Deployment/oscar-inferencemesh-epp` as a Kubernetes Pod.
-- [ ] `oscar-im init --no-build --epp-image <ref>` skips local Docker build and uses the supplied image.
+- [ ] `oscar-im init` deploys Envoy Gateway, Envoy AI Gateway, `Secret/oscar-inferencemesh-epp-oscar-auth` (via stdin, never CLI args), optional `Secret/oscar-inferencemesh-epp-federation` (mounted read-only at `/etc/oscar-im/federation`, `defaultMode: 0440`), and `Deployment/oscar-inferencemesh-epp` as a hardened non-root (`65532:65532`), read-only Kubernetes Pod with `/livez` and `/readyz` probes.
+- [ ] `oscar-im init --no-build --epp-image <ref>` skips local Docker build and uses the supplied image (pinned versioned registry tags recommended for non-Kind clusters).
 - [ ] `oscar-im init --skip-gateway` / `--keep-gateway` skips Gateway installation/checks.
-- [ ] `oscar-im init --force` forces rebuild/redeploy even when already `Available`; re-running without `--force` is idempotent.
-- [ ] `oscar-im init` supports `--gateway`, `--gateway-port`, `--gateway-service-type` (`NodePort`/`LoadBalancer`), `--namespace`, `--model`, `--http-port`, `--grpc-port`, `--worker-wait-timeout`, `--oscar-endpoint`, and `--oscar-cluster`.
-- [ ] In-cluster EPP receives all effective env vars (`EPP_ROUTING_MODE`, `EPP_WEIGHT_*`, `EPP_METRICS_*`, `EPP_KV_CACHE_THRESHOLD`, `EPP_QUEUE_THRESHOLD`, `EPP_MIN_REPLICAS`, `EPP_MAX_REPLICAS`, `EPP_WORKER_WAIT_TIMEOUT_SEC`, normalized `OSCAR_ENDPOINT`, `OSCAR_CLUSTER_ID`, `OSCAR_VERIFY_SSL`) and `secretKeyRef` mounts.
-- [ ] `oscar-im model add <name>` (with optional `--backend-host`, `--backend-port`, `--gateway`, `--gateway-namespace`, `--force`) creates `InferencePool` + `AIGatewayRoute` targeting `oscar-inferencemesh-epp:9002`.
+- [ ] `oscar-im init` always converges rendered manifests (`kubectl apply -f -`) and embeds SHA-256 Secret checksum annotations so env, port, image, and Secret changes roll out without `--force`; `--force` triggers an explicit `rollout restart`.
+- [ ] Local image loading into Kind checks `kubectl config current-context` (`kind-<cluster>`) and never matches unrelated `oscar-test-*` clusters.
+- [ ] `oscar-im init` supports `--replicas`, `--gateway`, `--gateway-port`, `--gateway-service-type` (`NodePort`/`LoadBalancer`), `--namespace`, `--model`, `--http-port`, `--grpc-port`, `--worker-wait-timeout`, `--oscar-endpoint`, and `--oscar-cluster`, and persists `http_port`, `grpc_port`, and `worker_wait_timeout_sec` to `config.yaml`.
+- [ ] `oscar-im init --replicas 2` applies `PodDisruptionBudget/oscar-inferencemesh-epp` (`minAvailable: 1`) and enables Kubernetes `Lease` leader election for `ReconciliationController`; `--replicas 1` deletes the PDB so node drains are not blocked.
+- [ ] In-cluster EPP receives all effective env vars (`EPP_ROUTING_MODE`, `EPP_WEIGHT_*`, `EPP_METRICS_*`, `EPP_KV_CACHE_THRESHOLD`, `EPP_QUEUE_THRESHOLD`, `EPP_MIN_REPLICAS`, `EPP_MAX_REPLICAS`, `EPP_WORKER_WAIT_TIMEOUT_SEC`, `EPP_HTTP_PORT`, `EPP_GRPC_PORT`, `EPP_LEADER_ELECTION`, `EPP_FEDERATED_CLUSTERS_FILE`, `POD_NAME`, normalized `OSCAR_ENDPOINT`, `OSCAR_CLUSTER_ID`, `OSCAR_VERIFY_SSL`) and `secretKeyRef` mounts.
+- [ ] `oscar-im model add <name>` (with optional `--grpc-port`, `--backend-host`, `--backend-port`, `--gateway`, `--gateway-namespace`, `--force`) creates `InferencePool` + `AIGatewayRoute` targeting `oscar-inferencemesh-epp:<grpc-port>`.
 - [ ] `oscar-im model list` lists connected and unconnected OSCAR/KServe models.
 - [ ] `oscar-im model remove <name>` deletes the model's `InferencePool` and `AIGatewayRoute`.
-- [ ] `oscar-im status` (and aliases `info`, `check`, with `--json`) accurately reports Kubernetes, OSCAR, KServe, worker discovery, Gateway/Route, and EPP `/verify` health.
-- [ ] `oscar-im restart --keep-gateway` recreates EPP without removing Envoy Gateway.
-- [ ] `oscar-im remove --keep-gateway` removes EPP, Service, RBAC, and `Secret/oscar-inferencemesh-epp-oscar-auth` while keeping Envoy Gateway.
+- [ ] `oscar-im status` (and aliases `info`, `check`, with `--json`) accurately reports Kubernetes, OSCAR, KServe, worker discovery, Gateway/Route, and EPP `/verify` health (including `is_leader` / `leader_identity`).
+- [ ] `oscar-im restart --keep-gateway` recreates EPP without removing Envoy Gateway (and passes through `--replicas` and other `init` flags cleanly).
+- [ ] `oscar-im remove --keep-gateway` removes EPP, Service, PDB, RBAC, Lease, `Secret/oscar-inferencemesh-epp-oscar-auth`, and `Secret/oscar-inferencemesh-epp-federation` while keeping Envoy Gateway.
 - [ ] `oscar-im remove` removes the full inference mesh stack including Envoy Gateway and Envoy AI Gateway Helm releases.
 
 ### `E2E-03` — Telemetry Hardening & Bounded Scraping (`FG-04`)

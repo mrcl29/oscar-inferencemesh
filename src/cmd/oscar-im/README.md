@@ -12,19 +12,24 @@ This package provides the central command-line interface tool (`oscar-im`) for o
 
 ### `init`
 
-Initializes and configures the Envoy AI Gateway (Helm controllers + `Gateway` data plane on `:8080`) and always deploys the Endpoint Picker (EPP) as a Kubernetes Pod & Service (`oscar-inferencemesh-epp:9002`, bound per model via `InferencePool` `endpointPickerRef`; any legacy gateway-wide `EnvoyExtensionPolicy` is cleaned up). Automatically pulls defaults and active cluster from persistent configuration (`~/.config/oscar-im/config.yaml`).
+Initializes and configures the Envoy AI Gateway (Helm controllers + `Gateway` data plane on `:8080`) and always deploys the Endpoint Picker (EPP) as a hardened, non-root, read-only Kubernetes Pod & Service (`oscar-inferencemesh-epp:<grpc-port>`, bound per model via `InferencePool` `endpointPickerRef`; any legacy gateway-wide `EnvoyExtensionPolicy` is cleaned up). Automatically pulls defaults, active cluster, and federated cluster entries from persistent configuration (`~/.config/oscar-im/config.yaml`).
+
+`oscar-im init` always converges the rendered Kubernetes manifests (`kubectl apply -f -`) and embeds SHA-256 Secret checksum annotations (`oscar-inferencemesh.io/auth-secret-sha256`, `oscar-inferencemesh.io/federation-secret-sha256`) so config, port, image, or credential updates roll out automatically without `--force`. Use `--force` when you want an explicit `kubectl rollout restart`. When `defaults.federated_clusters` is configured (with `kube_api_server`, `kube_ca_file`, and token for each remote cluster), `oscar-im init` bundles them into `Secret/oscar-inferencemesh-epp-federation` and mounts it read-only at `/etc/oscar-im/federation` (`defaultMode: 0440`).
 
 ```bash
-# Standard initialization: builds EPP image with Docker (loads into Kind if detected) and deploys EPP + Gateways in Kubernetes
+# Standard initialization: builds EPP image with Docker (loads into Kind only when kubectl current-context is kind-<cluster>)
 oscar-im init
 
-# Deploy using a prebuilt EPP container image without running a local Docker build:
-oscar-im init --no-build --epp-image ghcr.io/example/oscar-inferencemesh-epp:latest
+# Production initialization without local Docker (use a pinned versioned registry tag):
+oscar-im init --no-build --epp-image ghcr.io/example/oscar-inferencemesh-epp:v0.2.0
 
-# Idempotent execution (skips rebuilding/redeploying if already Available):
-oscar-im init
+# High-availability deployment (2 replicas + conditional PodDisruptionBudget + K8s Lease leader election):
+oscar-im init --replicas 2 --no-build --epp-image ghcr.io/example/oscar-inferencemesh-epp:v0.2.0
 
-# Force rebuild and redeployment if desired:
+# Custom EPP ports (persisted to config.yaml and reused by model add / status):
+oscar-im init --http-port 9191 --grpc-port 9102
+
+# Force rebuild and explicit rollout restart:
 oscar-im init --force
 
 # Retain gateway / skip gateway deployment:
@@ -36,8 +41,11 @@ oscar-im init --skip-gateway
 Manually connects or disconnects a model deployed in OSCAR/KServe (`InferencePool` and `AIGatewayRoute`) to the Envoy Gateway.
 
 ```bash
-# Connect a deployed model (exposes POST /v1/chat/completions with header x-ai-eg-model)
+# Connect a deployed model (uses configured grpc_port / --grpc-port for InferencePool endpointPickerRef)
 oscar-im model add qwen2-5-05b-instruct
+
+# Override the EPP gRPC port if needed
+oscar-im model add qwen2-5-05b-instruct --grpc-port 9102
 
 # List connected and unconnected OSCAR/KServe models
 oscar-im model list

@@ -8,11 +8,24 @@ import (
 
 const defaultReconcileInterval = 10 * time.Second
 
+// LeaderElector coordinates active-passive leadership for background reconciliation.
+type LeaderElector interface {
+	IsLeader() bool
+	Identity() string
+	Run(ctx context.Context)
+}
+
+type leaderHolderReporter interface {
+	HolderIdentity() string
+}
+
 // ReconciliationController drives AutoscalerOrchestrator.ReconcileOnce on a bounded
-// interval independently of HTTP traffic, with clean context cancellation.
+// interval independently of HTTP traffic, with clean context cancellation and optional
+// leader election gating.
 type ReconciliationController struct {
 	orchestrator *AutoscalerOrchestrator
 	interval     time.Duration
+	elector      LeaderElector
 	tickCh       func(time.Duration) (<-chan time.Time, func())
 
 	mu      sync.Mutex
@@ -36,6 +49,32 @@ func NewReconciliationController(orchestrator *AutoscalerOrchestrator, interval 
 	}
 }
 
+// SetLeaderElector configures an optional leader elector that gates ReconcileOnce.
+// Must be called before Start.
+func (c *ReconciliationController) SetLeaderElector(elector LeaderElector) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.elector = elector
+}
+
+func (c *ReconciliationController) currentLeaderIdentity(elector LeaderElector, isLeader bool) string {
+	if elector == nil {
+		return ""
+	}
+	if hr, ok := elector.(leaderHolderReporter); ok {
+		if holder := hr.HolderIdentity(); holder != "" {
+			return holder
+		}
+	}
+	if isLeader {
+		return elector.Identity()
+	}
+	return ""
+}
+
 // Start launches the autonomous reconciliation goroutine. Repeated calls are no-ops.
 func (c *ReconciliationController) Start(ctx context.Context) {
 	if c == nil || c.orchestrator == nil {
@@ -48,6 +87,7 @@ func (c *ReconciliationController) Start(ctx context.Context) {
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
+	elector := c.elector
 	c.started = true
 	c.cancel = cancel
 	c.done = done
@@ -55,17 +95,46 @@ func (c *ReconciliationController) Start(ctx context.Context) {
 
 	c.orchestrator.SetControllerRunning(true)
 
+	var electorDone chan struct{}
+	if elector != nil {
+		electorDone = make(chan struct{})
+		c.orchestrator.SetLeadershipState(true, elector.IsLeader(), c.currentLeaderIdentity(elector, elector.IsLeader()))
+		go func() {
+			defer close(electorDone)
+			elector.Run(runCtx)
+		}()
+	} else {
+		c.orchestrator.SetLeadershipState(false, true, "")
+	}
+
 	go func() {
 		defer close(done)
 		defer c.orchestrator.SetControllerRunning(false)
+		defer func() {
+			if electorDone != nil {
+				<-electorDone
+			}
+		}()
 
 		ch, stop := c.tickCh(c.interval)
 		defer stop()
 
-		// Run one initial reconciliation immediately so status is populated without waiting for /verify.
-		if runCtx.Err() == nil {
+		reconcileIfLeader := func() {
+			if runCtx.Err() != nil {
+				return
+			}
+			isLeader := elector == nil || elector.IsLeader()
+			if elector != nil {
+				c.orchestrator.SetLeadershipState(true, isLeader, c.currentLeaderIdentity(elector, isLeader))
+			}
+			if !isLeader {
+				return
+			}
 			c.orchestrator.ReconcileOnce(runCtx)
 		}
+
+		// Run one initial reconciliation immediately when running standalone or already leading.
+		reconcileIfLeader()
 
 		for {
 			select {
@@ -75,10 +144,7 @@ func (c *ReconciliationController) Start(ctx context.Context) {
 				if !ok {
 					return
 				}
-				if runCtx.Err() != nil {
-					return
-				}
-				c.orchestrator.ReconcileOnce(runCtx)
+				reconcileIfLeader()
 			}
 		}
 	}()

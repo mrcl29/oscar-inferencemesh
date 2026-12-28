@@ -133,6 +133,23 @@ func main() {
 		os.Exit(0)
 	}
 
+	if settings.LeaderElectionEnabled {
+		elector, inCluster, err := k8s.NewInClusterLeaseElector(
+			settings.Namespace,
+			settings.LeaderElectionLeaseName,
+			settings.PodName,
+		)
+		if err != nil {
+			log.Printf("[EPP-Leader] Warning: failed to initialize in-cluster lease elector, running standalone: %v", err)
+		} else if inCluster {
+			server.SetLeaderElector(elector)
+			log.Printf("[EPP-Leader] Enabled Kubernetes Lease leader election (%s/%s, identity=%s)",
+				settings.Namespace, settings.LeaderElectionLeaseName, settings.PodName)
+		} else {
+			log.Printf("[EPP-Leader] Running outside Kubernetes cluster; leader election disabled (standalone mode)")
+		}
+	}
+
 	if err := server.ListenAndServe(); err != nil {
 		cleanup()
 		log.Fatalf("[EPP] Server exited with error: %v", err)

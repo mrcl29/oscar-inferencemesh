@@ -3,8 +3,15 @@ package k8s
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -14,38 +21,52 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-const oscarAuthSecretName = "oscar-inferencemesh-epp-oscar-auth"
+const (
+	oscarAuthSecretName      = "oscar-inferencemesh-epp-oscar-auth"
+	federationSecretName     = "oscar-inferencemesh-epp-federation"
+	federationMountPath      = "/etc/oscar-im/federation"
+	federationConfigFilename = "federated-clusters.yaml"
+	eppLeaderLeaseName       = "oscar-inferencemesh-epp-leader"
+	eppPDBName               = "oscar-inferencemesh-epp"
+)
+
+var safeSecretKeySanitizer = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
 
 // EPPDeployOptions contains configuration settings for deploying the Endpoint Picker.
 type EPPDeployOptions struct {
-	Namespace         string
-	ModelName         string
-	EPPImage          string
-	OscarEndpoint     string
-	OscarClusterID    string
-	OscarVerifySSL    string
-	OscarAuthUser     string
-	OscarAuthPassword string
-	OscarAuthToken    string
-	RoutingMode       string
-	WeightKV          string
-	WeightWaiting     string
-	WeightRunning     string
-	MetricsTimeoutSec string
-	MetricsMaxAgeSec  string
-	AutoscalerMode          string
-	KVCacheThreshold        string
-	KVCacheDownThreshold    string
-	QueueThreshold          string
-	QueueDownThreshold      string
-	ScaleUpCooldownSec      string
-	ScaleDownCooldownSec    string
-	ReconcileIntervalSec    string
-	MinReplicas             string
-	MaxReplicas       string
-	WorkerWaitTimeout string
-	DiskManifestPath  string
-	Force             bool
+	Namespace            string
+	ModelName            string
+	EPPImage             string
+	HTTPPort             int
+	GRPCPort             int
+	Replicas             int
+	LeaderElection       string
+	FederatedClusters    []config.FederatedClusterConfig
+	OscarEndpoint        string
+	OscarClusterID       string
+	OscarVerifySSL       string
+	OscarAuthUser        string
+	OscarAuthPassword    string
+	OscarAuthToken       string
+	RoutingMode          string
+	WeightKV             string
+	WeightWaiting        string
+	WeightRunning        string
+	MetricsTimeoutSec    string
+	MetricsMaxAgeSec     string
+	AutoscalerMode       string
+	KVCacheThreshold     string
+	KVCacheDownThreshold string
+	QueueThreshold       string
+	QueueDownThreshold   string
+	ScaleUpCooldownSec   string
+	ScaleDownCooldownSec string
+	ReconcileIntervalSec string
+	MinReplicas          string
+	MaxReplicas          string
+	WorkerWaitTimeout    string
+	DiskManifestPath     string
+	Force                bool
 }
 
 // ExtensionPolicyOptions contains configuration for configuring the EnvoyExtensionPolicy ext_proc filter.
@@ -488,20 +509,34 @@ func normalizeModelRouteOpts(opts ModelRouteOptions) ModelRouteOptions {
 	return opts
 }
 
-// DeployEPP deploys the Endpoint Picker Deployment, Service, and RBAC using embedded or overridden manifests.
+// DeployEPP deploys the Endpoint Picker Deployment, Service, RBAC, optional Federation Secret,
+// and conditional PodDisruptionBudget using embedded or overridden manifests.
+// It always applies rendered manifests so Kubernetes reconciles any config, port, image, or
+// Secret checksum drift without requiring --force; Force triggers an explicit rollout restart.
 func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptions) error {
 	ns := opts.Namespace
 	if ns == "" {
 		ns = "oscar-svc"
 	}
 
-	// Idempotency check: is EPP already Available?
-	if !opts.Force && d.isDeploymentAvailable(ctx, ns, "oscar-inferencemesh-epp") {
-		out, err := d.CommandRunner(ctx, nil, "kubectl", "-n", ns, "get", "deployment", "oscar-inferencemesh-epp",
-			"-o", "jsonpath={.spec.template.spec.containers[?(@.name=='epp')].env[?(@.name=='EPP_WORKER_WAIT_TIMEOUT_SEC')].value}")
-		if err == nil && strings.TrimSpace(string(out)) == opts.WorkerWaitTimeout {
-			return nil
-		}
+	httpPort := opts.HTTPPort
+	if httpPort <= 0 {
+		httpPort = 9091
+	}
+	grpcPort := opts.GRPCPort
+	if grpcPort <= 0 {
+		grpcPort = 9002
+	}
+	replicas := opts.Replicas
+	if replicas == 0 {
+		replicas = 1
+	}
+	if replicas < 1 {
+		return fmt.Errorf("epp replicas must be >= 1, got %d", replicas)
+	}
+	leaderElection := strings.TrimSpace(opts.LeaderElection)
+	if leaderElection == "" {
+		leaderElection = "true"
 	}
 
 	// Load manifest (disk override prioritizing, falling back to embedded FS)
@@ -577,36 +612,71 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 
 	oscarEndpoint := config.NormalizeInClusterOscarEndpoint(opts.OscarEndpoint)
 
-	if opts.OscarAuthUser != "" || opts.OscarAuthPassword != "" || opts.OscarAuthToken != "" {
+	authSecretData := make(map[string][]byte)
+	if opts.OscarAuthUser != "" {
+		authSecretData["auth_user"] = []byte(opts.OscarAuthUser)
+	}
+	if opts.OscarAuthPassword != "" {
+		authSecretData["auth_password"] = []byte(opts.OscarAuthPassword)
+	}
+	if opts.OscarAuthToken != "" {
+		authSecretData["auth_token"] = []byte(opts.OscarAuthToken)
+	}
+	authChecksum := computeSecretDataSHA256(authSecretData)
+	if len(authSecretData) > 0 {
 		if err := d.applyOscarAuthSecret(ctx, ns, opts.OscarAuthUser, opts.OscarAuthPassword, opts.OscarAuthToken); err != nil {
 			return err
 		}
 	}
 
+	federationChecksum := "none"
+	federatedClustersFile := ""
+	if len(opts.FederatedClusters) > 0 {
+		fedData, err := BuildFederationSecretData(opts.FederatedClusters)
+		if err != nil {
+			return err
+		}
+		federationChecksum = computeSecretDataSHA256(fedData)
+		federatedClustersFile = federationMountPath + "/" + federationConfigFilename
+		if err := d.applyFederationSecret(ctx, ns, fedData); err != nil {
+			return err
+		}
+	} else {
+		_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "secret", federationSecretName,
+			"-n", ns, "--ignore-not-found=true")
+	}
+
 	vars := map[string]string{
-		"NAMESPACE":                   ns,
-		"MODEL_NAME":                  opts.ModelName,
-		"EPP_IMAGE":                   opts.EPPImage,
-		"OSCAR_ENDPOINT":              oscarEndpoint,
-		"OSCAR_CLUSTER_ID":            opts.OscarClusterID,
-		"OSCAR_VERIFY_SSL":            opts.OscarVerifySSL,
-		"EPP_ROUTING_MODE":            routingMode,
-		"EPP_WEIGHT_KV":               weightKV,
-		"EPP_WEIGHT_WAITING":          weightWaiting,
-		"EPP_WEIGHT_RUNNING":          weightRunning,
-		"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
-		"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
-		"EPP_AUTOSCALER_MODE":              autoscalerMode,
-		"EPP_KV_CACHE_THRESHOLD":           kvCacheThreshold,
+		"NAMESPACE":                      ns,
+		"MODEL_NAME":                     opts.ModelName,
+		"EPP_IMAGE":                      opts.EPPImage,
+		"EPP_HTTP_PORT":                  strconv.Itoa(httpPort),
+		"EPP_GRPC_PORT":                  strconv.Itoa(grpcPort),
+		"EPP_REPLICAS":                   strconv.Itoa(replicas),
+		"EPP_LEADER_ELECTION":            leaderElection,
+		"EPP_FEDERATED_CLUSTERS_FILE":    federatedClustersFile,
+		"EPP_AUTH_SECRET_SHA256":         authChecksum,
+		"EPP_FEDERATION_SECRET_SHA256":   federationChecksum,
+		"OSCAR_ENDPOINT":                 oscarEndpoint,
+		"OSCAR_CLUSTER_ID":               opts.OscarClusterID,
+		"OSCAR_VERIFY_SSL":               opts.OscarVerifySSL,
+		"EPP_ROUTING_MODE":               routingMode,
+		"EPP_WEIGHT_KV":                  weightKV,
+		"EPP_WEIGHT_WAITING":             weightWaiting,
+		"EPP_WEIGHT_RUNNING":             weightRunning,
+		"EPP_METRICS_TIMEOUT_SEC":        metricsTimeoutSec,
+		"EPP_METRICS_MAX_AGE_SEC":        metricsMaxAgeSec,
+		"EPP_AUTOSCALER_MODE":            autoscalerMode,
+		"EPP_KV_CACHE_THRESHOLD":         kvCacheThreshold,
 		"EPP_KV_CACHE_DOWNSCALE_THRESHOLD": kvCacheDownThreshold,
-		"EPP_QUEUE_THRESHOLD":              queueThreshold,
-		"EPP_QUEUE_DOWNSCALE_THRESHOLD":    queueDownThreshold,
-		"EPP_SCALE_UP_COOLDOWN_SEC":        scaleUpCooldownSec,
-		"EPP_SCALE_DOWN_COOLDOWN_SEC":      scaleDownCooldownSec,
-		"EPP_RECONCILE_INTERVAL_SEC":       reconcileIntervalSec,
-		"EPP_MIN_REPLICAS":            minReplicas,
-		"EPP_MAX_REPLICAS":            maxReplicas,
-		"EPP_WORKER_WAIT_TIMEOUT_SEC": opts.WorkerWaitTimeout,
+		"EPP_QUEUE_THRESHOLD":            queueThreshold,
+		"EPP_QUEUE_DOWNSCALE_THRESHOLD":  queueDownThreshold,
+		"EPP_SCALE_UP_COOLDOWN_SEC":      scaleUpCooldownSec,
+		"EPP_SCALE_DOWN_COOLDOWN_SEC":    scaleDownCooldownSec,
+		"EPP_RECONCILE_INTERVAL_SEC":     reconcileIntervalSec,
+		"EPP_MIN_REPLICAS":               minReplicas,
+		"EPP_MAX_REPLICAS":               maxReplicas,
+		"EPP_WORKER_WAIT_TIMEOUT_SEC":    opts.WorkerWaitTimeout,
 	}
 	rendered := manifests.RenderManifest(rawYAML, vars)
 
@@ -616,6 +686,17 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		return fmt.Errorf("failed to apply EPP deployment manifest: %w (%s)", err, string(out))
 	}
 
+	if err := d.reconcileEPPPDB(ctx, ns, replicas); err != nil {
+		return err
+	}
+
+	if opts.Force {
+		out, err = d.CommandRunner(ctx, nil, "kubectl", "-n", ns, "rollout", "restart", "deployment/oscar-inferencemesh-epp")
+		if err != nil {
+			return fmt.Errorf("failed to restart EPP deployment: %w (%s)", err, string(out))
+		}
+	}
+
 	// Wait for EPP deployment rollout
 	out, err = d.CommandRunner(ctx, nil, "kubectl", "-n", ns, "rollout", "status",
 		"deployment/oscar-inferencemesh-epp", "--timeout=120s")
@@ -623,6 +704,205 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		return fmt.Errorf("timeout waiting for EPP rollout: %w (%s)", err, string(out))
 	}
 
+	return nil
+}
+
+// BuildAndLoadEPPImage builds the EPP Docker image and loads it into Kind only when the
+// active kubectl current-context targets a Kind cluster (kind-<name>). Returns the loaded
+// Kind cluster name, or "" when targeting a non-Kind cluster.
+func (d *DefaultKubeDeployer) BuildAndLoadEPPImage(ctx context.Context, image, repoRoot string) (string, error) {
+	if _, err := exec.LookPath("docker"); err != nil {
+		return "", fmt.Errorf("docker binary not found in PATH; install Docker or pass --no-build --epp-image <image>")
+	}
+	dockerfile := filepath.Join(repoRoot, "deploy", "Dockerfile.epp")
+	out, err := d.CommandRunner(ctx, nil, "docker", "build", "-t", image, "-f", dockerfile, repoRoot)
+	if err != nil {
+		return "", fmt.Errorf("failed to build EPP image %s: %w (%s)", image, err, string(out))
+	}
+
+	kindCluster := d.detectCurrentKindCluster(ctx)
+	if kindCluster == "" {
+		return "", nil
+	}
+	if out, err := d.CommandRunner(ctx, nil, "kind", "load", "docker-image", image, "--name", kindCluster); err != nil {
+		return "", fmt.Errorf("failed to load EPP image %s into Kind cluster %q: %w (%s)", image, kindCluster, err, string(out))
+	}
+	return kindCluster, nil
+}
+
+func (d *DefaultKubeDeployer) detectCurrentKindCluster(ctx context.Context) string {
+	ctxOut, err := d.CommandRunner(ctx, nil, "kubectl", "config", "current-context")
+	if err != nil {
+		return ""
+	}
+	currentCtx := strings.TrimSpace(string(ctxOut))
+	if !strings.HasPrefix(currentCtx, "kind-") {
+		return ""
+	}
+	clusterName := strings.TrimPrefix(currentCtx, "kind-")
+	if clusterName == "" {
+		return ""
+	}
+	if _, err := exec.LookPath("kind"); err != nil {
+		return ""
+	}
+	clustersOut, err := d.CommandRunner(ctx, nil, "kind", "get", "clusters")
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(clustersOut), "\n") {
+		if strings.TrimSpace(line) == clusterName {
+			return clusterName
+		}
+	}
+	return ""
+}
+
+// BuildFederationSecretData bundles remote cluster CA/token files into Kubernetes Secret
+// entries and rewrites paths in federated-clusters.yaml to the in-container mount path.
+func BuildFederationSecretData(clusters []config.FederatedClusterConfig) (map[string][]byte, error) {
+	data := make(map[string][]byte)
+	rewritten := make([]config.FederatedClusterConfig, 0, len(clusters))
+
+	for _, c := range clusters {
+		entry := c
+		if !c.Local {
+			if strings.TrimSpace(c.KubeAPIServer) == "" {
+				return nil, fmt.Errorf(
+					"federated cluster %q uses kubeconfig/context only, which is unsupported inside the EPP pod (no kubectl bundled); configure kube_api_server, kube_ca_file, and kube_token or kube_token_file",
+					c.ClusterID,
+				)
+			}
+			safeID := sanitizeSecretKeyPart(c.ClusterID)
+			if safeID == "" {
+				return nil, fmt.Errorf("federated cluster %q has invalid cluster_id for Secret key naming", c.ClusterID)
+			}
+
+			caFile := strings.TrimSpace(c.KubeCAFile)
+			if caFile == "" {
+				return nil, fmt.Errorf("federated cluster %q: kube_ca_file is required for in-cluster federation", c.ClusterID)
+			}
+			caKey := fmt.Sprintf("ca-%s.crt", safeID)
+			if _, exists := data[caKey]; exists {
+				return nil, fmt.Errorf("federated cluster %q collides with another cluster on Secret key %q after sanitization", c.ClusterID, caKey)
+			}
+			caBytes, err := os.ReadFile(caFile)
+			if err != nil {
+				return nil, fmt.Errorf("federated cluster %q: failed to read kube_ca_file %q: %w", c.ClusterID, caFile, err)
+			}
+			data[caKey] = caBytes
+			entry.KubeCAFile = federationMountPath + "/" + caKey
+
+			var tokenBytes []byte
+			if tokFile := strings.TrimSpace(c.KubeTokenFile); tokFile != "" {
+				tokenBytes, err = os.ReadFile(tokFile)
+				if err != nil {
+					return nil, fmt.Errorf("federated cluster %q: failed to read kube_token_file %q: %w", c.ClusterID, tokFile, err)
+				}
+			} else if tok := strings.TrimSpace(c.KubeToken); tok != "" {
+				tokenBytes = []byte(tok)
+			} else {
+				return nil, fmt.Errorf("federated cluster %q: missing kube_token or kube_token_file", c.ClusterID)
+			}
+			tokenKey := fmt.Sprintf("token-%s", safeID)
+			if _, exists := data[tokenKey]; exists {
+				return nil, fmt.Errorf("federated cluster %q collides with another cluster on Secret key %q after sanitization", c.ClusterID, tokenKey)
+			}
+			data[tokenKey] = tokenBytes
+			entry.KubeTokenFile = federationMountPath + "/" + tokenKey
+			entry.KubeToken = ""
+			entry.KubeconfigPath = ""
+			entry.KubeContext = ""
+		}
+		rewritten = append(rewritten, entry)
+	}
+
+	encoded, err := yaml.Marshal(rewritten)
+	if err != nil {
+		return nil, fmt.Errorf("failed to marshal federated cluster config: %w", err)
+	}
+	data[federationConfigFilename] = encoded
+	return data, nil
+}
+
+func sanitizeSecretKeyPart(id string) string {
+	return strings.Trim(safeSecretKeySanitizer.ReplaceAllString(strings.TrimSpace(id), "-"), ".-")
+}
+
+func computeSecretDataSHA256(data map[string][]byte) string {
+	if len(data) == 0 {
+		return "none"
+	}
+	keys := make([]string, 0, len(data))
+	for k := range data {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	h := sha256.New()
+	for _, k := range keys {
+		_, _ = h.Write([]byte(k))
+		_, _ = h.Write([]byte{0})
+		_, _ = h.Write(data[k])
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func (d *DefaultKubeDeployer) applyFederationSecret(ctx context.Context, ns string, data map[string][]byte) error {
+	b64Data := make(map[string]string, len(data))
+	for k, v := range data {
+		b64Data[k] = base64.StdEncoding.EncodeToString(v)
+	}
+	secretObj := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Secret",
+		"type":       "Opaque",
+		"metadata": map[string]any{
+			"name":      federationSecretName,
+			"namespace": ns,
+			"labels": map[string]string{
+				"app.kubernetes.io/name":    "oscar-inferencemesh-epp",
+				"app.kubernetes.io/part-of": "oscar-inferencemesh",
+			},
+		},
+		"data": b64Data,
+	}
+	secretYAML, err := yaml.Marshal(secretObj)
+	if err != nil {
+		return fmt.Errorf("failed to serialize federation secret: %w", err)
+	}
+	if out, err := d.CommandRunner(ctx, secretYAML, "kubectl", "apply", "-f", "-"); err != nil {
+		return fmt.Errorf("failed to apply federation secret: %w (%s)", err, string(out))
+	}
+	return nil
+}
+
+func (d *DefaultKubeDeployer) reconcileEPPPDB(ctx context.Context, ns string, replicas int) error {
+	if replicas < 2 {
+		out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "poddisruptionbudget", eppPDBName,
+			"-n", ns, "--ignore-not-found=true")
+		if err != nil {
+			return fmt.Errorf("failed to delete single-replica PDB: %w (%s)", err, string(out))
+		}
+		return nil
+	}
+	pdbYAML := fmt.Sprintf(`apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: %s
+  namespace: %s
+  labels:
+    app.kubernetes.io/name: oscar-inferencemesh-epp
+    app.kubernetes.io/part-of: oscar-inferencemesh
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oscar-inferencemesh-epp
+`, eppPDBName, ns)
+	if out, err := d.CommandRunner(ctx, []byte(pdbYAML), "kubectl", "apply", "-f", "-"); err != nil {
+		return fmt.Errorf("failed to apply EPP PodDisruptionBudget: %w (%s)", err, string(out))
+	}
 	return nil
 }
 
@@ -713,7 +993,10 @@ func (d *DefaultKubeDeployer) RemoveEPP(ctx context.Context, opts EPPDeployOptio
 	}{
 		{"deployment", "oscar-inferencemesh-epp"},
 		{"service", "oscar-inferencemesh-epp"},
+		{"poddisruptionbudget", eppPDBName},
 		{"secret", oscarAuthSecretName},
+		{"secret", federationSecretName},
+		{"lease", eppLeaderLeaseName},
 		{"rolebinding", "oscar-inferencemesh-epp-rolebinding"},
 		{"role", "oscar-inferencemesh-epp-role"},
 		{"serviceaccount", "oscar-inferencemesh-epp"},

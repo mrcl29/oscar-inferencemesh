@@ -65,6 +65,9 @@ type Settings struct {
 	ReconcileInterval           time.Duration            `json:"reconcile_interval"`
 	MinReplicas                 int                      `json:"min_replicas"`
 	MaxReplicas                 int                      `json:"max_replicas"`
+	LeaderElectionEnabled       bool                     `json:"leader_election_enabled"`
+	LeaderElectionLeaseName     string                   `json:"leader_election_lease_name,omitempty"`
+	PodName                     string                   `json:"pod_name,omitempty"`
 	FederatedClusters           []FederatedClusterConfig `json:"federated_clusters,omitempty"`
 	federatedConfigErr          error
 }
@@ -164,6 +167,9 @@ func (s Settings) Validate() error {
 	}
 	if s.MaxReplicas < s.MinReplicas {
 		return fmt.Errorf("max_replicas (%d) must be >= min_replicas (%d)", s.MaxReplicas, s.MinReplicas)
+	}
+	if s.LeaderElectionEnabled && strings.TrimSpace(s.LeaderElectionLeaseName) == "" {
+		return fmt.Errorf("leader_election_lease_name must not be empty when leader_election_enabled is true")
 	}
 	if s.federatedConfigErr != nil {
 		return s.federatedConfigErr
@@ -277,8 +283,8 @@ func FromEnv() Settings {
 	var federatedClusters []FederatedClusterConfig
 	var federatedConfigErr error
 
-	// 2. Overlay persistent file config if present
-	if fileCfg, err := LoadOrCreateFileConfig(""); err == nil && fileCfg != nil {
+	// 2. Overlay persistent file config if present (read-only so EPP works with readOnlyRootFilesystem)
+	if fileCfg, err := LoadFileConfigIfExists(""); err == nil && fileCfg != nil {
 		if fileCfg.Defaults.Model != "" {
 			model = fileCfg.Defaults.Model
 		}
@@ -417,6 +423,13 @@ func FromEnv() Settings {
 	metricsMaxAgeSec = envFloatOrDefault("EPP_METRICS_MAX_AGE_SEC", metricsMaxAgeSec)
 	routingMode = envOrDefault("EPP_ROUTING_MODE", routingMode)
 
+	podName := envOrDefault("POD_NAME", "")
+	if podName == "" {
+		if host, err := os.Hostname(); err == nil {
+			podName = host
+		}
+	}
+
 	return Settings{
 		HTTPHost:                  envOrDefault("EPP_HTTP_HOST", "0.0.0.0"),
 		HTTPPort:                  envIntOrDefault("EPP_HTTP_PORT", httpPort),
@@ -448,6 +461,9 @@ func FromEnv() Settings {
 		ReconcileInterval:           time.Duration(envIntOrDefault("EPP_RECONCILE_INTERVAL_SEC", reconcileIntervalSec)) * time.Second,
 		MinReplicas:                 envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),
 		MaxReplicas:                 envIntOrDefault("EPP_MAX_REPLICAS", maxReplicas),
+		LeaderElectionEnabled:       envBoolOrDefault("EPP_LEADER_ELECTION", true),
+		LeaderElectionLeaseName:     envOrDefault("EPP_LEADER_ELECTION_LEASE_NAME", "oscar-inferencemesh-epp-leader"),
+		PodName:                     podName,
 		FederatedClusters:           federatedClusters,
 		federatedConfigErr:          federatedConfigErr,
 	}

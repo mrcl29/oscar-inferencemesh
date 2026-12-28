@@ -44,6 +44,7 @@ type initOptions struct {
 	gatewayServiceType string
 	httpPort           int
 	grpcPort           int
+	replicas           int
 	workerWaitTimeout  int
 }
 
@@ -156,7 +157,7 @@ func handleStatus(args []string) {
 	fs.StringVar(&opts.GatewayName, "gateway", "envoy-ai-gateway", "Target Envoy Gateway resource name")
 	fs.StringVar(&opts.OscarEndpoint, "oscar-endpoint", envOrDefault("OSCAR_ENDPOINT", defaultEndpoint), "OSCAR REST endpoint URL")
 	fs.StringVar(&opts.OscarClusterID, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", defaultCluster), "OSCAR cluster ID")
-	fs.IntVar(&opts.EPPHTTPPort, "http-port", defaultHTTPPort, "EPP HTTP verification port")
+	fs.IntVar(&opts.EPPHTTPPort, "http-port", envIntOrDefault("EPP_HTTP_PORT", defaultHTTPPort), "EPP HTTP verification port")
 	fs.IntVar(&opts.GatewayPort, "gateway-port", 8080, "Local Envoy Gateway ingress port")
 	fs.BoolVar(&jsonOut, "json", false, "Print full diagnostic report as JSON")
 	_ = fs.Parse(args)
@@ -334,8 +335,9 @@ func registerInitFlags(fs *flag.FlagSet, opts *initOptions, d initFlagDefaults) 
 	fs.StringVar(&opts.gatewayName, "gateway", "envoy-ai-gateway", "Envoy Gateway resource name")
 	fs.IntVar(&opts.gatewayPort, "gateway-port", 8080, "Envoy Gateway HTTP ingress port")
 	fs.StringVar(&opts.gatewayServiceType, "gateway-service-type", envOrDefault("GATEWAY_SERVICE_TYPE", "NodePort"), "Envoy proxy Service type (NodePort or LoadBalancer)")
-	fs.IntVar(&opts.httpPort, "http-port", d.httpPort, "EPP HTTP verification server port")
-	fs.IntVar(&opts.grpcPort, "grpc-port", d.grpcPort, "EPP gRPC ext_proc server port")
+	fs.IntVar(&opts.httpPort, "http-port", envIntOrDefault("EPP_HTTP_PORT", d.httpPort), "EPP HTTP verification server port")
+	fs.IntVar(&opts.grpcPort, "grpc-port", envIntOrDefault("EPP_GRPC_PORT", d.grpcPort), "EPP gRPC ext_proc server port")
+	fs.IntVar(&opts.replicas, "replicas", envIntOrDefault("EPP_REPLICAS", 1), "Number of EPP replicas (>= 2 enables PodDisruptionBudget and HA Lease failover)")
 	fs.IntVar(&opts.workerWaitTimeout, "worker-wait-timeout", d.workerWaitTimeout, "Maximum seconds to wait for a ready worker (default: 30)")
 }
 
@@ -385,6 +387,10 @@ func handleInit(args []string, isRestart bool) {
 		logErr("--worker-wait-timeout must be greater than zero")
 		os.Exit(1)
 	}
+	if opts.replicas < 1 {
+		logErr("--replicas must be greater than or equal to 1")
+		os.Exit(1)
+	}
 	effectiveSettings := buildCLISettings(fileCfg, opts.oscarEndpoint, opts.oscarCluster, opts.modelName, opts.namespace, 0)
 	effectiveSettings.HTTPPort = opts.httpPort
 	effectiveSettings.GRPCExtProcPort = opts.grpcPort
@@ -394,8 +400,8 @@ func handleInit(args []string, isRestart bool) {
 		os.Exit(1)
 	}
 	if fileCfg != nil {
-		if err := persistWorkerWaitTimeout(fileCfg, opts.workerWaitTimeout); err != nil {
-			logErr(fmt.Sprintf("failed to persist worker wait timeout: %v", err))
+		if err := persistInitDefaults(fileCfg, opts.workerWaitTimeout, opts.httpPort, opts.grpcPort); err != nil {
+			logErr(fmt.Sprintf("failed to persist CLI defaults: %v", err))
 			os.Exit(1)
 		}
 	}
@@ -518,82 +524,76 @@ func handleInit(args []string, isRestart bool) {
 	oscarVerifySSL := strconv.FormatBool(effectiveSettings.OscarVerifySSL)
 	inClusterOscarEndpoint := config.NormalizeInClusterOscarEndpoint(opts.oscarEndpoint)
 
-	deployEppScript := filepath.Join(repoRoot, "scripts", "production", "deploy-epp.sh")
-	if fileExists(deployEppScript) {
-		env := map[string]string{
-			"NAMESPACE":                   opts.namespace,
-			"MODEL_NAME":                  opts.modelName,
-			"EPP_IMAGE":                   opts.eppImage,
-			"OSCAR_ENDPOINT":              inClusterOscarEndpoint,
-			"OSCAR_CLUSTER_ID":            opts.oscarCluster,
-			"OSCAR_VERIFY_SSL":            oscarVerifySSL,
-			"OSCAR_AUTH_USER":             effectiveSettings.OscarAuthUser,
-			"OSCAR_AUTH_PASSWORD":         effectiveSettings.OscarAuthPassword,
-			"OSCAR_AUTH_TOKEN":            effectiveSettings.OscarAuthToken,
-			"EPP_ROUTING_MODE":            effectiveSettings.RoutingMode,
-			"EPP_WEIGHT_KV":               weightKV,
-			"EPP_WEIGHT_WAITING":          weightWaiting,
-			"EPP_WEIGHT_RUNNING":          weightRunning,
-			"EPP_METRICS_TIMEOUT_SEC":     metricsTimeoutSec,
-			"EPP_METRICS_MAX_AGE_SEC":     metricsMaxAgeSec,
-			"EPP_AUTOSCALER_MODE":              effectiveSettings.AutoscalerMode,
-			"EPP_KV_CACHE_THRESHOLD":           kvCacheThreshold,
-			"EPP_KV_CACHE_DOWNSCALE_THRESHOLD": kvCacheDownThreshold,
-			"EPP_QUEUE_THRESHOLD":              queueThreshold,
-			"EPP_QUEUE_DOWNSCALE_THRESHOLD":    queueDownThreshold,
-			"EPP_SCALE_UP_COOLDOWN_SEC":        scaleUpCooldownSec,
-			"EPP_SCALE_DOWN_COOLDOWN_SEC":      scaleDownCooldownSec,
-			"EPP_RECONCILE_INTERVAL_SEC":       reconcileIntervalSec,
-			"EPP_MIN_REPLICAS":            minReplicas,
-			"EPP_MAX_REPLICAS":            maxReplicas,
-			"FORCE":                       strconv.FormatBool(opts.force),
-			"EPP_WORKER_WAIT_TIMEOUT_SEC": strconv.Itoa(opts.workerWaitTimeout),
-		}
-		var scriptArgs []string
-		if opts.noBuild {
-			scriptArgs = append(scriptArgs, "--no-build")
-		}
-		if err := runScriptWithEnv(deployEppScript, env, scriptArgs...); err != nil {
-			logErr(fmt.Sprintf("Failed to deploy EPP pod: %v", err))
+	if !opts.noBuild {
+		dockerfilePath := filepath.Join(repoRoot, "deploy", "Dockerfile.epp")
+		if repoRoot == "" || !fileExists(dockerfilePath) {
+			logErr("Local Dockerfile (deploy/Dockerfile.epp) not found; run from the repo or pass --no-build --epp-image <registry>/oscar-inferencemesh-epp:<version>")
 			os.Exit(1)
 		}
-	} else {
-		logInfo("Running in standalone binary mode (using embedded EPP deployment manifest)...")
-		eppOpts := k8s.EPPDeployOptions{
-			Namespace:         opts.namespace,
-			ModelName:         opts.modelName,
-			EPPImage:          opts.eppImage,
-			OscarEndpoint:     inClusterOscarEndpoint,
-			OscarClusterID:    opts.oscarCluster,
-			OscarVerifySSL:    oscarVerifySSL,
-			OscarAuthUser:     effectiveSettings.OscarAuthUser,
-			OscarAuthPassword: effectiveSettings.OscarAuthPassword,
-			OscarAuthToken:    effectiveSettings.OscarAuthToken,
-			RoutingMode:       effectiveSettings.RoutingMode,
-			WeightKV:          weightKV,
-			WeightWaiting:     weightWaiting,
-			WeightRunning:     weightRunning,
-			MetricsTimeoutSec: metricsTimeoutSec,
-			MetricsMaxAgeSec:  metricsMaxAgeSec,
-			AutoscalerMode:       effectiveSettings.AutoscalerMode,
-			KVCacheThreshold:     kvCacheThreshold,
-			KVCacheDownThreshold: kvCacheDownThreshold,
-			QueueThreshold:       queueThreshold,
-			QueueDownThreshold:   queueDownThreshold,
-			ScaleUpCooldownSec:   scaleUpCooldownSec,
-			ScaleDownCooldownSec: scaleDownCooldownSec,
-			ReconcileIntervalSec: reconcileIntervalSec,
-			MinReplicas:       minReplicas,
-			MaxReplicas:       maxReplicas,
-			WorkerWaitTimeout: strconv.Itoa(opts.workerWaitTimeout),
-			Force:             opts.force,
-		}
-		if err := deployer.DeployEPP(deployCtx, eppOpts); err != nil {
-			logErr(fmt.Sprintf("Failed to deploy EPP pod: %v", err))
+		logInfo(fmt.Sprintf("Building EPP image '%s' from %s...", opts.eppImage, dockerfilePath))
+		kindCluster, err := deployer.BuildAndLoadEPPImage(deployCtx, opts.eppImage, repoRoot)
+		if err != nil {
+			logErr(fmt.Sprintf("Failed to build/load EPP image: %v", err))
 			os.Exit(1)
 		}
-		logInfo("EPP is successfully deployed and running in namespace '" + opts.namespace + "'.")
+		if kindCluster != "" {
+			logInfo(fmt.Sprintf("Loaded '%s' into active Kind cluster '%s'.", opts.eppImage, kindCluster))
+		} else if isUnpinnedOrLocalImage(opts.eppImage) {
+			logWarn(fmt.Sprintf("Targeting a non-Kind cluster with image '%s'; push a versioned tag to a reachable registry and use --no-build --epp-image <registry>/oscar-inferencemesh-epp:<version>.", opts.eppImage))
+		}
 	}
+
+	authUser := effectiveSettings.OscarAuthUser
+	authPassword := effectiveSettings.OscarAuthPassword
+	authToken := effectiveSettings.OscarAuthToken
+	if authUser == "" && authPassword == "" && authToken == "" {
+		detectedUser, detectedPass := detectInClusterOscarAuth(deployCtx)
+		if detectedUser != "" || detectedPass != "" {
+			authUser, authPassword = detectedUser, detectedPass
+			logInfo("Detected OSCAR credentials from deployment/oscar in namespace 'oscar'.")
+		}
+	}
+
+	eppOpts := k8s.EPPDeployOptions{
+		Namespace:            opts.namespace,
+		ModelName:            opts.modelName,
+		EPPImage:             opts.eppImage,
+		HTTPPort:             opts.httpPort,
+		GRPCPort:             opts.grpcPort,
+		Replicas:             opts.replicas,
+		LeaderElection:       strconv.FormatBool(effectiveSettings.LeaderElectionEnabled),
+		FederatedClusters:    effectiveSettings.FederatedClusters,
+		OscarEndpoint:        inClusterOscarEndpoint,
+		OscarClusterID:       opts.oscarCluster,
+		OscarVerifySSL:       oscarVerifySSL,
+		OscarAuthUser:        authUser,
+		OscarAuthPassword:    authPassword,
+		OscarAuthToken:       authToken,
+		RoutingMode:          effectiveSettings.RoutingMode,
+		WeightKV:             weightKV,
+		WeightWaiting:        weightWaiting,
+		WeightRunning:        weightRunning,
+		MetricsTimeoutSec:    metricsTimeoutSec,
+		MetricsMaxAgeSec:     metricsMaxAgeSec,
+		AutoscalerMode:       effectiveSettings.AutoscalerMode,
+		KVCacheThreshold:     kvCacheThreshold,
+		KVCacheDownThreshold: kvCacheDownThreshold,
+		QueueThreshold:       queueThreshold,
+		QueueDownThreshold:   queueDownThreshold,
+		ScaleUpCooldownSec:   scaleUpCooldownSec,
+		ScaleDownCooldownSec: scaleDownCooldownSec,
+		ReconcileIntervalSec: reconcileIntervalSec,
+		MinReplicas:          minReplicas,
+		MaxReplicas:          maxReplicas,
+		WorkerWaitTimeout:    strconv.Itoa(opts.workerWaitTimeout),
+		Force:                opts.force,
+	}
+	if err := deployer.DeployEPP(deployCtx, eppOpts); err != nil {
+		logErr(fmt.Sprintf("Failed to deploy EPP pod: %v", err))
+		os.Exit(1)
+	}
+	logInfo(fmt.Sprintf("EPP is successfully deployed and running in namespace '%s' (replicas=%d, http=%d, grpc=%d).",
+		opts.namespace, opts.replicas, opts.httpPort, opts.grpcPort))
 
 	// 5. Remove legacy gateway-wide EnvoyExtensionPolicy if present; InferencePool routes attach endpointPickerRef natively.
 	logStep("5. Verifying ext_proc Attachment Strategy (InferencePool Native)")
@@ -610,6 +610,43 @@ func handleInit(args []string, isRestart bool) {
 	fmt.Printf("  ✓ EPP is deployed as a Kubernetes Pod & Service in namespace '%s'\n", opts.namespace)
 	fmt.Printf("  → Next: deploy a model in OSCAR and connect its route manually:\n")
 	fmt.Printf("      oscar-im model add %s --namespace %s\n\n", opts.modelName, opts.namespace)
+}
+
+func persistInitDefaults(fileCfg *config.FileConfig, workerWaitSec, httpPort, grpcPort int) error {
+	if workerWaitSec <= 0 {
+		return fmt.Errorf("worker wait timeout must be greater than zero")
+	}
+	if httpPort < 1 || httpPort > 65535 {
+		return fmt.Errorf("http port must be in 1..65535")
+	}
+	if grpcPort < 1 || grpcPort > 65535 {
+		return fmt.Errorf("grpc port must be in 1..65535")
+	}
+	fileCfg.Defaults.WorkerWaitTimeout = workerWaitSec
+	fileCfg.Defaults.HTTPPort = httpPort
+	fileCfg.Defaults.GRPCPort = grpcPort
+	return config.SaveFileConfig("", fileCfg)
+}
+
+func isUnpinnedOrLocalImage(image string) bool {
+	trimmed := strings.TrimSpace(image)
+	if trimmed == "" || strings.HasSuffix(trimmed, ":latest") {
+		return true
+	}
+	return !strings.Contains(trimmed, "/")
+}
+
+func detectInClusterOscarAuth(ctx context.Context) (string, string) {
+	readEnv := func(name string) string {
+		cmd := exec.CommandContext(ctx, "kubectl", "-n", "oscar", "get", "deployment", "oscar",
+			"-o", fmt.Sprintf("jsonpath={.spec.template.spec.containers[0].env[?(@.name==\"%s\")].value}", name))
+		out, err := cmd.Output()
+		if err != nil {
+			return ""
+		}
+		return strings.TrimSpace(string(out))
+	}
+	return readEnv("OSCAR_USERNAME"), readEnv("OSCAR_PASSWORD")
 }
 
 func persistWorkerWaitTimeout(fileCfg *config.FileConfig, seconds int) error {
@@ -660,6 +697,7 @@ func handleRemove(args []string, isRestart bool) {
 	fs.StringVar(&opts.oscarCluster, "oscar-cluster", "", "Ignored by remove")
 	fs.IntVar(&opts.httpPort, "http-port", 9091, "Ignored by remove")
 	fs.IntVar(&opts.grpcPort, "grpc-port", 9002, "Ignored by remove")
+	fs.Int("replicas", 1, "Ignored by remove (passed to init during restart)")
 	fs.Int("worker-wait-timeout", 30, "Ignored by remove (passed to init during restart)")
 	fs.Int("gateway-port", 8080, "Ignored by remove")
 	fs.String("gateway-service-type", "NodePort", "Ignored by remove")
@@ -831,6 +869,18 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
+func envIntOrDefault(key string, fallback int) int {
+	val := strings.TrimSpace(os.Getenv(key))
+	if val == "" {
+		return fallback
+	}
+	parsed, err := strconv.Atoi(val)
+	if err != nil {
+		return fallback
+	}
+	return parsed
+}
+
 func logInfo(msg string) {
 	fmt.Printf("\033[0;32m[INFO]\033[0m %s\n", msg)
 }
@@ -972,6 +1022,11 @@ func reorderFlagArgs(args []string) ([]string, []string) {
 func handleModelConnect(args []string) {
 	defaultNS, defaultModel, defaultEndpoint, defaultCluster := loadModelDefaults()
 	fs := flag.NewFlagSet("model add", flag.ExitOnError)
+	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	defaultGRPCPort := 9002
+	if fileCfg != nil && fileCfg.Defaults.GRPCPort > 0 {
+		defaultGRPCPort = fileCfg.Defaults.GRPCPort
+	}
 	opts := k8s.ModelRouteOptions{}
 	var oscarEndpoint, oscarCluster string
 	fs.StringVar(&opts.Namespace, "namespace", envOrDefault("EPP_NAMESPACE", defaultNS), "Target Kubernetes namespace")
@@ -980,6 +1035,7 @@ func handleModelConnect(args []string) {
 	fs.StringVar(&opts.GatewayNamespace, "gateway-namespace", "", "Target Envoy Gateway namespace (defaults to --namespace)")
 	fs.StringVar(&opts.TargetBackendHost, "backend-host", "", "Override backend service FQDN")
 	fs.IntVar(&opts.TargetBackendPort, "backend-port", 8000, "Backend service HTTP port")
+	fs.IntVar(&opts.EPPGRPCPort, "grpc-port", envIntOrDefault("EPP_GRPC_PORT", defaultGRPCPort), "EPP gRPC ext_proc port referenced by InferencePool")
 	fs.StringVar(&oscarEndpoint, "oscar-endpoint", envOrDefault("OSCAR_ENDPOINT", defaultEndpoint), "OSCAR REST endpoint")
 	fs.StringVar(&oscarCluster, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", defaultCluster), "OSCAR cluster ID")
 	fs.BoolVar(&opts.Force, "force", false, "Force reapply route manifests")
@@ -1002,7 +1058,6 @@ func handleModelConnect(args []string) {
 
 	logStep(fmt.Sprintf("Connecting model '%s' to Gateway '%s/%s'", opts.ModelName, opts.GatewayNamespace, opts.GatewayName))
 
-	fileCfg, _ := config.LoadOrCreateFileConfig("")
 	settings := buildCLISettings(fileCfg, oscarEndpoint, oscarCluster, opts.ModelName, opts.Namespace, opts.TargetBackendPort)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
 	if info := oscarClient.GetClusterInfo(ctx); info.Connected {
@@ -1064,12 +1119,17 @@ func handleModelDisconnect(args []string) {
 
 func handleModelList(args []string) {
 	defaultNS, defaultModel, defaultEndpoint, defaultCluster := loadModelDefaults()
+	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	defaultHTTPPort := 9091
+	if fileCfg != nil && fileCfg.Defaults.HTTPPort > 0 {
+		defaultHTTPPort = fileCfg.Defaults.HTTPPort
+	}
 	fs := flag.NewFlagSet("model list", flag.ExitOnError)
 	opts := k8s.StatusOptions{
 		GatewayName:         "envoy-ai-gateway",
 		ExtensionPolicyName: "envoy-ai-gateway-epp-ext-proc",
 		EPPServiceName:      "oscar-inferencemesh-epp",
-		EPPHTTPPort:         9091,
+		EPPHTTPPort:         envIntOrDefault("EPP_HTTP_PORT", defaultHTTPPort),
 		GatewayPort:         8080,
 	}
 	fs.StringVar(&opts.Namespace, "namespace", envOrDefault("EPP_NAMESPACE", defaultNS), "Target Kubernetes namespace")
@@ -1078,7 +1138,6 @@ func handleModelList(args []string) {
 	fs.StringVar(&opts.OscarClusterID, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", defaultCluster), "OSCAR cluster ID")
 	_ = fs.Parse(args)
 
-	fileCfg, _ := config.LoadOrCreateFileConfig("")
 	settings := buildCLISettings(fileCfg, opts.OscarEndpoint, opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
 	inspector := k8s.NewDefaultMeshInspector(oscar.NewControlPlaneAdapter(settings), k8s.NewEndpointDiscoveryAdapter(settings))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)

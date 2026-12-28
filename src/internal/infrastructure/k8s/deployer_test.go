@@ -2,8 +2,12 @@ package k8s
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/grycap/oscar-inferencemesh/src/internal/config"
 )
 
 func TestDeployGateway_IdempotentSkip(t *testing.T) {
@@ -40,52 +44,58 @@ func TestDeployGateway_IdempotentSkip(t *testing.T) {
 	}
 }
 
-func TestDeployEPP_IdempotentSkip(t *testing.T) {
-	appliedStdin := []byte(nil)
+func TestDeployEPP_AlwaysAppliesAndReconcilesDrift(t *testing.T) {
+	var appliedStdin []byte
+	var restarted bool
+	var rolledOut bool
 	deployer := &DefaultKubeDeployer{
 		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
 			cmdStr := name + " " + strings.Join(args, " ")
-			if strings.Contains(cmdStr, "get deployment oscar-inferencemesh-epp") {
-				return []byte(""), nil
-			}
-			if strings.Contains(cmdStr, "wait --for=condition=Available") {
-				return []byte("deployment.apps/oscar-inferencemesh-epp condition met"), nil
-			}
 			if strings.Contains(cmdStr, "apply -f -") {
 				appliedStdin = stdin
+			}
+			if strings.Contains(cmdStr, "rollout restart") {
+				restarted = true
+			}
+			if strings.Contains(cmdStr, "rollout status") {
+				rolledOut = true
 			}
 			return []byte("ok"), nil
 		},
 	}
 
-	opts := EPPDeployOptions{
+	err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
 		Namespace: "oscar-svc",
+		ModelName: "qwen2-5-05b-instruct",
+		EPPImage:  "epp:v1",
 		Force:     false,
-	}
-
-	err := deployer.DeployEPP(context.Background(), opts)
+	})
 	if err != nil {
-		t.Fatalf("expected nil error on idempotent skip, got: %v", err)
+		t.Fatalf("expected nil error on convergent apply, got: %v", err)
 	}
-
-	if appliedStdin != nil {
-		t.Fatal("expected manifest not to be applied when already Available and Force=false")
+	if len(appliedStdin) == 0 {
+		t.Fatal("expected manifest to always be applied so drift is reconciled without --force")
+	}
+	if restarted {
+		t.Fatal("expected rollout restart not to run when Force=false")
+	}
+	if !rolledOut {
+		t.Fatal("expected rollout status check to run")
 	}
 }
 
-func TestDeployEPP_AvailableDeploymentWithChangedWorkerWaitTimeoutRollsOut(t *testing.T) {
+func TestDeployEPP_ForceTriggersRolloutRestart(t *testing.T) {
 	var applied bool
+	var restarted bool
 	var rolledOut bool
 	deployer := &DefaultKubeDeployer{
 		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
 			cmd := name + " " + strings.Join(args, " ")
 			switch {
-			case strings.Contains(cmd, "wait --for=condition=Available"):
-				return []byte("deployment available"), nil
-			case strings.Contains(cmd, "get deployment oscar-inferencemesh-epp"):
-				return []byte("30"), nil
 			case strings.Contains(cmd, "apply -f -"):
 				applied = true
+			case strings.Contains(cmd, "rollout restart deployment/oscar-inferencemesh-epp"):
+				restarted = true
 			case strings.Contains(cmd, "rollout status"):
 				rolledOut = true
 			}
@@ -94,13 +104,13 @@ func TestDeployEPP_AvailableDeploymentWithChangedWorkerWaitTimeoutRollsOut(t *te
 	}
 
 	err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
-		Namespace: "oscar-svc", WorkerWaitTimeout: "45", Force: false,
+		Namespace: "oscar-svc", WorkerWaitTimeout: "45", Force: true,
 	})
 	if err != nil {
 		t.Fatalf("expected successful rollout, got: %v", err)
 	}
-	if !applied || !rolledOut {
-		t.Fatalf("expected changed timeout to apply and roll out; applied=%v rolledOut=%v", applied, rolledOut)
+	if !applied || !restarted || !rolledOut {
+		t.Fatalf("expected apply, rollout restart, and rollout status; applied=%v restarted=%v rolledOut=%v", applied, restarted, rolledOut)
 	}
 }
 
@@ -130,6 +140,8 @@ func TestDeployEPP_ApplyEmbeddedManifest(t *testing.T) {
 		Namespace:        "test-namespace",
 		ModelName:        "test-model",
 		EPPImage:         "custom-epp:v1",
+		HTTPPort:         9191,
+		GRPCPort:         9102,
 		OscarEndpoint:    "https://test.direct",
 		OscarClusterID:   "test-cluster",
 		OscarVerifySSL:   "false",
@@ -160,9 +172,22 @@ func TestDeployEPP_ApplyEmbeddedManifest(t *testing.T) {
 		`value: "5"`,
 		`value: "1"`,
 		`value: "4"`,
+		`port: 9102`,
+		`port: 9191`,
+		`value: "9191"`,
+		`value: "9102"`,
+		`runAsNonRoot: true`,
+		`readOnlyRootFilesystem: true`,
+		`path: /livez`,
+		`path: /readyz`,
+		`oscar-inferencemesh.io/auth-secret-sha256: "none"`,
+		`oscar-inferencemesh.io/federation-secret-sha256: "none"`,
+		`resources: ["leases"]`,
+		`name: POD_NAME`,
+		`defaultMode: 0440`,
 	} {
 		if !strings.Contains(manifestStr, want) {
-			t.Fatalf("expected default env var snippet %q in rendered EPP manifest", want)
+			t.Fatalf("expected snippet %q in rendered EPP manifest:\n%s", want, manifestStr)
 		}
 	}
 	if !rolloutChecked {
@@ -374,11 +399,22 @@ func TestRemoveEPP(t *testing.T) {
 		t.Fatalf("expected nil error on remove EPP, got: %v", err)
 	}
 
-	if len(executed) != 6 {
-		t.Fatalf("expected 6 resource deletions, got: %d (%v)", len(executed), executed)
+	if len(executed) != 9 {
+		t.Fatalf("expected 9 resource deletions, got: %d (%v)", len(executed), executed)
 	}
 	if !strings.Contains(executed[0], "delete deployment oscar-inferencemesh-epp -n test-ns") {
 		t.Fatalf("expected deployment deletion first, got: %s", executed[0])
+	}
+	joined := strings.Join(executed, "\n")
+	for _, want := range []string{
+		"delete poddisruptionbudget oscar-inferencemesh-epp -n test-ns",
+		"delete secret oscar-inferencemesh-epp-oscar-auth -n test-ns",
+		"delete secret oscar-inferencemesh-epp-federation -n test-ns",
+		"delete lease oscar-inferencemesh-epp-leader -n test-ns",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("expected RemoveEPP to execute %q, got:\n%s", want, joined)
+		}
 	}
 }
 
@@ -827,5 +863,248 @@ func TestRemoveGateway_DeletesInferencePoolRBAC(t *testing.T) {
 	}
 	if !deletedBinding || !deletedRole {
 		t.Fatalf("expected ClusterRoleBinding and ClusterRole deletion; deletedBinding=%v deletedRole=%v cmds=%v", deletedBinding, deletedRole, commands)
+	}
+}
+
+func TestDeployEPP_SecretChecksumChangesOnCredentialRotation(t *testing.T) {
+	extractChecksum := func(password string) string {
+		var deploymentYAML string
+		deployer := &DefaultKubeDeployer{
+			CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+				if strings.Contains(strings.Join(args, " "), "apply -f -") && strings.Contains(string(stdin), "kind: Deployment") {
+					deploymentYAML = string(stdin)
+				}
+				return []byte("ok"), nil
+			},
+		}
+		err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
+			Namespace:         "oscar-svc",
+			ModelName:         "qwen2-5-05b-instruct",
+			EPPImage:          "epp:v1",
+			OscarAuthUser:     "oscar",
+			OscarAuthPassword: password,
+		})
+		if err != nil {
+			t.Fatalf("DeployEPP failed: %v", err)
+		}
+		for _, line := range strings.Split(deploymentYAML, "\n") {
+			if strings.Contains(line, "oscar-inferencemesh.io/auth-secret-sha256:") {
+				return strings.TrimSpace(line)
+			}
+		}
+		t.Fatalf("missing auth-secret-sha256 annotation in:\n%s", deploymentYAML)
+		return ""
+	}
+
+	sum1 := extractChecksum("password-one")
+	sum2 := extractChecksum("password-two")
+	sum1Again := extractChecksum("password-one")
+	if sum1 == sum2 {
+		t.Fatalf("expected auth-secret-sha256 to change on credential rotation, both were %s", sum1)
+	}
+	if sum1 != sum1Again {
+		t.Fatalf("expected deterministic auth-secret-sha256, got %s vs %s", sum1, sum1Again)
+	}
+}
+
+func TestDeployEPP_FederationSecretBundlingAndStaleCleanup(t *testing.T) {
+	tmp := t.TempDir()
+	caPath := filepath.Join(tmp, "remote-ca.crt")
+	tokPath := filepath.Join(tmp, "remote-token")
+	if err := os.WriteFile(caPath, []byte("FAKE-CA-PEM"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tokPath, []byte("remote-secret-token"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("bundles_remote_ca_and_token_files_and_sets_checksum", func(t *testing.T) {
+		var applied []string
+		deployer := &DefaultKubeDeployer{
+			CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+				if strings.Contains(strings.Join(args, " "), "apply -f -") {
+					applied = append(applied, string(stdin))
+				}
+				return []byte("ok"), nil
+			},
+		}
+		err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
+			Namespace: "oscar-svc",
+			ModelName: "qwen2-5-05b-instruct",
+			EPPImage:  "epp:v1",
+			FederatedClusters: []config.FederatedClusterConfig{
+				{ClusterID: "local", Local: true},
+				{
+					ClusterID:       "edge-1",
+					KubeAPIServer:   "https://edge.example.com:6443",
+					KubeCAFile:      caPath,
+					KubeTokenFile:   tokPath,
+					RoutableAddress: "203.0.113.10",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("DeployEPP failed: %v", err)
+		}
+		if len(applied) != 2 {
+			t.Fatalf("expected 2 applied manifests (federation Secret + EPP), got %d", len(applied))
+		}
+		fedSecret := applied[0]
+		for _, want := range []string{"name: oscar-inferencemesh-epp-federation", "ca-edge-1.crt:", "token-edge-1:", "federated-clusters.yaml:"} {
+			if !strings.Contains(fedSecret, want) {
+				t.Fatalf("federation Secret missing %q:\n%s", want, fedSecret)
+			}
+		}
+		if strings.Contains(fedSecret, "remote-secret-token") {
+			t.Fatalf("federation Secret leaked raw token instead of base64 data:\n%s", fedSecret)
+		}
+		eppYAML := applied[1]
+		if !strings.Contains(eppYAML, `value: "/etc/oscar-im/federation/federated-clusters.yaml"`) {
+			t.Fatalf("expected EPP_FEDERATED_CLUSTERS_FILE mount path in Deployment:\n%s", eppYAML)
+		}
+		if strings.Contains(eppYAML, `oscar-inferencemesh.io/federation-secret-sha256: "none"`) {
+			t.Fatalf("expected non-empty federation secret checksum in Deployment:\n%s", eppYAML)
+		}
+	})
+
+	t.Run("rejects_kubeconfig_only_remote_cluster", func(t *testing.T) {
+		_, err := BuildFederationSecretData([]config.FederatedClusterConfig{
+			{ClusterID: "remote-kc", KubeContext: "ctx-remote", RoutableAddress: "203.0.113.10"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "kube_api_server") {
+			t.Fatalf("expected clear error rejecting kubeconfig-only remote cluster, got: %v", err)
+		}
+	})
+
+	t.Run("rejects_empty_ca_file_and_sanitized_key_collision", func(t *testing.T) {
+		_, err := BuildFederationSecretData([]config.FederatedClusterConfig{
+			{ClusterID: "no-ca", KubeAPIServer: "https://a.example.com:6443", KubeToken: "tok"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "kube_ca_file is required") {
+			t.Fatalf("expected explicit empty kube_ca_file error, got: %v", err)
+		}
+		_, err = BuildFederationSecretData([]config.FederatedClusterConfig{
+			{ClusterID: "eu/west", KubeAPIServer: "https://a.example.com:6443", KubeCAFile: caPath, KubeToken: "tok1"},
+			{ClusterID: "eu-west", KubeAPIServer: "https://b.example.com:6443", KubeCAFile: caPath, KubeToken: "tok2"},
+		})
+		if err == nil || !strings.Contains(err.Error(), "collides") {
+			t.Fatalf("expected collision error for sanitized cluster IDs, got: %v", err)
+		}
+	})
+
+	t.Run("clears_env_and_deletes_stale_secret_when_empty", func(t *testing.T) {
+		var cmds []string
+		var eppYAML string
+		deployer := &DefaultKubeDeployer{
+			CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				cmds = append(cmds, cmd)
+				if strings.Contains(cmd, "apply -f -") {
+					eppYAML = string(stdin)
+				}
+				return []byte("ok"), nil
+			},
+		}
+		if err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
+			Namespace: "oscar-svc", ModelName: "m", EPPImage: "epp:v1",
+		}); err != nil {
+			t.Fatalf("DeployEPP failed: %v", err)
+		}
+		if !strings.Contains(strings.Join(cmds, "\n"), "delete secret oscar-inferencemesh-epp-federation") {
+			t.Fatalf("expected stale federation secret deletion, got cmds: %v", cmds)
+		}
+		if !strings.Contains(eppYAML, "name: EPP_FEDERATED_CLUSTERS_FILE\n              value: \"\"") {
+			t.Fatalf("expected empty EPP_FEDERATED_CLUSTERS_FILE when unconfigured:\n%s", eppYAML)
+		}
+	})
+}
+
+func TestDeployEPP_ConditionalPDBByReplicas(t *testing.T) {
+	t.Run("replicas_2_applies_pdb", func(t *testing.T) {
+		var pdbYAML string
+		deployer := &DefaultKubeDeployer{
+			CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+				if strings.Contains(strings.Join(args, " "), "apply -f -") && strings.Contains(string(stdin), "kind: PodDisruptionBudget") {
+					pdbYAML = string(stdin)
+				}
+				return []byte("ok"), nil
+			},
+		}
+		if err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
+			Namespace: "oscar-svc", ModelName: "m", EPPImage: "epp:v1", Replicas: 2,
+		}); err != nil {
+			t.Fatalf("DeployEPP failed: %v", err)
+		}
+		if !strings.Contains(pdbYAML, "minAvailable: 1") {
+			t.Fatalf("expected PodDisruptionBudget with minAvailable: 1 when Replicas=2, got:\n%s", pdbYAML)
+		}
+	})
+
+	t.Run("replicas_1_deletes_pdb", func(t *testing.T) {
+		var deletedPDB bool
+		deployer := &DefaultKubeDeployer{
+			CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+				if strings.Contains(strings.Join(args, " "), "delete poddisruptionbudget oscar-inferencemesh-epp") {
+					deletedPDB = true
+				}
+				return []byte("ok"), nil
+			},
+		}
+		if err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
+			Namespace: "oscar-svc", ModelName: "m", EPPImage: "epp:v1", Replicas: 1,
+		}); err != nil {
+			t.Fatalf("DeployEPP failed: %v", err)
+		}
+		if !deletedPDB {
+			t.Fatal("expected single-replica deploy to delete PDB so node drains are not blocked")
+		}
+	})
+}
+
+func TestDetectCurrentKindCluster(t *testing.T) {
+	tests := []struct {
+		name        string
+		currentCtx  string
+		kindList    string
+		wantCluster string
+	}{
+		{
+			name:        "matches_current_kind_context",
+			currentCtx:  "kind-custom-dev\n",
+			kindList:    "oscar-test-old\ncustom-dev\n",
+			wantCluster: "custom-dev",
+		},
+		{
+			name:        "ignores_oscar_test_when_context_is_remote",
+			currentCtx:  "prod-eks-cluster\n",
+			kindList:    "oscar-test-local\n",
+			wantCluster: "",
+		},
+		{
+			name:        "returns_empty_when_kind_context_missing_from_list",
+			currentCtx:  "kind-deleted\n",
+			kindList:    "oscar-test-local\n",
+			wantCluster: "",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &DefaultKubeDeployer{
+				CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+					cmd := name + " " + strings.Join(args, " ")
+					switch cmd {
+					case "kubectl config current-context":
+						return []byte(tt.currentCtx), nil
+					case "kind get clusters":
+						return []byte(tt.kindList), nil
+					}
+					return nil, nil
+				},
+			}
+			got := d.detectCurrentKindCluster(context.Background())
+			if got != tt.wantCluster {
+				t.Fatalf("detectCurrentKindCluster() = %q, want %q", got, tt.wantCluster)
+			}
+		})
 	}
 }

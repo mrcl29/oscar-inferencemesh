@@ -90,3 +90,18 @@ default: cluster-a
 		t.Fatalf("unexpected cluster-b endpoint: %s", cfg.Clusters["cluster-b"].Endpoint)
 	}
 }
+
+func TestLoadFileConfigIfExists_DoesNotCreateMissingFile(t *testing.T) {
+	missingDir := filepath.Join(t.TempDir(), "nonexistent", "config.yaml")
+
+	cfg, err := config.LoadFileConfigIfExists(missingDir)
+	if err != nil {
+		t.Fatalf("expected nil error for missing file, got: %v", err)
+	}
+	if cfg != nil {
+		t.Fatalf("expected nil config for missing file, got: %+v", cfg)
+	}
+	if _, statErr := os.Stat(filepath.Dir(missingDir)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected parent directory not to be created, stat err = %v", statErr)
+	}
+}

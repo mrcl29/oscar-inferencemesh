@@ -3,6 +3,7 @@ package config_test
 import (
 	"encoding/json"
 	"math"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -657,6 +658,40 @@ func TestFromEnv_FederatedClustersParsingAndRedaction(t *testing.T) {
 		t.Setenv("EPP_FEDERATED_CLUSTERS_FILE", filepath.Join(t.TempDir(), "does-not-exist.yaml"))
 		if err := config.FromEnv().Validate(); err == nil {
 			t.Fatal("expected unreadable EPP_FEDERATED_CLUSTERS_FILE to fail Validate()")
+		}
+	})
+}
+
+func TestFromEnv_ReadOnlyAndLeaderElection(t *testing.T) {
+	t.Run("does_not_create_missing_config_file", func(t *testing.T) {
+		xdg := filepath.Join(t.TempDir(), "readonly-xdg")
+		t.Setenv("OSCAR_IM_CONFIG", "")
+		t.Setenv("INFERENCEMESH_CONFIG", "")
+		t.Setenv("XDG_CONFIG_HOME", xdg)
+
+		s := config.FromEnv()
+		if !s.LeaderElectionEnabled {
+			t.Fatal("expected LeaderElectionEnabled to default to true")
+		}
+		if s.LeaderElectionLeaseName != "oscar-inferencemesh-epp-leader" {
+			t.Fatalf("unexpected default lease name: %q", s.LeaderElectionLeaseName)
+		}
+		if _, err := os.Stat(xdg); !os.IsNotExist(err) {
+			t.Fatalf("FromEnv must not create XDG_CONFIG_HOME directory, stat err = %v", err)
+		}
+	})
+
+	t.Run("parses_leader_election_false_and_validates_empty_lease_name", func(t *testing.T) {
+		t.Setenv("EPP_LEADER_ELECTION", "false")
+		if s := config.FromEnv(); s.LeaderElectionEnabled {
+			t.Fatal("expected LeaderElectionEnabled=false when EPP_LEADER_ELECTION=false")
+		}
+
+		invalid := validBaseSettings()
+		invalid.LeaderElectionEnabled = true
+		invalid.LeaderElectionLeaseName = "   "
+		if err := invalid.Validate(); err == nil {
+			t.Fatal("expected Validate() error for empty leader_election_lease_name when enabled")
 		}
 	})
 }

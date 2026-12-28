@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -42,9 +43,26 @@ type SimulateRequestPayload struct {
 
 // Server exposes health, verification, and pass-through request simulation endpoints.
 type Server struct {
-	settings   config.Settings
-	picker     *application.EndpointPickerService
-	autoscaler *application.AutoscalerOrchestrator
+	settings      config.Settings
+	picker        *application.EndpointPickerService
+	autoscaler    *application.AutoscalerOrchestrator
+	grpcReady     atomic.Bool
+	leaderElector application.LeaderElector
+}
+
+// SetGRPCReady updates the readiness state reported by GET /readyz.
+func (s *Server) SetGRPCReady(ready bool) {
+	s.grpcReady.Store(ready)
+}
+
+// IsGRPCReady reports whether the gRPC ext_proc server is ready to accept connections.
+func (s *Server) IsGRPCReady() bool {
+	return s.grpcReady.Load()
+}
+
+// SetLeaderElector attaches an optional leader elector used to gate autonomous reconciliation.
+func (s *Server) SetLeaderElector(elector application.LeaderElector) {
+	s.leaderElector = elector
 }
 
 // NewServer creates a new EPP verification and simulation Server.
@@ -138,6 +156,38 @@ func (s *Server) Handler() http.Handler {
 		}, nil)
 	})
 
+	mux.HandleFunc("/livez", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"}, nil)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{
+			"status": "alive",
+			"mode":   s.settings.RoutingMode,
+			"model":  s.settings.ModelName,
+		}, nil)
+	})
+
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"}, nil)
+			return
+		}
+		ready := s.grpcReady.Load()
+		statusCode := http.StatusOK
+		statusText := "ready"
+		if !ready {
+			statusCode = http.StatusServiceUnavailable
+			statusText = "not_ready"
+		}
+		writeJSON(w, statusCode, map[string]any{
+			"status":     statusText,
+			"grpc_ready": ready,
+			"mode":       s.settings.RoutingMode,
+			"model":      s.settings.ModelName,
+		}, nil)
+	})
+
 	mux.HandleFunc("/verify", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method_not_allowed"}, nil)
@@ -178,6 +228,9 @@ func (s *Server) ListenAndServe() error {
 	defer stopSignals()
 
 	controller := application.NewReconciliationController(s.autoscaler, s.settings.ReconcileInterval)
+	if s.leaderElector != nil {
+		controller.SetLeaderElector(s.leaderElector)
+	}
 	controller.Start(runCtx)
 	defer controller.Stop()
 
@@ -185,17 +238,29 @@ func (s *Server) ListenAndServe() error {
 	if err != nil {
 		return fmt.Errorf("failed to initialize gRPC ext_proc server: %w", err)
 	}
-	defer grpcServer.GracefulStop()
+	defer func() {
+		s.grpcReady.Store(false)
+		grpcServer.GracefulStop()
+	}()
 
+	errCh := make(chan error, 2)
+	s.grpcReady.Store(true)
 	go func() {
-		if err := grpcServer.Serve(lis); err != nil {
+		err := grpcServer.Serve(lis)
+		s.grpcReady.Store(false)
+		if err != nil && runCtx.Err() == nil {
+			log.Printf("[EPP-gRPC] Server stopped with error: %v", err)
+			errCh <- fmt.Errorf("gRPC ext_proc server failed: %w", err)
+			return
+		}
+		if err != nil {
 			log.Printf("[EPP-gRPC] Server stopped: %v", err)
 		}
 	}()
 
 	addr := fmt.Sprintf("%s:%d", s.settings.HTTPHost, s.settings.HTTPPort)
 	log.Printf(
-		"[EPP-HTTP] Starting Golang verification server on http://%s (GET /healthz, GET /verify, POST /v1/ext_proc/simulate)",
+		"[EPP-HTTP] Starting Golang verification server on http://%s (GET /livez, GET /readyz, GET /healthz, GET /verify, POST /v1/ext_proc/simulate)",
 		addr,
 	)
 	httpServer := &http.Server{
@@ -204,18 +269,22 @@ func (s *Server) ListenAndServe() error {
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
-	errCh := make(chan error, 1)
 	go func() {
 		errCh <- httpServer.ListenAndServe()
 	}()
 
 	select {
 	case err := <-errCh:
+		s.grpcReady.Store(false)
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = httpServer.Shutdown(shutdownCtx)
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
 		return err
 	case <-runCtx.Done():
+		s.grpcReady.Store(false)
 		log.Printf("[EPP] Shutdown signal received; stopping servers and reconciliation controller...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

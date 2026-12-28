@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "$SCRIPT_DIR/../.." && pwd)
@@ -11,24 +11,32 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
-log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
-log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
-log_err() { echo -e "${RED}[ERROR]${NC} $1"; }
-log_step() { echo -e "\n${CYAN}${BOLD}===> $1${NC}"; }
+log_info() { printf "%b[INFO]%b %s\n" "$GREEN" "$NC" "$1"; }
+log_warn() { printf "%b[WARN]%b %s\n" "$YELLOW" "$NC" "$1"; }
+log_err() { printf "%b[ERROR]%b %s\n" "$RED" "$NC" "$1" >&2; }
+log_step() { printf "\n%b%b===> %s%b\n" "$CYAN" "$BOLD" "$1" "$NC"; }
 
 export NAMESPACE="${NAMESPACE:-oscar-svc}"
 export MODEL_NAME="${MODEL_NAME:-qwen2-5-05b-instruct}"
 export EPP_IMAGE="${EPP_IMAGE:-oscar-inferencemesh-epp:latest}"
+export EPP_HTTP_PORT="${EPP_HTTP_PORT:-9091}"
+export EPP_GRPC_PORT="${EPP_GRPC_PORT:-9002}"
+export EPP_REPLICAS="${EPP_REPLICAS:-1}"
+export EPP_LEADER_ELECTION="${EPP_LEADER_ELECTION:-true}"
+export EPP_FEDERATED_CLUSTERS_FILE="${EPP_FEDERATED_CLUSTERS_FILE:-}"
 export OSCAR_ENDPOINT="${EPP_OSCAR_ENDPOINT:-${OSCAR_ENDPOINT:-http://oscar.oscar.svc.cluster.local:8080}}"
 export OSCAR_CLUSTER_ID="${OSCAR_CLUSTER_ID:-local}"
 export OSCAR_VERIFY_SSL="${OSCAR_VERIFY_SSL:-false}"
 OSCAR_AUTH_SECRET_NAME="oscar-inferencemesh-epp-oscar-auth"
+FEDERATION_SECRET_NAME="oscar-inferencemesh-epp-federation"
+EPP_LEADER_LEASE_NAME="oscar-inferencemesh-epp-leader"
+EPP_PDB_NAME="oscar-inferencemesh-epp"
 OSCAR_AUTH_USER="${OSCAR_AUTH_USER:-}"
 OSCAR_AUTH_PASSWORD="${OSCAR_AUTH_PASSWORD:-}"
 OSCAR_AUTH_TOKEN="${OSCAR_AUTH_TOKEN:-}"
 
 # Map host-local ingress/loopback aliases to in-cluster OSCAR Service DNS for Pod networking.
-if [ -z "${EPP_OSCAR_ENDPOINT:-}" ]; then
+if [[ -z "${EPP_OSCAR_ENDPOINT:-}" ]]; then
     case "$OSCAR_ENDPOINT" in
         http://localhost* | https://localhost* | http://127.0.0.1* | https://127.0.0.1*)
             export OSCAR_ENDPOINT="http://oscar.oscar.svc.cluster.local:8080"
@@ -75,15 +83,13 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --help | -h)
-            echo "Usage: $0 [OPTIONS]"
-            echo ""
-            echo "Builds and deploys the Endpoint Picker (EPP) container and Service in Kubernetes."
-            echo ""
-            echo "Options:"
-            echo "  --force             Force rebuild and redeployment even if EPP is already running"
-            echo "  --delete, --clean   Remove EPP Deployment and Service from the cluster"
-            echo "  --no-build          Skip docker build (use existing image)"
-            echo "  --help, -h          Display this help message"
+            printf "Usage: %s [OPTIONS]\n\n" "$0"
+            printf "Builds and deploys the Endpoint Picker (EPP) container, Service, RBAC, and conditional PDB in Kubernetes.\n\n"
+            printf "Options:\n"
+            printf "  --force             Force rollout restart after applying manifests\n"
+            printf "  --delete, --clean   Remove EPP Deployment, Service, PDB, Secrets, Lease, and RBAC\n"
+            printf "  --no-build          Skip docker build (use existing image)\n"
+            printf "  --help, -h          Display this help message\n"
             exit 0
             ;;
         *)
@@ -98,11 +104,14 @@ if ! command -v kubectl &> /dev/null; then
     exit 1
 fi
 
-if [ "$DELETE_MODE" = true ]; then
-    log_step "Deleting EPP Deployment and Service from namespace '$NAMESPACE'..."
+if [[ "$DELETE_MODE" == true ]]; then
+    log_step "Deleting EPP resources from namespace '$NAMESPACE'..."
     kubectl delete deployment oscar-inferencemesh-epp -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete service oscar-inferencemesh-epp -n "$NAMESPACE" --ignore-not-found=true
+    kubectl delete poddisruptionbudget "$EPP_PDB_NAME" -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete secret "$OSCAR_AUTH_SECRET_NAME" -n "$NAMESPACE" --ignore-not-found=true
+    kubectl delete secret "$FEDERATION_SECRET_NAME" -n "$NAMESPACE" --ignore-not-found=true
+    kubectl delete lease "$EPP_LEADER_LEASE_NAME" -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete rolebinding oscar-inferencemesh-epp-rolebinding -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete role oscar-inferencemesh-epp-role -n "$NAMESPACE" --ignore-not-found=true
     kubectl delete serviceaccount oscar-inferencemesh-epp -n "$NAMESPACE" --ignore-not-found=true
@@ -110,15 +119,13 @@ if [ "$DELETE_MODE" = true ]; then
     exit 0
 fi
 
-# Idempotency check: is the EPP deployment already running and available?
-CURRENT_WORKER_WAIT_TIMEOUT=$(kubectl -n "$NAMESPACE" get deployment oscar-inferencemesh-epp -o 'jsonpath={.spec.template.spec.containers[?(@.name=="epp")].env[?(@.name=="EPP_WORKER_WAIT_TIMEOUT_SEC")].value}' 2>/dev/null || true)
-if [ "$FORCE" = false ] && [ "$CURRENT_WORKER_WAIT_TIMEOUT" = "$EPP_WORKER_WAIT_TIMEOUT_SEC" ] && kubectl -n "$NAMESPACE" wait --for=condition=Available deployment/oscar-inferencemesh-epp --timeout=2s &> /dev/null; then
-    log_info "EPP deployment is already running and Available in namespace '$NAMESPACE'. Skipping rebuild and redeployment."
-    exit 0
+if [[ ! "$EPP_REPLICAS" =~ ^[1-9][0-9]*$ ]]; then
+    log_err "EPP_REPLICAS must be a positive integer, got '$EPP_REPLICAS'."
+    exit 1
 fi
 
 # 1. Build Docker image if not skipped
-if [ "$NO_BUILD" = false ]; then
+if [[ "$NO_BUILD" == false ]]; then
     if ! command -v docker &> /dev/null; then
         log_err "docker binary not found in PATH. Cannot build $EPP_IMAGE."
         exit 1
@@ -127,52 +134,122 @@ if [ "$NO_BUILD" = false ]; then
     docker build -t "$EPP_IMAGE" -f "$DOCKERFILE" "$REPO_ROOT"
     log_info "Container image $EPP_IMAGE built successfully."
 
-    # If running in a local Kind cluster, load the image directly into Kind nodes
-    if command -v kind &> /dev/null; then
-        KIND_CLUSTER=$(kind get clusters 2> /dev/null | grep -E '^oscar-test-' | head -n 1 || echo "")
-        if [ -n "$KIND_CLUSTER" ]; then
-            log_info "Kind cluster '$KIND_CLUSTER' detected. Loading $EPP_IMAGE into Kind..."
+    # Only load into Kind when the active kubectl context targets an existing Kind cluster.
+    CURRENT_CTX=$(kubectl config current-context 2> /dev/null || true)
+    if [[ "$CURRENT_CTX" == kind-* ]] && command -v kind &> /dev/null; then
+        KIND_CLUSTER="${CURRENT_CTX#kind-}"
+        if [[ -n "$KIND_CLUSTER" ]] && kind get clusters 2> /dev/null | grep -Fxq "$KIND_CLUSTER"; then
+            log_info "Active Kind cluster '$KIND_CLUSTER' detected from current-context. Loading $EPP_IMAGE..."
             kind load docker-image "$EPP_IMAGE" --name "$KIND_CLUSTER"
         fi
+    elif [[ "$EPP_IMAGE" == *:latest || "$EPP_IMAGE" != */* ]]; then
+        log_warn "Non-Kind context with unpinned/local image '$EPP_IMAGE'; consider a versioned registry tag with --no-build."
     fi
 fi
 
 # 2. Sync OSCAR credentials Secret (stdin only, never CLI flags or logs)
-if [ -z "$OSCAR_AUTH_USER" ] && [ -z "$OSCAR_AUTH_PASSWORD" ] && [ -z "$OSCAR_AUTH_TOKEN" ]; then
+if [[ -z "$OSCAR_AUTH_USER" && -z "$OSCAR_AUTH_PASSWORD" && -z "$OSCAR_AUTH_TOKEN" ]]; then
     if kubectl -n oscar get deployment oscar &> /dev/null; then
         OSCAR_AUTH_USER=$(kubectl -n oscar get deployment oscar -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OSCAR_USERNAME")].value}' 2> /dev/null || true)
         OSCAR_AUTH_PASSWORD=$(kubectl -n oscar get deployment oscar -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OSCAR_PASSWORD")].value}' 2> /dev/null || true)
     fi
 fi
 
-if [ -n "$OSCAR_AUTH_USER" ] || [ -n "$OSCAR_AUTH_PASSWORD" ] || [ -n "$OSCAR_AUTH_TOKEN" ]; then
+export EPP_AUTH_SECRET_SHA256="none"
+if [[ -n "$OSCAR_AUTH_USER" || -n "$OSCAR_AUTH_PASSWORD" || -n "$OSCAR_AUTH_TOKEN" ]]; then
     log_step "2. Applying OSCAR auth Secret '$OSCAR_AUTH_SECRET_NAME' in namespace '$NAMESPACE'..."
-    {
-        printf 'apiVersion: v1\nkind: Secret\ntype: Opaque\nmetadata:\n'
-        printf '  name: %s\n  namespace: %s\n' "$OSCAR_AUTH_SECRET_NAME" "$NAMESPACE"
-        printf '  labels:\n    app.kubernetes.io/name: oscar-inferencemesh-epp\n    app.kubernetes.io/part-of: oscar-inferencemesh\n'
-        printf 'stringData:\n'
-        if [ -n "$OSCAR_AUTH_USER" ]; then
-            printf '  auth_user: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$OSCAR_AUTH_USER")"
-        fi
-        if [ -n "$OSCAR_AUTH_PASSWORD" ]; then
-            printf '  auth_password: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$OSCAR_AUTH_PASSWORD")"
-        fi
-        if [ -n "$OSCAR_AUTH_TOKEN" ]; then
-            printf '  auth_token: %s\n' "$(python3 -c 'import json,sys; print(json.dumps(sys.argv[1]))' "$OSCAR_AUTH_TOKEN")"
-        fi
-    } | kubectl apply -f -
+    EPP_AUTH_SECRET_SHA256=$(OSCAR_AUTH_USER="$OSCAR_AUTH_USER" OSCAR_AUTH_PASSWORD="$OSCAR_AUTH_PASSWORD" OSCAR_AUTH_TOKEN="$OSCAR_AUTH_TOKEN" python3 -c '
+import hashlib, os
+items = [
+    ("auth_user", os.environ.get("OSCAR_AUTH_USER", "")),
+    ("auth_password", os.environ.get("OSCAR_AUTH_PASSWORD", "")),
+    ("auth_token", os.environ.get("OSCAR_AUTH_TOKEN", "")),
+]
+h = hashlib.sha256()
+for k, v in sorted((k, v) for k, v in items if v):
+    h.update(k.encode()); h.update(b"\x00"); h.update(v.encode()); h.update(b"\x00")
+print(h.hexdigest())
+')
+    export EPP_AUTH_SECRET_SHA256
+    OSCAR_AUTH_SECRET_NAME="$OSCAR_AUTH_SECRET_NAME" \
+        NAMESPACE="$NAMESPACE" \
+        OSCAR_AUTH_USER="$OSCAR_AUTH_USER" \
+        OSCAR_AUTH_PASSWORD="$OSCAR_AUTH_PASSWORD" \
+        OSCAR_AUTH_TOKEN="$OSCAR_AUTH_TOKEN" \
+        python3 -c '
+import json, os
+lines = [
+    "apiVersion: v1",
+    "kind: Secret",
+    "type: Opaque",
+    "metadata:",
+    "  name: " + os.environ["OSCAR_AUTH_SECRET_NAME"],
+    "  namespace: " + os.environ["NAMESPACE"],
+    "  labels:",
+    "    app.kubernetes.io/name: oscar-inferencemesh-epp",
+    "    app.kubernetes.io/part-of: oscar-inferencemesh",
+    "stringData:",
+]
+for key, env_name in [("auth_user", "OSCAR_AUTH_USER"), ("auth_password", "OSCAR_AUTH_PASSWORD"), ("auth_token", "OSCAR_AUTH_TOKEN")]:
+    val = os.environ.get(env_name, "")
+    if val:
+        lines.append("  " + key + ": " + json.dumps(val))
+print("\n".join(lines))
+' | kubectl apply -f -
 fi
 
-# 3. Deploy EPP Deployment, Service, and RBAC
-log_step "3. Applying EPP Deployment & Service manifests..."
-if [ ! -f "$EPP_YAML" ]; then
+export EPP_FEDERATION_SECRET_SHA256="none"
+if [[ -n "$EPP_FEDERATED_CLUSTERS_FILE" ]]; then
+    EXISTING_FED_DATA=$(kubectl -n "$NAMESPACE" get secret "$FEDERATION_SECRET_NAME" -o jsonpath='{.data}' 2> /dev/null || true)
+    if [[ -n "$EXISTING_FED_DATA" && "$EXISTING_FED_DATA" != "{}" ]]; then
+        EPP_FEDERATION_SECRET_SHA256=$(printf '%s' "$EXISTING_FED_DATA" | python3 -c '
+import base64, hashlib, json, sys
+raw = json.load(sys.stdin)
+h = hashlib.sha256()
+for k in sorted(raw):
+    h.update(k.encode()); h.update(b"\x00"); h.update(base64.b64decode(raw[k])); h.update(b"\x00")
+print(h.hexdigest())
+')
+        export EPP_FEDERATION_SECRET_SHA256
+    fi
+fi
+
+# 3. Always apply EPP Deployment, Service, and RBAC (kubectl apply reconciles drift idempotently)
+log_step "3. Applying EPP Deployment, Service & RBAC manifests..."
+if [[ ! -f "$EPP_YAML" ]]; then
     log_err "Manifest file not found: $EPP_YAML"
     exit 1
 fi
 
 envsubst < "$EPP_YAML" | kubectl apply -f -
 
+# 4. Conditional PodDisruptionBudget (only when replicas >= 2 to avoid blocking drains)
+if (( EPP_REPLICAS >= 2 )); then
+    log_info "Applying PodDisruptionBudget '$EPP_PDB_NAME' (minAvailable: 1, replicas=$EPP_REPLICAS)..."
+    kubectl apply -f - <<EOF
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ${EPP_PDB_NAME}
+  namespace: ${NAMESPACE}
+  labels:
+    app.kubernetes.io/name: oscar-inferencemesh-epp
+    app.kubernetes.io/part-of: oscar-inferencemesh
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: oscar-inferencemesh-epp
+EOF
+else
+    kubectl delete poddisruptionbudget "$EPP_PDB_NAME" -n "$NAMESPACE" --ignore-not-found=true
+fi
+
+if [[ "$FORCE" == true ]]; then
+    log_info "Forcing EPP rollout restart (--force)..."
+    kubectl -n "$NAMESPACE" rollout restart deployment/oscar-inferencemesh-epp
+fi
+
 log_info "Waiting for EPP rollout..."
 kubectl -n "$NAMESPACE" rollout status deployment/oscar-inferencemesh-epp --timeout=120s
-log_info "EPP is successfully deployed and running in namespace '$NAMESPACE'."
+log_info "EPP is successfully deployed and running in namespace '$NAMESPACE' (replicas=$EPP_REPLICAS, http=$EPP_HTTP_PORT, grpc=$EPP_GRPC_PORT)."

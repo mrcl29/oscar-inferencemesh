@@ -139,6 +139,31 @@ func DefaultFileConfig() *FileConfig {
 	}
 }
 
+// LoadFileConfigIfExists reads the configuration file from disk without creating
+// directories or files when it does not exist. Returns (nil, nil) if missing.
+func LoadFileConfigIfExists(path string) (*FileConfig, error) {
+	if path == "" {
+		path = GetConfigFilePath()
+	}
+
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	} else if err != nil {
+		return nil, fmt.Errorf("failed to read config file at %s: %w", path, err)
+	}
+
+	var cfg FileConfig
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, fmt.Errorf("malformed configuration YAML at %s: %w", path, err)
+	}
+
+	if cfg.Clusters == nil {
+		cfg.Clusters = make(map[string]ClusterConfig)
+	}
+	return &cfg, nil
+}
+
 // LoadOrCreateFileConfig reads the configuration file from disk. If missing, it creates
 // the directory and file, attempting to pre-populate clusters from ~/.oscar-cli/config.yaml.
 func LoadOrCreateFileConfig(path string) (*FileConfig, error) {

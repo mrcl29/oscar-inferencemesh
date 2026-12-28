@@ -228,6 +228,9 @@ type AutoscalerVerificationState struct {
 	Lifecycle              *domain.WorkerLifecycleSnapshot `json:"lifecycle,omitempty"`
 	PendingColdStart       bool                            `json:"pending_cold_start,omitempty"`
 	ControllerRunning      bool                            `json:"controller_running,omitempty"`
+	LeaderElectionEnabled  bool                            `json:"leader_election_enabled,omitempty"`
+	IsLeader               bool                            `json:"is_leader"`
+	LeaderIdentity         string                          `json:"leader_identity,omitempty"`
 	ClusterDiscovery       []domain.ClusterDiscoveryStatus `json:"cluster_discovery,omitempty"`
 }
 
@@ -241,14 +244,17 @@ type AutoscalerOrchestrator struct {
 	coldStart   *ColdStartCoordinator
 	maxHistory  int
 
-	mu                sync.RWMutex
-	minReplicas       int
-	controllerRunning bool
-	lastError           string
-	lastLifecycle       *domain.WorkerLifecycleSnapshot
-	lastClusterStatuses []domain.ClusterDiscoveryStatus
-	totalEvaluations    int
-	history             []domain.ScalingDecision
+	mu                    sync.RWMutex
+	minReplicas           int
+	controllerRunning     bool
+	leaderElectionEnabled bool
+	isLeader              bool
+	leaderIdentity        string
+	lastError             string
+	lastLifecycle         *domain.WorkerLifecycleSnapshot
+	lastClusterStatuses   []domain.ClusterDiscoveryStatus
+	totalEvaluations      int
+	history               []domain.ScalingDecision
 }
 
 // NewAutoscalerOrchestrator wires the AutoscalerOrchestrator with its ports.
@@ -267,9 +273,19 @@ func NewAutoscalerOrchestrator(
 		oscarClient: oscarClient,
 		coldStart:   NewColdStartCoordinator(defaultColdStartCooldown, defaultColdStartMaxRetries),
 		minReplicas: 1,
+		isLeader:    true,
 		maxHistory:  50,
 		history:     make([]domain.ScalingDecision, 0, 50),
 	}
+}
+
+// SetLeadershipState records the current leader election status for /verify diagnostics.
+func (o *AutoscalerOrchestrator) SetLeadershipState(enabled, isLeader bool, identity string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.leaderElectionEnabled = enabled
+	o.isLeader = isLeader
+	o.leaderIdentity = identity
 }
 
 // SetMinReplicas sets the target minimum replicas used when triggering cold-start provisioning.
@@ -514,6 +530,9 @@ func (o *AutoscalerOrchestrator) GetVerificationState(ctx context.Context) Autos
 		Lifecycle:              lc,
 		PendingColdStart:       o.coldStart.IsPending(),
 		ControllerRunning:      o.controllerRunning,
+		LeaderElectionEnabled:  o.leaderElectionEnabled,
+		IsLeader:               o.isLeader,
+		LeaderIdentity:         o.leaderIdentity,
 		ClusterDiscovery:       clusters,
 	}
 }

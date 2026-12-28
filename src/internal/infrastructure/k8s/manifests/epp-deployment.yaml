@@ -19,6 +19,13 @@ rules:
   - apiGroups: [""]
     resources: ["pods", "services", "endpoints"]
     verbs: ["get", "list", "watch"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["oscar-inferencemesh-epp-leader"]
+    verbs: ["get", "update"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -51,12 +58,12 @@ spec:
     app.kubernetes.io/name: oscar-inferencemesh-epp
   ports:
     - name: grpc-extproc
-      port: 9002
-      targetPort: 9002
+      port: ${EPP_GRPC_PORT}
+      targetPort: ${EPP_GRPC_PORT}
       protocol: TCP
     - name: http-verify
-      port: 9091
-      targetPort: 9091
+      port: ${EPP_HTTP_PORT}
+      targetPort: ${EPP_HTTP_PORT}
       protocol: TCP
 ---
 apiVersion: apps/v1
@@ -68,37 +75,68 @@ metadata:
     app.kubernetes.io/name: oscar-inferencemesh-epp
     app.kubernetes.io/part-of: oscar-inferencemesh
 spec:
-  replicas: 1
+  replicas: ${EPP_REPLICAS}
   selector:
     matchLabels:
       app.kubernetes.io/name: oscar-inferencemesh-epp
   template:
     metadata:
+      annotations:
+        oscar-inferencemesh.io/auth-secret-sha256: "${EPP_AUTH_SECRET_SHA256}"
+        oscar-inferencemesh.io/federation-secret-sha256: "${EPP_FEDERATION_SECRET_SHA256}"
       labels:
         app.kubernetes.io/name: oscar-inferencemesh-epp
         app.kubernetes.io/part-of: oscar-inferencemesh
     spec:
       serviceAccountName: oscar-inferencemesh-epp
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: oscar-inferencemesh-epp
       containers:
         - name: epp
           image: ${EPP_IMAGE}
           imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
           ports:
             - name: grpc-extproc
-              containerPort: 9002
+              containerPort: ${EPP_GRPC_PORT}
               protocol: TCP
             - name: http-verify
-              containerPort: 9091
+              containerPort: ${EPP_HTTP_PORT}
               protocol: TCP
           env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
             - name: EPP_MODEL_NAME
               value: "${MODEL_NAME}"
             - name: EPP_NAMESPACE
               value: "${NAMESPACE}"
             - name: EPP_HTTP_PORT
-              value: "9091"
+              value: "${EPP_HTTP_PORT}"
             - name: EPP_GRPC_PORT
-              value: "9002"
+              value: "${EPP_GRPC_PORT}"
+            - name: EPP_LEADER_ELECTION
+              value: "${EPP_LEADER_ELECTION}"
+            - name: EPP_FEDERATED_CLUSTERS_FILE
+              value: "${EPP_FEDERATED_CLUSTERS_FILE}"
             - name: EPP_ROUTING_MODE
               value: "${EPP_ROUTING_MODE}"
             - name: EPP_WEIGHT_KV
@@ -157,6 +195,10 @@ spec:
                   name: oscar-inferencemesh-epp-oscar-auth
                   key: auth_token
                   optional: true
+          volumeMounts:
+            - name: federation-config
+              mountPath: /etc/oscar-im/federation
+              readOnly: true
           resources:
             requests:
               cpu: 50m
@@ -166,13 +208,19 @@ spec:
               memory: 256Mi
           livenessProbe:
             httpGet:
-              path: /healthz
+              path: /livez
               port: http-verify
             initialDelaySeconds: 2
             periodSeconds: 10
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http-verify
             initialDelaySeconds: 2
             periodSeconds: 5
+      volumes:
+        - name: federation-config
+          secret:
+            secretName: oscar-inferencemesh-epp-federation
+            optional: true
+            defaultMode: 0440

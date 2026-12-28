@@ -75,14 +75,17 @@ go build -C src -o bin/oscar-im ./cmd/oscar-im
 
 ### 3. Initialize the Mesh
 
-`oscar-im init` provisions Envoy Gateway and Envoy AI Gateway via Helm in Kubernetes and always deploys the EPP as a Kubernetes Pod & Service (`oscar-inferencemesh-epp`):
+`oscar-im init` provisions Envoy Gateway and Envoy AI Gateway via Helm in Kubernetes and always deploys the EPP as a hardened, non-root, read-only Kubernetes Pod & Service (`oscar-inferencemesh-epp`) with `/livez` and `/readyz` probes and automatic drift/Secret checksum reconciliation:
 
 ```bash
-# Standard initialization (builds the EPP image locally with Docker and deploys to Kubernetes)
+# Standard initialization (builds the EPP image locally with Docker; loads into Kind only when kubectl current-context is kind-<cluster>)
 ./src/bin/oscar-im init
 
-# Without local Docker (deploy using a prebuilt image from a registry or already loaded in the cluster)
-./src/bin/oscar-im init --no-build --epp-image <registry>/oscar-inferencemesh-epp:latest
+# Production initialization without local Docker (use a pinned versioned registry image)
+./src/bin/oscar-im init --no-build --epp-image <registry>/oscar-inferencemesh-epp:v0.2.0
+
+# High-availability deployment (2 replicas + conditional PodDisruptionBudget + Lease leader election)
+./src/bin/oscar-im init --replicas 2 --no-build --epp-image <registry>/oscar-inferencemesh-epp:v0.2.0
 ```
 
 ### 4. Verify Inference
