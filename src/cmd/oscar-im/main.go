@@ -199,7 +199,19 @@ func printStatusReport(r k8s.MeshStatusReport) {
 		}
 		fmt.Printf("  - OSCAR Control:     Connected (cluster=%s, endpoint=%s, services=%d [%s])\n",
 			r.Oscar.ClusterID, r.Oscar.Endpoint, len(r.Oscar.RegisteredServices), svcs)
-		fmt.Printf("  - Target in OSCAR:   %v\n", r.Oscar.TargetRegistered)
+		if r.Oscar.TargetSummary != nil && r.Oscar.TargetSummary.ScaleBoundsConfigured {
+			s := r.Oscar.TargetSummary
+			activePart := ""
+			if s.CurrentMinScale != s.MinReplicas {
+				activePart = fmt.Sprintf(", active_min_scale=%d", s.CurrentMinScale)
+			}
+			fmt.Printf("  - Target in OSCAR:   true (min_scale=%d, max_scale=%d, source=%s%s)\n",
+				s.MinReplicas, s.MaxReplicas, s.ScaleSource, activePart)
+		} else if r.Oscar.TargetSummary != nil {
+			fmt.Printf("  - Target in OSCAR:   true (scale bounds not configured in OSCAR)\n")
+		} else {
+			fmt.Printf("  - Target in OSCAR:   %v\n", r.Oscar.TargetRegistered)
+		}
 	} else {
 		fmt.Printf("  - OSCAR Control:     Disconnected (%s: %s)\n", r.Oscar.AdapterMode, r.Oscar.Error)
 	}
@@ -298,6 +310,10 @@ func printStatusReport(r k8s.MeshStatusReport) {
 			v.Picker.TotalRequestsProcessed, v.Picker.RecentDecisionsBuffered)
 		fmt.Printf("  - EPP->OSCAR State:  connected=%v (mode=%s)\n",
 			v.Autoscaler.OscarCluster.Connected, v.Autoscaler.OscarCluster.AdapterMode)
+		if v.Autoscaler.OscarScaleBounds != nil && v.Autoscaler.OscarScaleBounds.Configured {
+			fmt.Printf("  - OSCAR ScaleBounds: min=%d, max=%d\n",
+				v.Autoscaler.OscarScaleBounds.MinReplicas, v.Autoscaler.OscarScaleBounds.MaxReplicas)
+		}
 		fmt.Printf("  - Autoscaler Obs:    %s\n", v.Autoscaler.LastScalingDecision.Reason)
 	} else {
 		fmt.Printf("  - /verify State:     Unreachable (%s)\n", r.EPP.VerifyError)
@@ -471,7 +487,12 @@ func handleInit(args []string, isRestart bool) {
 		logInfo(fmt.Sprintf("Connected to OSCAR cluster '%s' at %s", opts.oscarCluster, opts.oscarEndpoint))
 		svcSummary, _ := oscarClient.GetService(oscarCtx, opts.modelName)
 		if svcSummary != nil {
-			logInfo(fmt.Sprintf("Found registered service '%s' in OSCAR.", opts.modelName))
+			if svcSummary.ScaleBoundsConfigured {
+				logInfo(fmt.Sprintf("Found registered service '%s' in OSCAR (min_scale=%d, max_scale=%d, source=%s).",
+					opts.modelName, svcSummary.MinReplicas, svcSummary.MaxReplicas, svcSummary.ScaleSource))
+			} else {
+				logInfo(fmt.Sprintf("Found registered service '%s' in OSCAR (scale bounds not configured in OSCAR).", opts.modelName))
+			}
 		} else {
 			logWarn(fmt.Sprintf("Service '%s' is not yet registered in OSCAR (can be registered later).", opts.modelName))
 		}
@@ -544,8 +565,6 @@ func handleInit(args []string, isRestart bool) {
 	scaleUpCooldownSec := strconv.Itoa(int(effectiveSettings.ScaleUpCooldown.Seconds()))
 	scaleDownCooldownSec := strconv.Itoa(int(effectiveSettings.ScaleDownCooldown.Seconds()))
 	reconcileIntervalSec := strconv.Itoa(int(effectiveSettings.ReconcileInterval.Seconds()))
-	minReplicas := strconv.Itoa(effectiveSettings.MinReplicas)
-	maxReplicas := strconv.Itoa(effectiveSettings.MaxReplicas)
 	oscarVerifySSL := strconv.FormatBool(effectiveSettings.OscarVerifySSL)
 	inClusterOscarEndpoint := config.NormalizeInClusterOscarEndpoint(opts.oscarEndpoint)
 
@@ -608,8 +627,6 @@ func handleInit(args []string, isRestart bool) {
 		ScaleUpCooldownSec:   scaleUpCooldownSec,
 		ScaleDownCooldownSec: scaleDownCooldownSec,
 		ReconcileIntervalSec: reconcileIntervalSec,
-		MinReplicas:          minReplicas,
-		MaxReplicas:          maxReplicas,
 		WorkerWaitTimeout:    strconv.Itoa(opts.workerWaitTimeout),
 		Force:                opts.force,
 	}
@@ -628,13 +645,74 @@ func handleInit(args []string, isRestart bool) {
 	})
 	logInfo("EndpointPicker gRPC will be bound per model via InferencePool endpointPickerRef (TLS on port " + strconv.Itoa(opts.grpcPort) + ").")
 
+	gwEndpoint, gwEpErr := deployer.ResolveGatewayEndpoint(deployCtx, k8s.GatewayDataPlaneOptions{
+		GatewayName:      opts.gatewayName,
+		GatewayNamespace: opts.namespace,
+		GatewayPort:      opts.gatewayPort,
+	})
+
 	logStep("Initialization Completed Successfully")
 	fmt.Println("Summary:")
 	fmt.Printf("  ✓ Envoy AI Gateway (%s/%s:%d) is ready\n", opts.namespace, opts.gatewayName, opts.gatewayPort)
+	for _, line := range formatGatewayEndpointSummaryLines(gwEndpoint, gwEpErr) {
+		fmt.Println(line)
+	}
 	fmt.Printf("  ✓ InferencePool EndpointPicker gRPC TLS on port %d is ready\n", opts.grpcPort)
 	fmt.Printf("  ✓ EPP is deployed as a Kubernetes Pod & Service in namespace '%s'\n", opts.namespace)
 	fmt.Printf("  → Next: deploy a model in OSCAR and connect its route manually:\n")
 	fmt.Printf("      oscar-im model add %s --namespace %s\n\n", opts.modelName, opts.namespace)
+}
+
+func formatGatewayEndpointSummaryLines(ep *k8s.GatewayEndpointInfo, resolveErr error) []string {
+	if resolveErr != nil {
+		return []string{fmt.Sprintf("  ! Gateway Endpoint:  could not be resolved automatically (%v)", resolveErr)}
+	}
+	if ep == nil {
+		return nil
+	}
+	var lines []string
+	if ep.URL != "" {
+		var details string
+		switch ep.ServiceType {
+		case "NodePort":
+			details = fmt.Sprintf("Service: %s/%s, NodePort %d->%d", ep.ServiceNamespace, ep.ServiceName, ep.Port, ep.NodePort)
+			if ep.KindHostMapped {
+				details += ", Kind host mapping"
+			}
+		case "LoadBalancer":
+			details = fmt.Sprintf("Service: %s/%s, LoadBalancer", ep.ServiceNamespace, ep.ServiceName)
+		default:
+			details = fmt.Sprintf("Service: %s/%s, %s — in-cluster only", ep.ServiceNamespace, ep.ServiceName, ep.ServiceType)
+		}
+		lines = append(lines,
+			fmt.Sprintf("  ✓ Gateway Endpoint:  %s  (%s)", ep.URL, details),
+			fmt.Sprintf("  → Inference URL:     %s", ep.InferenceURL),
+		)
+		if ((ep.ReachabilityTested && !ep.Reachable) || ep.ServiceType == "ClusterIP") && ep.PortForwardHint != "" {
+			lines = append(lines,
+				"  ! Direct access from this host may require port-forwarding:",
+				fmt.Sprintf("      %s", ep.PortForwardHint),
+			)
+		}
+		return lines
+	}
+	lines = append(lines,
+		fmt.Sprintf("  ! Gateway Endpoint:  pending external address (Service: %s/%s, %s)", ep.ServiceNamespace, ep.ServiceName, ep.ServiceType),
+	)
+	if ep.PortForwardHint != "" {
+		lines = append(lines, fmt.Sprintf("      %s", ep.PortForwardHint))
+	}
+	return lines
+}
+
+func resolveModelTestInferenceURL(ep *k8s.GatewayEndpointInfo, fallbackPort int) string {
+	if ep != nil && ep.InferenceURL != "" {
+		return ep.InferenceURL
+	}
+	if fallbackPort <= 0 {
+		fallbackPort = 8080
+	}
+	return fmt.Sprintf("http://localhost:%d/v1/chat/completions", fallbackPort)
 }
 
 func persistInitDefaults(fileCfg *config.FileConfig, workerWaitSec, httpPort, grpcPort int) error {
@@ -1088,7 +1166,12 @@ func handleModelConnect(args []string) {
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
 	if info := oscarClient.GetClusterInfo(ctx); info.Connected {
 		if svc, _ := oscarClient.GetService(ctx, opts.ModelName); svc != nil {
-			logInfo(fmt.Sprintf("OSCAR service '%s' verified in cluster '%s'.", opts.ModelName, oscarCluster))
+			if svc.ScaleBoundsConfigured {
+				logInfo(fmt.Sprintf("OSCAR service '%s' verified in cluster '%s' (min_scale=%d, max_scale=%d).",
+					opts.ModelName, oscarCluster, svc.MinReplicas, svc.MaxReplicas))
+			} else {
+				logInfo(fmt.Sprintf("OSCAR service '%s' verified in cluster '%s'.", opts.ModelName, oscarCluster))
+			}
 		} else {
 			logWarn(fmt.Sprintf("Service '%s' not found in OSCAR cluster '%s'; continuing with Kubernetes route.", opts.ModelName, oscarCluster))
 		}
@@ -1112,8 +1195,18 @@ func handleModelConnect(args []string) {
 		ExtensionPolicyName: "envoy-ai-gateway-epp-ext-proc",
 	})
 
+	gwEndpoint, _ := deployer.ResolveGatewayEndpoint(ctx, k8s.GatewayDataPlaneOptions{
+		GatewayName:      opts.GatewayName,
+		GatewayNamespace: opts.GatewayNamespace,
+	})
+	testURL := resolveModelTestInferenceURL(gwEndpoint, 8080)
+
 	logInfo(fmt.Sprintf("Model '%s' connected to Envoy Gateway.", opts.ModelName))
-	fmt.Printf("  Test with:\n    curl -i -X POST http://localhost:8080/v1/chat/completions -H 'Content-Type: application/json' -H 'x-ai-eg-model: %s' -d '{\"model\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"Hola\"}],\"max_tokens\":30}'\n\n", opts.ModelName, opts.ModelName)
+	fmt.Printf("  Test with:\n    curl -i -X POST %s -H 'Content-Type: application/json' -H 'x-ai-eg-model: %s' -d '{\"model\":\"%s\",\"messages\":[{\"role\":\"user\",\"content\":\"Hola\"}],\"max_tokens\":30}'\n", testURL, opts.ModelName, opts.ModelName)
+	if gwEndpoint != nil && ((gwEndpoint.ReachabilityTested && !gwEndpoint.Reachable) || gwEndpoint.ServiceType == "ClusterIP") && gwEndpoint.PortForwardHint != "" {
+		fmt.Printf("  (Direct access from this host may require: %s)\n", gwEndpoint.PortForwardHint)
+	}
+	fmt.Println()
 }
 
 func handleModelDisconnect(args []string) {

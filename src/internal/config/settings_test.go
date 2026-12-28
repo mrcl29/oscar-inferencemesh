@@ -1,6 +1,7 @@
 package config_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"math"
 	"os"
@@ -38,8 +39,6 @@ func validBaseSettings() config.Settings {
 		ScaleUpCooldown:             30 * time.Second,
 		ScaleDownCooldown:           120 * time.Second,
 		ReconcileInterval:           10 * time.Second,
-		MinReplicas:                 1,
-		MaxReplicas:                 4,
 	}
 }
 
@@ -55,10 +54,8 @@ func TestSettingsValidate(t *testing.T) {
 			mutate: func(s *config.Settings) {},
 		},
 		{
-			name: "valid_scale_to_zero_min_replicas",
+			name: "valid_zero_wait_timeout_and_edge_thresholds",
 			mutate: func(s *config.Settings) {
-				s.MinReplicas = 0
-				s.MaxReplicas = 0
 				s.WorkerWaitTimeout = 0
 				s.KVCacheUpscaleThreshold = 1.0
 				s.WaitingQueueUpscaleThresh = 0
@@ -202,23 +199,6 @@ func TestSettingsValidate(t *testing.T) {
 			errContains: "waiting_queue_upscale_threshold",
 		},
 		{
-			name: "negative_min_replicas",
-			mutate: func(s *config.Settings) {
-				s.MinReplicas = -1
-			},
-			wantErr:     true,
-			errContains: "min_replicas",
-		},
-		{
-			name: "min_replicas_exceeds_max_replicas",
-			mutate: func(s *config.Settings) {
-				s.MinReplicas = 5
-				s.MaxReplicas = 4
-			},
-			wantErr:     true,
-			errContains: "max_replicas",
-		},
-		{
 			name: "custom_composite_weights_with_zero_component",
 			mutate: func(s *config.Settings) {
 				s.CompositeWeightKV = 2.0
@@ -334,27 +314,20 @@ func TestSettingsValidate(t *testing.T) {
 }
 
 func TestFromEnv_ValidationAndFileOverlay(t *testing.T) {
-	t.Run("preserves_zero_min_replicas_from_file_and_env_overrides", func(t *testing.T) {
+	t.Run("ignores_legacy_replica_bounds_in_file_and_applies_env_overrides", func(t *testing.T) {
 		path := filepath.Join(t.TempDir(), "config.yaml")
-		cfg := config.DefaultFileConfig()
-		zero := 0
-		cfg.Defaults.MinReplicas = &zero
-		cfg.Defaults.RoutingMode = "least_kv_cache"
-		if err := config.SaveFileConfig(path, cfg); err != nil {
+		legacyYAML := "current_cluster: local\nclusters:\n  local:\n    endpoint: https://localhost.direct\ndefaults:\n  model: qwen2-5-05b-instruct\n  namespace: oscar-svc\n  http_port: 9091\n  grpc_port: 9002\n  worker_wait_timeout_sec: 30\n  routing_mode: least_kv_cache\n  min_replicas: 0\n  max_replicas: 8\n"
+		if err := os.WriteFile(path, []byte(legacyYAML), 0o600); err != nil {
 			t.Fatal(err)
 		}
 
 		t.Setenv("OSCAR_IM_CONFIG", path)
 		t.Setenv("EPP_ROUTING_MODE", "least_queue_depth")
 		t.Setenv("EPP_KV_CACHE_THRESHOLD", "0.75")
-		t.Setenv("EPP_MAX_REPLICAS", "6")
 
 		got := config.FromEnv()
 		if err := got.Validate(); err != nil {
-			t.Fatalf("expected valid settings, got: %v", err)
-		}
-		if got.MinReplicas != 0 {
-			t.Fatalf("MinReplicas = %d, want 0", got.MinReplicas)
+			t.Fatalf("expected valid settings with legacy YAML keys, got: %v", err)
 		}
 		if got.RoutingMode != "least_queue_depth" {
 			t.Fatalf("RoutingMode = %q, want least_queue_depth", got.RoutingMode)
@@ -362,8 +335,17 @@ func TestFromEnv_ValidationAndFileOverlay(t *testing.T) {
 		if got.KVCacheUpscaleThreshold != 0.75 {
 			t.Fatalf("KVCacheUpscaleThreshold = %v, want 0.75", got.KVCacheUpscaleThreshold)
 		}
-		if got.MaxReplicas != 6 {
-			t.Fatalf("MaxReplicas = %d, want 6", got.MaxReplicas)
+	})
+
+	t.Run("rejects_setting_min_or_max_replicas_via_cli_config", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		t.Setenv("OSCAR_IM_CONFIG", path)
+		for _, key := range []string{"min_replicas", "max_replicas"} {
+			var out bytes.Buffer
+			err := config.RunConfigCommand([]string{"set", key, "2"}, strings.NewReader(""), &out)
+			if err == nil || !strings.Contains(err.Error(), "OSCAR") {
+				t.Fatalf("expected config set %s to reject with OSCAR source-of-truth error, got %v", key, err)
+			}
 		}
 	})
 

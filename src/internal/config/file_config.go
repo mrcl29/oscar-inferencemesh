@@ -48,8 +48,6 @@ type DefaultsConfig struct {
 	ScaleUpCooldownSec          *int     `yaml:"scale_up_cooldown_sec,omitempty" json:"scale_up_cooldown_sec,omitempty"`
 	ScaleDownCooldownSec        *int     `yaml:"scale_down_cooldown_sec,omitempty" json:"scale_down_cooldown_sec,omitempty"`
 	ReconcileIntervalSec        *int     `yaml:"reconcile_interval_sec,omitempty" json:"reconcile_interval_sec,omitempty"`
-	MinReplicas                 *int     `yaml:"min_replicas,omitempty" json:"min_replicas,omitempty"`
-	MaxReplicas                 *int     `yaml:"max_replicas,omitempty" json:"max_replicas,omitempty"`
 	FederatedClusters           []string `yaml:"federated_clusters,omitempty" json:"federated_clusters,omitempty"`
 }
 
@@ -133,8 +131,6 @@ func DefaultFileConfig() *FileConfig {
 			ScaleUpCooldownSec:          intPtr(30),
 			ScaleDownCooldownSec:        intPtr(120),
 			ReconcileIntervalSec:        intPtr(10),
-			MinReplicas:                 intPtr(1),
-			MaxReplicas:                 intPtr(4),
 		},
 	}
 }

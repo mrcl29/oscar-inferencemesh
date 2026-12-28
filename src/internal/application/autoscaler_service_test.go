@@ -15,6 +15,8 @@ import (
 
 type recordingOscar struct {
 	mu       sync.Mutex
+	service  *domain.OscarServiceSummary
+	getErr   error
 	applyErr error
 	applied  []domain.ScalingDecision
 }
@@ -24,7 +26,30 @@ func (r *recordingOscar) GetClusterInfo(context.Context) domain.OscarClusterStat
 }
 
 func (r *recordingOscar) GetService(_ context.Context, name string) (*domain.OscarServiceSummary, error) {
-	return &domain.OscarServiceSummary{Name: name, ClusterID: "local"}, nil
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.getErr != nil {
+		return nil, r.getErr
+	}
+	if r.service != nil {
+		copySvc := *r.service
+		return &copySvc, nil
+	}
+	return &domain.OscarServiceSummary{
+		Name:                  name,
+		ClusterID:             "local",
+		MinReplicas:           1,
+		MaxReplicas:           3,
+		ScaleBoundsConfigured: true,
+		ScaleSource:           "model_serving.llm_inference",
+	}, nil
+}
+
+func (r *recordingOscar) setService(svc *domain.OscarServiceSummary, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.service = svc
+	r.getErr = err
 }
 
 func (r *recordingOscar) ApplyScalingDecision(_ context.Context, d domain.ScalingDecision) error {
@@ -55,12 +80,11 @@ func TestActiveAutoscalerPolicy_ScaleUpDownBoundsAndCooldown(t *testing.T) {
 		KVCacheDownscaleThreshold:   0.30,
 		WaitingQueueUpscaleThresh:   5,
 		WaitingQueueDownscaleThresh: 0,
-		MinReplicas:                 0,
-		MaxReplicas:                 3,
 		ScaleUpCooldown:             30 * time.Second,
 		ScaleDownCooldown:           60 * time.Second,
 		MetricsMaxAge:               10 * time.Second,
 	})
+	bounds := domain.ScaleBounds{MinReplicas: 0, MaxReplicas: 3, Configured: true}
 	now := time.Now().UTC()
 	ep1 := domain.WorkerEndpoint{Name: "w1", Address: "10.0.0.1", Port: 8000, Ready: true}
 	ep2 := domain.WorkerEndpoint{Name: "w2", Address: "10.0.0.2", Port: 8000, Ready: true}
@@ -68,7 +92,7 @@ func TestActiveAutoscalerPolicy_ScaleUpDownBoundsAndCooldown(t *testing.T) {
 	// 1. Scale up on high KV saturation.
 	d := policy.Evaluate("m", []domain.WorkerEndpoint{ep1}, map[string]domain.EndpointMetrics{
 		"w1": {EndpointName: "w1", KVCacheUsagePerc: 0.92, WaitingRequests: 0, Reachable: true, ScrapedAt: now},
-	})
+	}, bounds)
 	if d.Action != domain.ScalingActionScaleUp || d.DesiredReplicas != 2 {
 		t.Fatalf("expected scale_up 1->2, got %+v", d)
 	}
@@ -77,7 +101,7 @@ func TestActiveAutoscalerPolicy_ScaleUpDownBoundsAndCooldown(t *testing.T) {
 	policy.RecordApplied(domain.ScalingActionScaleUp, now)
 	d = policy.Evaluate("m", []domain.WorkerEndpoint{ep1}, map[string]domain.EndpointMetrics{
 		"w1": {EndpointName: "w1", KVCacheUsagePerc: 0.95, WaitingRequests: 8, Reachable: true, ScrapedAt: now},
-	})
+	}, bounds)
 	if d.Action != domain.ScalingActionNoOp || !strings.Contains(d.Reason, "cooldown") {
 		t.Fatalf("expected cooldown-suppressed no_op, got %+v", d)
 	}
@@ -85,7 +109,7 @@ func TestActiveAutoscalerPolicy_ScaleUpDownBoundsAndCooldown(t *testing.T) {
 	// 3. Stale/missing telemetry blocks scale-down.
 	d = policy.Evaluate("m", []domain.WorkerEndpoint{ep1, ep2}, map[string]domain.EndpointMetrics{
 		"w1": {EndpointName: "w1", KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: now.Add(-30 * time.Second)},
-	})
+	}, bounds)
 	if d.Action != domain.ScalingActionNoOp || !strings.Contains(d.Reason, "stale") {
 		t.Fatalf("expected stale telemetry scale_down block, got %+v", d)
 	}
@@ -94,9 +118,137 @@ func TestActiveAutoscalerPolicy_ScaleUpDownBoundsAndCooldown(t *testing.T) {
 	policy.RecordApplied(domain.ScalingActionScaleUp, now.Add(-2*time.Minute))
 	d = policy.Evaluate("m", []domain.WorkerEndpoint{ep1}, map[string]domain.EndpointMetrics{
 		"w1": {EndpointName: "w1", KVCacheUsagePerc: 0.05, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: now},
-	})
+	}, bounds)
 	if d.Action != domain.ScalingActionScaleDown || d.DesiredReplicas != 0 {
 		t.Fatalf("expected scale_down 1->0, got %+v", d)
+	}
+
+	// 5. Ceiling guard scales down immediately when OSCAR max_scale is lowered below current replicas.
+	lowered := domain.ScaleBounds{MinReplicas: 0, MaxReplicas: 1, Configured: true}
+	d = policy.Evaluate("m", []domain.WorkerEndpoint{ep1, ep2}, map[string]domain.EndpointMetrics{}, lowered)
+	if d.Action != domain.ScalingActionScaleDown || d.DesiredReplicas != 1 || !strings.Contains(d.Reason, "above max_replicas") {
+		t.Fatalf("expected ceiling guard scale_down 2->1, got %+v", d)
+	}
+}
+
+func TestAutoscalerOrchestrator_HotReloadsOscarBoundsAndPausesWhenUnavailable(t *testing.T) {
+	osc := &recordingOscar{}
+	ep1 := domain.WorkerEndpoint{Name: "w1", Address: "10.0.0.1", Port: 8000, Ready: true}
+	ep2 := domain.WorkerEndpoint{Name: "w2", Address: "10.0.0.2", Port: 8000, Ready: true}
+	disc := &stubDiscovery{endpoints: []domain.WorkerEndpoint{ep1, ep2}}
+	orch := application.NewAutoscalerOrchestrator(
+		"m",
+		disc,
+		&stubMetrics{},
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   0.80,
+			KVCacheDownscaleThreshold: 0.30,
+		}),
+		osc,
+	)
+
+	// 1. Hot floor raise: min_scale raised to 3 scales 2->3.
+	osc.setService(&domain.OscarServiceSummary{
+		Name: "m", ClusterID: "local", MinReplicas: 3, MaxReplicas: 5, ScaleBoundsConfigured: true,
+	}, nil)
+	dec := orch.ReconcileOnce(context.Background())
+	if dec.Action != domain.ScalingActionScaleUp || dec.DesiredReplicas != 3 || !dec.Applied {
+		t.Fatalf("expected hot floor scale_up 2->3, got %+v", dec)
+	}
+
+	// 2. Hot ceiling drop: max_scale lowered to 1 scales 2->1.
+	osc.setService(&domain.OscarServiceSummary{
+		Name: "m", ClusterID: "local", MinReplicas: 0, MaxReplicas: 1, ScaleBoundsConfigured: true,
+	}, nil)
+	dec = orch.ReconcileOnce(context.Background())
+	if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 1 || !dec.Applied {
+		t.Fatalf("expected hot ceiling scale_down 2->1, got %+v", dec)
+	}
+
+	// 3. OSCAR GetService error pauses scaling.
+	callsBefore := osc.calls()
+	osc.setService(nil, errors.New("oscar unreachable"))
+	dec = orch.ReconcileOnce(context.Background())
+	if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "oscar_bounds_error") || osc.calls() != callsBefore {
+		t.Fatalf("expected paused oscar_bounds_error with no PUT, got %+v", dec)
+	}
+
+	// 4. Service missing in OSCAR pauses scaling.
+	osc.setService(nil, nil)
+	orchMissing := application.NewAutoscalerOrchestrator(
+		"m",
+		disc,
+		&stubMetrics{},
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}),
+		&missingServiceOscar{},
+	)
+	dec = orchMissing.ReconcileOnce(context.Background())
+	if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "oscar_service_not_found") {
+		t.Fatalf("expected paused oscar_service_not_found, got %+v", dec)
+	}
+
+	// 5. Missing scale bounds pauses scaling.
+	osc.setService(&domain.OscarServiceSummary{
+		Name: "m", ClusterID: "local", ScaleBoundsConfigured: false,
+	}, nil)
+	dec = orch.ReconcileOnce(context.Background())
+	if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "oscar_scale_bounds_missing") || osc.calls() != callsBefore {
+		t.Fatalf("expected paused oscar_scale_bounds_missing with no PUT, got %+v", dec)
+	}
+}
+
+type missingServiceOscar struct{}
+
+func (missingServiceOscar) GetClusterInfo(context.Context) domain.OscarClusterStatus {
+	return domain.OscarClusterStatus{Connected: true, ClusterID: "local", AdapterMode: "oscar-rest"}
+}
+
+func (missingServiceOscar) GetService(context.Context, string) (*domain.OscarServiceSummary, error) {
+	return nil, nil
+}
+
+func (missingServiceOscar) ApplyScalingDecision(context.Context, domain.ScalingDecision) error {
+	return nil
+}
+
+func TestAutoscalerOrchestrator_RequestColdStartUsesLiveOscarBounds(t *testing.T) {
+	osc := &recordingOscar{
+		service: &domain.OscarServiceSummary{
+			Name: "m", ClusterID: "local", MinReplicas: 0, MaxReplicas: 4, ScaleBoundsConfigured: true,
+		},
+	}
+	orch := application.NewAutoscalerOrchestrator(
+		"m",
+		&stubDiscovery{},
+		&stubMetrics{},
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}),
+		osc,
+	)
+	if err := orch.RequestColdStart(context.Background(), "m"); err != nil {
+		t.Fatalf("expected cold-start to succeed with [0,4], got %v", err)
+	}
+	if osc.calls() != 1 || osc.applied[0].DesiredReplicas != 1 {
+		t.Fatalf("expected 1 cold-start PUT with DesiredReplicas=1, got %+v", osc.applied)
+	}
+
+	// max_scale=0 must refuse cold-start without issuing a PUT.
+	oscZero := &recordingOscar{
+		service: &domain.OscarServiceSummary{
+			Name: "m", ClusterID: "local", MinReplicas: 0, MaxReplicas: 0, ScaleBoundsConfigured: true,
+		},
+	}
+	orchZero := application.NewAutoscalerOrchestrator(
+		"m",
+		&stubDiscovery{},
+		&stubMetrics{},
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}),
+		oscZero,
+	)
+	if err := orchZero.RequestColdStart(context.Background(), "m"); err == nil || !strings.Contains(err.Error(), "max_scale is 0") {
+		t.Fatalf("expected cold-start rejected when max_scale=0, got %v", err)
+	}
+	if oscZero.calls() != 0 {
+		t.Fatalf("expected 0 PUTs when max_scale=0, got %d", oscZero.calls())
 	}
 }
 
@@ -106,7 +258,7 @@ func TestAutoscalerOrchestrator_SurfacesDiscoveryAndApplyErrors(t *testing.T) {
 		"m",
 		&stubDiscovery{err: errors.New("k8s api 403")},
 		&stubMetrics{},
-		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{MinReplicas: 1, MaxReplicas: 3}),
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}),
 		osc,
 	)
 	dec := orch.ReconcileOnce(context.Background())
@@ -123,7 +275,7 @@ func TestAutoscalerOrchestrator_SurfacesDiscoveryAndApplyErrors(t *testing.T) {
 		"m",
 		&stubDiscovery{},
 		&stubMetrics{},
-		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{MinReplicas: 1, MaxReplicas: 3}),
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}),
 		oscFail,
 	)
 	dec2 := orch2.ReconcileOnce(context.Background())
@@ -145,7 +297,7 @@ func TestAutoscalerOrchestrator_SuppressesScaleUpWhileProvisioning(t *testing.T)
 		"m",
 		disc,
 		&stubMetrics{},
-		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{MinReplicas: 1, MaxReplicas: 3}),
+		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}),
 		osc,
 	)
 	dec := orch.ReconcileOnce(context.Background())
@@ -256,8 +408,6 @@ func TestAutoscalerOrchestrator_PartialClusterFailurePausesScalingAndSurfacesErr
 		metricsMap,
 		application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
 			KVCacheUpscaleThreshold: 0.80,
-			MinReplicas:             1,
-			MaxReplicas:             4,
 		}),
 		osc,
 	)

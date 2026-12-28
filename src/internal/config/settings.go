@@ -63,8 +63,6 @@ type Settings struct {
 	ScaleUpCooldown             time.Duration            `json:"scale_up_cooldown"`
 	ScaleDownCooldown           time.Duration            `json:"scale_down_cooldown"`
 	ReconcileInterval           time.Duration            `json:"reconcile_interval"`
-	MinReplicas                 int                      `json:"min_replicas"`
-	MaxReplicas                 int                      `json:"max_replicas"`
 	LeaderElectionEnabled       bool                     `json:"leader_election_enabled"`
 	LeaderElectionLeaseName     string                   `json:"leader_election_lease_name,omitempty"`
 	PodName                     string                   `json:"pod_name,omitempty"`
@@ -161,12 +159,6 @@ func (s Settings) Validate() error {
 	}
 	if s.ReconcileInterval <= 0 {
 		return fmt.Errorf("reconcile_interval must be positive, got %v", s.ReconcileInterval)
-	}
-	if s.MinReplicas < 0 {
-		return fmt.Errorf("min_replicas must be non-negative, got %d", s.MinReplicas)
-	}
-	if s.MaxReplicas < s.MinReplicas {
-		return fmt.Errorf("max_replicas (%d) must be >= min_replicas (%d)", s.MaxReplicas, s.MinReplicas)
 	}
 	if s.LeaderElectionEnabled && strings.TrimSpace(s.LeaderElectionLeaseName) == "" {
 		return fmt.Errorf("leader_election_lease_name must not be empty when leader_election_enabled is true")
@@ -272,8 +264,6 @@ func FromEnv() Settings {
 	scaleUpCooldownSec := 30
 	scaleDownCooldownSec := 120
 	reconcileIntervalSec := 10
-	minReplicas := 1
-	maxReplicas := 4
 	oscarEndpoint := "https://localhost.direct"
 	oscarClusterID := "local"
 	oscarVerifySSL := false
@@ -341,12 +331,6 @@ func FromEnv() Settings {
 		}
 		if fileCfg.Defaults.ReconcileIntervalSec != nil {
 			reconcileIntervalSec = *fileCfg.Defaults.ReconcileIntervalSec
-		}
-		if fileCfg.Defaults.MinReplicas != nil {
-			minReplicas = *fileCfg.Defaults.MinReplicas
-		}
-		if fileCfg.Defaults.MaxReplicas != nil {
-			maxReplicas = *fileCfg.Defaults.MaxReplicas
 		}
 		if name, cluster, ok := fileCfg.GetActiveCluster(); ok {
 			oscarClusterID = name
@@ -459,8 +443,6 @@ func FromEnv() Settings {
 		ScaleUpCooldown:             time.Duration(envIntOrDefault("EPP_SCALE_UP_COOLDOWN_SEC", scaleUpCooldownSec)) * time.Second,
 		ScaleDownCooldown:           time.Duration(envIntOrDefault("EPP_SCALE_DOWN_COOLDOWN_SEC", scaleDownCooldownSec)) * time.Second,
 		ReconcileInterval:           time.Duration(envIntOrDefault("EPP_RECONCILE_INTERVAL_SEC", reconcileIntervalSec)) * time.Second,
-		MinReplicas:                 envIntOrDefault("EPP_MIN_REPLICAS", minReplicas),
-		MaxReplicas:                 envIntOrDefault("EPP_MAX_REPLICAS", maxReplicas),
 		LeaderElectionEnabled:       envBoolOrDefault("EPP_LEADER_ELECTION", true),
 		LeaderElectionLeaseName:     envOrDefault("EPP_LEADER_ELECTION_LEASE_NAME", "oscar-inferencemesh-epp-leader"),
 		PodName:                     podName,

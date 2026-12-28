@@ -2,10 +2,12 @@ package k8s
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
 	"gopkg.in/yaml.v3"
@@ -172,7 +174,7 @@ func TestDeployEPP_ApplyEmbeddedManifest(t *testing.T) {
 		`value: "0.8"`,
 		`value: "5"`,
 		`value: "1"`,
-		`value: "4"`,
+		`replicas: 1`,
 		`port: 9102`,
 		`port: 9191`,
 		`value: "9191"`,
@@ -230,8 +232,6 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 		MetricsMaxAgeSec:  "15",
 		KVCacheThreshold:  "0.7",
 		QueueThreshold:    "3",
-		MinReplicas:       "0",
-		MaxReplicas:       "8",
 		WorkerWaitTimeout: "45",
 	})
 	if err != nil {
@@ -265,12 +265,16 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 		`value: "15"`,
 		`value: "0.7"`,
 		`value: "3"`,
-		`value: "0"`,
-		`value: "8"`,
 		`value: "45"`,
+		`replicas: 1`,
 	} {
 		if !strings.Contains(manifestStr, want) {
 			t.Fatalf("expected explicit env var value %q in rendered EPP manifest:\n%s", want, manifestStr)
+		}
+	}
+	for _, forbidden := range []string{"EPP_MIN_REPLICAS", "EPP_MAX_REPLICAS"} {
+		if strings.Contains(manifestStr, forbidden) {
+			t.Fatalf("did not expect %q in rendered EPP manifest:\n%s", forbidden, manifestStr)
 		}
 	}
 
@@ -469,6 +473,8 @@ func TestDeployGatewayDataPlane_AppliesAndWaits(t *testing.T) {
 				appliedYAML = string(stdin)
 			case strings.Contains(cmd, "get deployment -n envoy-gateway-system"):
 				return []byte("envoy-oscar-svc-envoy-ai-gateway-123"), nil
+			case strings.Contains(cmd, "get svc -n envoy-gateway-system"):
+				return []byte(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway-123","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":31251}]}}]}`), nil
 			case strings.Contains(cmd, "wait --for=condition=Available deployment/envoy-oscar-svc-envoy-ai-gateway-123"):
 				waitedDeployment = true
 			}
@@ -564,6 +570,12 @@ func TestDeployGatewayDataPlane_ServiceTypeAndNodePort(t *testing.T) {
 						appliedYAML = string(stdin)
 					case strings.Contains(cmd, "get deployment -n envoy-gateway-system"):
 						return []byte("envoy-oscar-svc-envoy-ai-gateway-123"), nil
+					case strings.Contains(cmd, "get svc -n envoy-gateway-system"):
+						np := tt.wantNodePort
+						if tt.wantType == "NodePort" && np == 0 {
+							np = 31251
+						}
+						return []byte(fmt.Sprintf(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway-123","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"%s","ports":[{"port":8080,"nodePort":%d}]}}]}`, tt.wantType, np)), nil
 					}
 					return []byte("ok"), nil
 				},
@@ -628,6 +640,51 @@ func TestDeployGatewayDataPlane_ServiceTypeAndNodePort(t *testing.T) {
 				t.Fatalf("unexpected patch port: %+v (want port=%d nodePort=%d)", p, tt.opts.GatewayPort, tt.wantNodePort)
 			}
 		})
+	}
+}
+
+func TestDeployGatewayDataPlane_ReconcilesNodePortDriftWithoutForce(t *testing.T) {
+	origInterval := serviceConvergePollInterval
+	serviceConvergePollInterval = time.Millisecond
+	t.Cleanup(func() { serviceConvergePollInterval = origInterval })
+
+	var appliedYAML string
+	svcPoll := 0
+	deployer := &DefaultKubeDeployer{
+		CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.Contains(cmd, "apply -f -"):
+				appliedYAML = string(stdin)
+			case strings.Contains(cmd, "get deployment -n envoy-gateway-system"):
+				return []byte("envoy-oscar-svc-envoy-ai-gateway-123"), nil
+			case strings.Contains(cmd, "get svc -n envoy-gateway-system"):
+				svcPoll++
+				np := 31251
+				if svcPoll >= 2 {
+					np = 30880
+				}
+				return []byte(fmt.Sprintf(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway-123","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":%d}]}}]}`, np)), nil
+			}
+			return []byte("ok"), nil
+		},
+	}
+
+	err := deployer.DeployGatewayDataPlane(context.Background(), GatewayDataPlaneOptions{
+		GatewayNamespace:   "oscar-svc",
+		GatewayPort:        8080,
+		GatewayServiceType: "NodePort",
+		GatewayNodePort:    30880,
+		Force:              false,
+	})
+	if err != nil {
+		t.Fatalf("expected nil error, got: %v", err)
+	}
+	if !strings.Contains(appliedYAML, "nodePort: 30880") {
+		t.Fatalf("expected manifest apply without --force containing nodePort 30880, got:\n%s", appliedYAML)
+	}
+	if svcPoll < 2 {
+		t.Fatalf("expected polling until nodePort converged to 30880, got %d poll(s)", svcPoll)
 	}
 }
 

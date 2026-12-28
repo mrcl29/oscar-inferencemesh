@@ -1,9 +1,13 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"io"
+	"strings"
 	"testing"
+
+	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/k8s"
 )
 
 func TestRegisterInitFlags(t *testing.T) {
@@ -152,5 +156,164 @@ func TestIsUnpinnedOrLocalImage(t *testing.T) {
 		if got := isUnpinnedOrLocalImage(tt.image); got != tt.want {
 			t.Fatalf("isUnpinnedOrLocalImage(%q) = %v, want %v", tt.image, got, tt.want)
 		}
+	}
+}
+
+func TestFormatGatewayEndpointSummaryLines(t *testing.T) {
+	tests := []struct {
+		name         string
+		ep           *k8s.GatewayEndpointInfo
+		err          error
+		wantContains []string
+		wantAbsent   []string
+	}{
+		{
+			name: "NodePort Kind host mapping",
+			ep: &k8s.GatewayEndpointInfo{
+				URL:                "http://127.0.0.1:8080",
+				InferenceURL:       "http://127.0.0.1:8080/v1/chat/completions",
+				ServiceNamespace:   "envoy-gateway-system",
+				ServiceName:        "envoy-gw",
+				ServiceType:        "NodePort",
+				Port:               8080,
+				NodePort:           30880,
+				KindHostMapped:     true,
+				ReachabilityTested: true,
+				Reachable:          true,
+				PortForwardHint:    "kubectl -n envoy-gateway-system port-forward svc/envoy-gw 8080:8080",
+			},
+			wantContains: []string{
+				"http://127.0.0.1:8080",
+				"NodePort 8080->30880, Kind host mapping",
+				"http://127.0.0.1:8080/v1/chat/completions",
+			},
+			wantAbsent: []string{"port-forwarding"},
+		},
+		{
+			name: "NodePort direct address",
+			ep: &k8s.GatewayEndpointInfo{
+				URL:                "http://172.18.0.2:31251",
+				InferenceURL:       "http://172.18.0.2:31251/v1/chat/completions",
+				ServiceNamespace:   "envoy-gateway-system",
+				ServiceName:        "envoy-gw",
+				ServiceType:        "NodePort",
+				Port:               8080,
+				NodePort:           31251,
+				ReachabilityTested: true,
+				Reachable:          true,
+			},
+			wantContains: []string{
+				"http://172.18.0.2:31251",
+				"NodePort 8080->31251",
+			},
+			wantAbsent: []string{"Kind host mapping", "port-forwarding"},
+		},
+		{
+			name: "NodePort unreachable shows port-forward hint",
+			ep: &k8s.GatewayEndpointInfo{
+				URL:                "http://10.0.0.5:31251",
+				InferenceURL:       "http://10.0.0.5:31251/v1/chat/completions",
+				ServiceNamespace:   "envoy-gateway-system",
+				ServiceName:        "envoy-gw",
+				ServiceType:        "NodePort",
+				Port:               8080,
+				NodePort:           31251,
+				ReachabilityTested: true,
+				Reachable:          false,
+				PortForwardHint:    "kubectl -n envoy-gateway-system port-forward svc/envoy-gw 8080:8080",
+			},
+			wantContains: []string{
+				"http://10.0.0.5:31251",
+				"port-forwarding",
+				"kubectl -n envoy-gateway-system port-forward svc/envoy-gw 8080:8080",
+			},
+		},
+		{
+			name: "ClusterIP marks in-cluster only and shows port-forward hint",
+			ep: &k8s.GatewayEndpointInfo{
+				URL:              "http://envoy-gw.envoy-gateway-system.svc.cluster.local:8080",
+				InferenceURL:     "http://envoy-gw.envoy-gateway-system.svc.cluster.local:8080/v1/chat/completions",
+				ServiceNamespace: "envoy-gateway-system",
+				ServiceName:      "envoy-gw",
+				ServiceType:      "ClusterIP",
+				Port:             8080,
+				PortForwardHint:  "kubectl -n envoy-gateway-system port-forward svc/envoy-gw 8080:8080",
+			},
+			wantContains: []string{
+				"in-cluster only",
+				"port-forwarding",
+			},
+		},
+		{
+			name: "pending LoadBalancer prints pending notice and hint",
+			ep: &k8s.GatewayEndpointInfo{
+				ServiceNamespace: "envoy-gateway-system",
+				ServiceName:      "envoy-gw",
+				ServiceType:      "LoadBalancer",
+				Port:             8080,
+				PortForwardHint:  "kubectl -n envoy-gateway-system port-forward svc/envoy-gw 8080:8080",
+			},
+			wantContains: []string{
+				"pending external address",
+				"kubectl -n envoy-gateway-system port-forward svc/envoy-gw 8080:8080",
+			},
+		},
+		{
+			name:         "resolve error prints warning",
+			err:          errors.New("no service found"),
+			wantContains: []string{"could not be resolved automatically", "no service found"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			joined := strings.Join(formatGatewayEndpointSummaryLines(tt.ep, tt.err), "\n")
+			for _, sub := range tt.wantContains {
+				if !strings.Contains(joined, sub) {
+					t.Fatalf("expected output to contain %q, got:\n%s", sub, joined)
+				}
+			}
+			for _, sub := range tt.wantAbsent {
+				if strings.Contains(joined, sub) {
+					t.Fatalf("expected output NOT to contain %q, got:\n%s", sub, joined)
+				}
+			}
+		})
+	}
+}
+
+func TestResolveModelTestInferenceURL(t *testing.T) {
+	tests := []struct {
+		name         string
+		ep           *k8s.GatewayEndpointInfo
+		fallbackPort int
+		want         string
+	}{
+		{
+			name:         "uses resolved inference URL",
+			ep:           &k8s.GatewayEndpointInfo{InferenceURL: "http://172.18.0.2:31251/v1/chat/completions"},
+			fallbackPort: 8080,
+			want:         "http://172.18.0.2:31251/v1/chat/completions",
+		},
+		{
+			name:         "falls back to localhost with provided port when nil",
+			ep:           nil,
+			fallbackPort: 9080,
+			want:         "http://localhost:9080/v1/chat/completions",
+		},
+		{
+			name:         "defaults fallback port to 8080",
+			ep:           &k8s.GatewayEndpointInfo{},
+			fallbackPort: 0,
+			want:         "http://localhost:8080/v1/chat/completions",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := resolveModelTestInferenceURL(tt.ep, tt.fallbackPort); got != tt.want {
+				t.Fatalf("resolveModelTestInferenceURL() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }

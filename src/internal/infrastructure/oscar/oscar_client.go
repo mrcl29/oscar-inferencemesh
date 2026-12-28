@@ -24,9 +24,11 @@ const (
 	defaultInfoTimeout    = 5 * time.Second
 	maxResponseBodyBytes  = 2 * 1024 * 1024
 	maxErrorBodyBytes     = 512
-	adapterModeREST       = "oscar-rest"
-	adapterModeRESTErr    = "oscar-rest-error"
-	adapterModeMismatch   = "oscar-rest-cluster-mismatch"
+	adapterModeREST               = "oscar-rest"
+	adapterModeRESTErr            = "oscar-rest-error"
+	adapterModeMismatch           = "oscar-rest-cluster-mismatch"
+	annotationBaseMinScale        = "oscar-inferencemesh.io/base-min-scale"
+	annotationLastAppliedMinScale = "oscar-inferencemesh.io/last-applied-min-scale"
 )
 
 // ControlPlaneAdapter implements domain.OscarClientPort over the OSCAR v4 REST API.
@@ -285,6 +287,10 @@ func (a *ControlPlaneAdapter) GetService(
 	if err := json.Unmarshal(body, &svc); err != nil {
 		return nil, fmt.Errorf("failed to decode OSCAR service %q: %w", trimmed, err)
 	}
+	var raw map[string]any
+	if err := json.Unmarshal(body, &raw); err != nil {
+		return nil, fmt.Errorf("failed to decode raw OSCAR service %q: %w", trimmed, err)
+	}
 
 	expectedCluster := strings.TrimSpace(a.settings.OscarClusterID)
 	actualCluster := strings.TrimSpace(svc.ClusterID)
@@ -295,12 +301,18 @@ func (a *ControlPlaneAdapter) GetService(
 		actualCluster = expectedCluster
 	}
 
+	bounds := extractServiceScaleBounds(raw)
 	return &domain.OscarServiceSummary{
-		Name:      svc.Name,
-		Image:     defaultString(svc.Image, "unknown"),
-		CPU:       defaultString(svc.CPU, "unknown"),
-		Memory:    defaultString(svc.Memory, "unknown"),
-		ClusterID: actualCluster,
+		Name:                  svc.Name,
+		Image:                 defaultString(svc.Image, "unknown"),
+		CPU:                   defaultString(svc.CPU, "unknown"),
+		Memory:                defaultString(svc.Memory, "unknown"),
+		ClusterID:             actualCluster,
+		MinReplicas:           bounds.minReplicas,
+		MaxReplicas:           bounds.maxReplicas,
+		CurrentMinScale:       bounds.currentMinScale,
+		ScaleBoundsConfigured: bounds.configured,
+		ScaleSource:           bounds.source,
 	}, nil
 }
 
@@ -349,10 +361,18 @@ func (a *ControlPlaneAdapter) ApplyScalingDecision(
 		}
 	}
 
-	changed, err := applyDesiredReplicasToServiceMap(raw, decision.DesiredReplicas)
-	if err != nil {
-		return fmt.Errorf("failed to prepare scaling update for %q: %w", serviceName, err)
+	bounds := extractServiceScaleBounds(raw)
+	if !bounds.configured || bounds.target == nil {
+		return fmt.Errorf("oscar service %q has no min_scale/max_scale configured", serviceName)
 	}
+	if decision.DesiredReplicas > bounds.maxReplicas {
+		return fmt.Errorf("desired_replicas %d exceeds OSCAR max_scale %d for service %q", decision.DesiredReplicas, bounds.maxReplicas, serviceName)
+	}
+	if decision.DesiredReplicas < bounds.minReplicas {
+		return fmt.Errorf("desired_replicas %d is below OSCAR min_scale %d for service %q", decision.DesiredReplicas, bounds.minReplicas, serviceName)
+	}
+
+	changed := updateMinScaleAndAnnotations(raw, bounds.target, decision.DesiredReplicas, bounds.minReplicas)
 	if !changed {
 		return nil
 	}
@@ -367,50 +387,200 @@ func (a *ControlPlaneAdapter) ApplyScalingDecision(
 	return nil
 }
 
-func applyDesiredReplicasToServiceMap(raw map[string]any, desired int) (bool, error) {
-	if raw == nil {
-		return false, errors.New("service definition is nil")
-	}
-
-	// 1. Prefer KServe model_serving.llm_inference or model_serving.inference if present.
-	if ms, ok := raw["model_serving"].(map[string]any); ok {
-		if llm, ok := ms["llm_inference"].(map[string]any); ok {
-			return updateScaleBounds(llm, desired), nil
-		}
-		if inf, ok := ms["inference"].(map[string]any); ok {
-			return updateScaleBounds(inf, desired), nil
-		}
-	}
-
-	// 2. Otherwise update expose scaling when already configured.
-	if expose, ok := raw["expose"].(map[string]any); ok {
-		if toInt(expose["min_scale"]) > 0 || toInt(expose["max_scale"]) > 0 {
-			return updateScaleBounds(expose, desired), nil
-		}
-	}
-
-	// 3. Fallback to synchronous scaling bounds.
-	syncMap, ok := raw["synchronous"].(map[string]any)
-	if !ok || syncMap == nil {
-		syncMap = map[string]any{}
-		raw["synchronous"] = syncMap
-	}
-	return updateScaleBounds(syncMap, desired), nil
+type parsedScaleBounds struct {
+	target          map[string]any
+	source          string
+	minReplicas     int
+	maxReplicas     int
+	currentMinScale int
+	configured      bool
 }
 
-func updateScaleBounds(target map[string]any, desired int) bool {
-	curMin := toInt(target["min_scale"])
-	curMax := toInt(target["max_scale"])
-	newMax := curMax
-	if newMax < desired {
-		newMax = desired
-	}
-	if curMin == desired && curMax == newMax {
+func hasScaleKey(m map[string]any) bool {
+	if m == nil {
 		return false
 	}
-	target["min_scale"] = desired
-	target["max_scale"] = newMax
-	return true
+	if _, ok := m["min_scale"]; ok {
+		return true
+	}
+	if _, ok := m["max_scale"]; ok {
+		return true
+	}
+	return false
+}
+
+func hasPositiveScale(m map[string]any) bool {
+	if m == nil {
+		return false
+	}
+	return toInt(m["min_scale"]) > 0 || toInt(m["max_scale"]) > 0
+}
+
+func findScaleTarget(raw map[string]any) (map[string]any, string, bool) {
+	if raw == nil {
+		return nil, "", false
+	}
+
+	// 1. Prefer real OSCAR v4 kserve block (min_scale/max_scale live directly under kserve).
+	if ks, ok := raw["kserve"].(map[string]any); ok {
+		if hasScaleKey(ks) {
+			return ks, "kserve", true
+		}
+		if llm, ok := ks["llm_inference"].(map[string]any); ok && hasScaleKey(llm) {
+			return llm, "kserve.llm_inference", true
+		}
+		if inf, ok := ks["inference"].(map[string]any); ok && hasScaleKey(inf) {
+			return inf, "kserve.inference", true
+		}
+		return ks, "kserve", true
+	}
+
+	// 2. Legacy model_serving block compatibility.
+	if ms, ok := raw["model_serving"].(map[string]any); ok {
+		if llm, ok := ms["llm_inference"].(map[string]any); ok && hasScaleKey(llm) {
+			return llm, "model_serving.llm_inference", true
+		}
+		if inf, ok := ms["inference"].(map[string]any); ok && hasScaleKey(inf) {
+			return inf, "model_serving.inference", true
+		}
+	}
+
+	// 3. expose vs synchronous (avoid treating OSCAR's always-present 0/0 defaults as configured bounds).
+	expose, hasExpose := raw["expose"].(map[string]any)
+	syncMap, hasSync := raw["synchronous"].(map[string]any)
+	if hasExpose && hasPositiveScale(expose) {
+		return expose, "expose", true
+	}
+	if hasSync && hasPositiveScale(syncMap) {
+		return syncMap, "synchronous", true
+	}
+	if hasExpose && hasScaleKey(expose) && !hasSync {
+		return expose, "expose", true
+	}
+	if hasSync && hasScaleKey(syncMap) && !hasExpose {
+		return syncMap, "synchronous", true
+	}
+
+	return nil, "", false
+}
+
+func parseNonNegIntAnnotation(annotations map[string]any, key string) (int, bool) {
+	if annotations == nil {
+		return 0, false
+	}
+	val, exists := annotations[key]
+	if !exists || val == nil {
+		return 0, false
+	}
+	var str string
+	switch v := val.(type) {
+	case string:
+		str = strings.TrimSpace(v)
+	default:
+		return 0, false
+	}
+	if str == "" {
+		return 0, false
+	}
+	parsed, err := strconv.Atoi(str)
+	if err != nil || parsed < 0 {
+		return 0, false
+	}
+	return parsed, true
+}
+
+func extractServiceScaleBounds(raw map[string]any) parsedScaleBounds {
+	target, source, ok := findScaleTarget(raw)
+	if !ok {
+		return parsedScaleBounds{}
+	}
+
+	_, hasMin := target["min_scale"]
+	_, hasMax := target["max_scale"]
+
+	curMin := toInt(target["min_scale"])
+	if curMin < 0 {
+		curMin = 0
+	}
+	if source == "kserve" && !hasMin && !hasMax {
+		if t, _ := target["type"].(string); strings.EqualFold(strings.TrimSpace(t), "llm_inference") {
+			curMin = 1
+		}
+	}
+
+	effectiveMin := curMin
+	if annotations, ok := raw["annotations"].(map[string]any); ok {
+		baseMin, hasBase := parseNonNegIntAnnotation(annotations, annotationBaseMinScale)
+		lastAppliedMin, hasLast := parseNonNegIntAnnotation(annotations, annotationLastAppliedMinScale)
+		if hasBase && hasLast && curMin == lastAppliedMin {
+			effectiveMin = baseMin
+		}
+	}
+
+	effectiveMax := effectiveMin
+	if hasMax {
+		effectiveMax = toInt(target["max_scale"])
+		if effectiveMax < 0 {
+			effectiveMax = 0
+		}
+	} else if source == "kserve" {
+		effectiveMax = 1
+		if effectiveMin > effectiveMax {
+			effectiveMax = effectiveMin
+		}
+	}
+	if effectiveMin > effectiveMax {
+		effectiveMin = effectiveMax
+	}
+
+	return parsedScaleBounds{
+		target:          target,
+		source:          source,
+		minReplicas:     effectiveMin,
+		maxReplicas:     effectiveMax,
+		currentMinScale: curMin,
+		configured:      true,
+	}
+}
+
+func updateMinScaleAndAnnotations(raw, target map[string]any, desired, baseMin int) bool {
+	curMin := toInt(target["min_scale"])
+	_, hasMinKey := target["min_scale"]
+	changed := !hasMinKey || curMin != desired
+
+	annotations, hasAnnMap := raw["annotations"].(map[string]any)
+
+	if desired == baseMin {
+		if hasAnnMap && annotations != nil {
+			if _, exists := annotations[annotationBaseMinScale]; exists {
+				delete(annotations, annotationBaseMinScale)
+				changed = true
+			}
+			if _, exists := annotations[annotationLastAppliedMinScale]; exists {
+				delete(annotations, annotationLastAppliedMinScale)
+				changed = true
+			}
+		}
+	} else {
+		baseStr := strconv.Itoa(baseMin)
+		desiredStr := strconv.Itoa(desired)
+		if !hasAnnMap || annotations == nil {
+			annotations = map[string]any{}
+			raw["annotations"] = annotations
+		}
+		curBase, _ := annotations[annotationBaseMinScale].(string)
+		curLast, _ := annotations[annotationLastAppliedMinScale].(string)
+		if curBase != baseStr || curLast != desiredStr {
+			annotations[annotationBaseMinScale] = baseStr
+			annotations[annotationLastAppliedMinScale] = desiredStr
+			changed = true
+		}
+	}
+
+	if changed {
+		target["min_scale"] = desired
+	}
+	return changed
 }
 
 func toInt(v any) int {

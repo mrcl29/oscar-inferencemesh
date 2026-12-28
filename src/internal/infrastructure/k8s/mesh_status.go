@@ -169,6 +169,7 @@ type EPPVerifySnapshot struct {
 			AdapterMode string `json:"adapter_mode"`
 			Error       string `json:"error"`
 		} `json:"oscar_cluster"`
+		OscarScaleBounds *domain.ScaleBounds `json:"oscar_scale_bounds,omitempty"`
 		LastScalingDecision struct {
 			Action          string `json:"action"`
 			CurrentReplicas int    `json:"current_replicas"`

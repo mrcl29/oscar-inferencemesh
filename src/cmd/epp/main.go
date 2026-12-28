@@ -45,8 +45,6 @@ func buildAutoscalerPolicy(settings config.Settings) domain.AutoscalerPolicyPort
 		KVCacheDownscaleThreshold:   settings.KVCacheDownscaleThreshold,
 		WaitingQueueUpscaleThresh:   settings.WaitingQueueUpscaleThresh,
 		WaitingQueueDownscaleThresh: settings.WaitingQueueDownscaleThresh,
-		MinReplicas:                 settings.MinReplicas,
-		MaxReplicas:                 settings.MaxReplicas,
 		ScaleUpCooldown:             settings.ScaleUpCooldown,
 		ScaleDownCooldown:           settings.ScaleDownCooldown,
 		MetricsMaxAge:               settings.MetricsMaxAge,
@@ -79,7 +77,6 @@ func buildServer(settings config.Settings) (*extproc.Server, *application.Autosc
 		autoscalerPolicy,
 		oscarClient,
 	)
-	autoscaler.SetMinReplicas(settings.MinReplicas)
 
 	return extproc.NewServer(settings, pickerService, autoscaler), autoscaler, metricsCollector.Close
 }

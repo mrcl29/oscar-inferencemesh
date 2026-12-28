@@ -41,6 +41,7 @@ type AutoscalerPolicyPort interface {
 		serviceName string,
 		endpoints []WorkerEndpoint,
 		metrics map[string]EndpointMetrics,
+		bounds ScaleBounds,
 	) ScalingDecision
 }
 

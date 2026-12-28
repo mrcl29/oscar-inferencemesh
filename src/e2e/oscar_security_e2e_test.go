@@ -70,12 +70,13 @@ func TestE2E_05_OscarControlPlaneAndSecurity(t *testing.T) {
 		t.Fatalf("expected Bearer auth precedence, got %q", mock.getLastAuth())
 	}
 
-	// 3. Idempotent scale_up preserves fields and skips duplicate PUT.
+	// 3. Idempotent scale_up within [min_scale, max_scale] preserves fields and skips duplicate PUT;
+	// exceeding max_scale fails closed with 0 extra PUTs.
 	dec := domain.ScalingDecision{
 		ServiceName:     "qwen2-5-05b-instruct",
 		Action:          domain.ScalingActionScaleUp,
 		CurrentReplicas: 1,
-		DesiredReplicas: 3,
+		DesiredReplicas: 2,
 	}
 	if err := trusted.ApplyScalingDecision(context.Background(), dec); err != nil {
 		t.Fatalf("first ApplyScalingDecision failed: %v", err)
@@ -85,6 +86,18 @@ func TestE2E_05_OscarControlPlaneAndSecurity(t *testing.T) {
 	}
 	if mock.getPutCalls() != 1 {
 		t.Fatalf("expected exactly 1 PUT (idempotent retry), got %d", mock.getPutCalls())
+	}
+	overMax := domain.ScalingDecision{
+		ServiceName:     "qwen2-5-05b-instruct",
+		Action:          domain.ScalingActionScaleUp,
+		CurrentReplicas: 2,
+		DesiredReplicas: 3,
+	}
+	if err := trusted.ApplyScalingDecision(context.Background(), overMax); err == nil || !strings.Contains(err.Error(), "exceeds OSCAR max_scale") {
+		t.Fatalf("expected max_scale rejection error, got %v", err)
+	}
+	if mock.getPutCalls() != 1 {
+		t.Fatalf("exceeding max_scale must not issue PUT, got %d PUT calls", mock.getPutCalls())
 	}
 
 	// 4. Cluster ID mismatch aborts without mutating.

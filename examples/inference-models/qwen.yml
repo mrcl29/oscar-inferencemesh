@@ -11,6 +11,8 @@ functions:
           llm_inference:
             runtime_image: ghcr.io/grycap/kserve-vllm-openai-cpu:v0.22.1
           storage_uri: "oci://ghcr.io/grycap/kserve-qwen2-5-05b-instruct:latest"
+          min_scale: 0
+          max_scale: 2
           cpu: "2.0"
           memory: 5.5Gi
           args:

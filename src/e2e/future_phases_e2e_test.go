@@ -52,8 +52,6 @@ func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 			"EPP_AUTOSCALER_MODE=active",
 			"EPP_KV_CACHE_THRESHOLD=0.80",
 			"EPP_QUEUE_THRESHOLD=5",
-			"EPP_MIN_REPLICAS=1",
-			"EPP_MAX_REPLICAS=4",
 			"OSCAR_ENDPOINT=" + mockOsc.server.URL,
 			"OSCAR_CLUSTER_ID=local",
 		}
@@ -74,7 +72,13 @@ func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 	t.Run("reconcile_surfaces_discovery_and_apply_errors", func(t *testing.T) {
 		disc := &staticDiscovery{err: errors.New("k8s api 500")}
 		mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
-			"qwen2-5-05b-instruct": {"name": "qwen2-5-05b-instruct", "cluster_id": "local"},
+			"qwen2-5-05b-instruct": {
+				"name":       "qwen2-5-05b-instruct",
+				"cluster_id": "local",
+				"model_serving": map[string]any{
+					"llm_inference": map[string]any{"source": "oci://example/qwen", "min_scale": 1, "max_scale": 4},
+				},
+			},
 		})
 		mockOsc.failPut = true
 		oscAdapter := oscar.NewControlPlaneAdapter(config.Settings{
@@ -103,7 +107,13 @@ func TestE2E_07_BackgroundControllerAndColdStartCoalescing(t *testing.T) {
 		worker := newMockVLLMWorker(t, "w-0", 0.2, 0, 1)
 		disc := &staticDiscovery{endpoints: []domain.WorkerEndpoint{worker.endpoint("qwen2-5-05b-instruct")}}
 		mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
-			"qwen2-5-05b-instruct": {"name": "qwen2-5-05b-instruct", "cluster_id": "local"},
+			"qwen2-5-05b-instruct": {
+				"name":       "qwen2-5-05b-instruct",
+				"cluster_id": "local",
+				"model_serving": map[string]any{
+					"llm_inference": map[string]any{"source": "oci://example/qwen", "min_scale": 1, "max_scale": 4},
+				},
+			},
 		})
 		settings := config.Settings{
 			ModelName:      "qwen2-5-05b-instruct",
@@ -263,7 +273,13 @@ func TestE2E_08_MultiClusterDiscoveryAndFederation(t *testing.T) {
 		defer k8sB.Close()
 
 		mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
-			"qwen2-5-05b-instruct": {"name": "qwen2-5-05b-instruct", "cluster_id": "local"},
+			"qwen2-5-05b-instruct": {
+				"name":       "qwen2-5-05b-instruct",
+				"cluster_id": "local",
+				"model_serving": map[string]any{
+					"llm_inference": map[string]any{"source": "oci://example/qwen", "min_scale": 1, "max_scale": 4},
+				},
+			},
 		})
 		settings := config.Settings{
 			ModelName:            "qwen2-5-05b-instruct",
@@ -287,7 +303,7 @@ func TestE2E_08_MultiClusterDiscoveryAndFederation(t *testing.T) {
 			settings.ModelName,
 			fedDisc,
 			collector,
-			application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{KVCacheUpscaleThreshold: 0.80, MinReplicas: 1, MaxReplicas: 4}),
+			application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{KVCacheUpscaleThreshold: 0.80}),
 			oscar.NewControlPlaneAdapter(settings),
 		)
 

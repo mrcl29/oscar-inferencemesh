@@ -6,7 +6,9 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -30,7 +32,10 @@ const (
 	eppPDBName               = "oscar-inferencemesh-epp"
 )
 
-var safeSecretKeySanitizer = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
+var (
+	safeSecretKeySanitizer      = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
+	serviceConvergePollInterval = time.Second
+)
 
 // EPPDeployOptions contains configuration settings for deploying the Endpoint Picker.
 type EPPDeployOptions struct {
@@ -62,8 +67,6 @@ type EPPDeployOptions struct {
 	ScaleUpCooldownSec   string
 	ScaleDownCooldownSec string
 	ReconcileIntervalSec string
-	MinReplicas          string
-	MaxReplicas          string
 	WorkerWaitTimeout    string
 	DiskManifestPath     string
 	Force                bool
@@ -125,6 +128,7 @@ type CommandWithStdinRunner func(ctx context.Context, stdin []byte, name string,
 // DefaultKubeDeployer implements Deployer using kubectl and helm with embedded manifests.
 type DefaultKubeDeployer struct {
 	CommandRunner       CommandWithStdinRunner
+	DialTCP             func(ctx context.Context, address string) error
 	EnvoyGatewayVersion string
 	AIGatewayVersion    string
 }
@@ -138,6 +142,14 @@ func NewDefaultKubeDeployer() *DefaultKubeDeployer {
 				cmd.Stdin = strings.NewReader(string(stdin))
 			}
 			return cmd.CombinedOutput()
+		},
+		DialTCP: func(ctx context.Context, address string) error {
+			conn, err := (&net.Dialer{Timeout: 1500 * time.Millisecond}).DialContext(ctx, "tcp", address)
+			if err != nil {
+				return err
+			}
+			_ = conn.Close()
+			return nil
 		},
 		EnvoyGatewayVersion: "1.9.3",
 		AIGatewayVersion:    "1.2.0",
@@ -336,17 +348,6 @@ func (d *DefaultKubeDeployer) DeployGatewayDataPlane(ctx context.Context, opts G
 
 	gwName, gwNS, gwPort, svcType, gwNodePort := normalizeGatewayDataPlaneOpts(opts)
 
-	if !opts.Force {
-		if _, gwErr := d.CommandRunner(ctx, nil, "kubectl", "get", "gateway", gwName, "-n", gwNS); gwErr == nil {
-			svcOut, svcErr := d.CommandRunner(ctx, nil, "kubectl", "get", "svc", "-n", "envoy-gateway-system",
-				"-l", fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", gwName),
-				"-o", "jsonpath={.items[0].metadata.name}")
-			if svcErr == nil && strings.TrimSpace(string(svcOut)) != "" {
-				return nil
-			}
-		}
-	}
-
 	rawYAML, err := manifests.GetEnvoyGatewayManifest(opts.DiskManifestPath)
 	if err != nil {
 		return fmt.Errorf("failed to load EnvoyGateway manifest: %w", err)
@@ -364,7 +365,70 @@ func (d *DefaultKubeDeployer) DeployGatewayDataPlane(ctx context.Context, opts G
 		return fmt.Errorf("failed to apply Gateway data-plane manifest: %w (%s)", err, string(out))
 	}
 
-	return d.waitForEnvoyDataPlane(ctx, gwName)
+	if err := d.waitForEnvoyDataPlane(ctx, gwName); err != nil {
+		return err
+	}
+	return d.waitForEnvoyServiceConverged(ctx, gwName, gwNS, gwPort, svcType, gwNodePort)
+}
+
+func (d *DefaultKubeDeployer) waitForEnvoyServiceConverged(ctx context.Context, gwName, gwNS string, gwPort int, svcType string, gwNodePort int) error {
+	label := fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", gwName)
+	var lastObserved string
+
+	for attempt := 0; attempt < 30; attempt++ {
+		out, err := d.CommandRunner(ctx, nil, "kubectl", "get", "svc", "-n", "envoy-gateway-system",
+			"-l", label, "-o", "json")
+		if err == nil {
+			var svcList struct {
+				Items []gatewayServiceItem `json:"items"`
+			}
+			if json.Unmarshal(out, &svcList) == nil {
+				if svc, ok := selectGatewayService(svcList.Items, gwNS); ok {
+					port := selectGatewayServicePort(svc.Spec.Ports, gwPort)
+					actualType := svc.Spec.Type
+					if actualType == "" {
+						actualType = svcType
+					}
+					lastObserved = fmt.Sprintf("type=%s, nodePort=%d", actualType, port.NodePort)
+
+					typeMatches := actualType == svcType
+					portMatches := true
+					if svcType == "NodePort" {
+						if gwNodePort > 0 {
+							portMatches = int(port.NodePort) == gwNodePort
+						} else {
+							portMatches = port.NodePort > 0
+						}
+					}
+					if typeMatches && portMatches {
+						return nil
+					}
+				} else {
+					lastObserved = "service not found"
+				}
+			} else {
+				lastObserved = "invalid service JSON"
+			}
+		} else {
+			lastObserved = err.Error()
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(serviceConvergePollInterval):
+		}
+	}
+
+	expected := fmt.Sprintf("type=%s", svcType)
+	if svcType == "NodePort" {
+		if gwNodePort > 0 {
+			expected += fmt.Sprintf(", nodePort=%d", gwNodePort)
+		} else {
+			expected += ", nodePort>0"
+		}
+	}
+	return fmt.Errorf("timed out waiting for Envoy proxy Service for gateway '%s/%s' to converge (expected %s; last observed %s)", gwNS, gwName, expected, lastObserved)
 }
 
 func (d *DefaultKubeDeployer) waitForEnvoyDataPlane(ctx context.Context, gwName string) error {
@@ -641,14 +705,6 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 	if reconcileIntervalSec == "" {
 		reconcileIntervalSec = "10"
 	}
-	minReplicas := opts.MinReplicas
-	if minReplicas == "" {
-		minReplicas = "1"
-	}
-	maxReplicas := opts.MaxReplicas
-	if maxReplicas == "" {
-		maxReplicas = "4"
-	}
 
 	oscarEndpoint := config.NormalizeInClusterOscarEndpoint(opts.OscarEndpoint)
 
@@ -714,8 +770,6 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		"EPP_SCALE_UP_COOLDOWN_SEC":      scaleUpCooldownSec,
 		"EPP_SCALE_DOWN_COOLDOWN_SEC":    scaleDownCooldownSec,
 		"EPP_RECONCILE_INTERVAL_SEC":     reconcileIntervalSec,
-		"EPP_MIN_REPLICAS":               minReplicas,
-		"EPP_MAX_REPLICAS":               maxReplicas,
 		"EPP_WORKER_WAIT_TIMEOUT_SEC":    opts.WorkerWaitTimeout,
 	}
 	rendered := manifests.RenderManifest(rawYAML, vars)

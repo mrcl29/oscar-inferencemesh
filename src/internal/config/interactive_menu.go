@@ -41,8 +41,8 @@ var (
 			Foreground(lipgloss.Color("#E2E8F0"))
 
 	activeCursorStyle = lipgloss.NewStyle().
-			Bold(true).
-			Foreground(lipgloss.Color("#10B981"))
+				Bold(true).
+				Foreground(lipgloss.Color("#10B981"))
 
 	selectedItemStyle = lipgloss.NewStyle().
 				Bold(true).
@@ -146,7 +146,7 @@ func printConfigHelp(out io.Writer) {
 	fmt.Fprintln(out, "  path                  Show path to active configuration file")
 	fmt.Fprintln(out, "  use <cluster-name>    Switch the active OSCAR cluster")
 	fmt.Fprintln(out, "  import [path]         Import clusters from ~/.oscar-cli/config.yaml")
-	fmt.Fprintln(out, "  set <key> <value>     Update a default property (model, namespace, http_port, grpc_port, worker_wait_timeout_sec, routing_mode, metrics_scrape_timeout_sec, metrics_max_age_sec, kv_cache_upscale_threshold, waiting_queue_upscale_threshold, min_replicas, max_replicas)")
+	fmt.Fprintln(out, "  set <key> <value>     Update a default property (model, namespace, http_port, grpc_port, worker_wait_timeout_sec, routing_mode, metrics_scrape_timeout_sec, metrics_max_age_sec, kv_cache_upscale_threshold, waiting_queue_upscale_threshold)")
 }
 
 // PrintConfig outputs the configuration in formatted YAML.
@@ -218,20 +218,10 @@ func setConfigKey(cfg *FileConfig, path, key, val string, out io.Writer) error {
 			return fmt.Errorf("invalid waiting_queue_upscale_threshold: %s (must be >= 0)", val)
 		}
 		cfg.Defaults.WaitingQueueUpscaleThresh = intPtr(v)
-	case "min_replicas":
-		v, err := strconv.Atoi(val)
-		if err != nil || v < 0 {
-			return fmt.Errorf("invalid min_replicas: %s (must be >= 0)", val)
-		}
-		cfg.Defaults.MinReplicas = intPtr(v)
-	case "max_replicas":
-		v, err := strconv.Atoi(val)
-		if err != nil || v < 0 {
-			return fmt.Errorf("invalid max_replicas: %s (must be >= 0)", val)
-		}
-		cfg.Defaults.MaxReplicas = intPtr(v)
+	case "min_replicas", "max_replicas":
+		return fmt.Errorf("%s cannot be configured in oscar-im: OSCAR is the source of truth for service min_scale/max_scale (query with 'oscar-im status')", key)
 	default:
-		return fmt.Errorf("unsupported config key '%s'. Supported keys: model, namespace, http_port, grpc_port, worker_wait_timeout_sec, routing_mode, metrics_scrape_timeout_sec, metrics_max_age_sec, kv_cache_upscale_threshold, waiting_queue_upscale_threshold, min_replicas, max_replicas", key)
+		return fmt.Errorf("unsupported config key '%s'. Supported keys: model, namespace, http_port, grpc_port, worker_wait_timeout_sec, routing_mode, metrics_scrape_timeout_sec, metrics_max_age_sec, kv_cache_upscale_threshold, waiting_queue_upscale_threshold", key)
 	}
 
 	if err := SaveFileConfig(path, cfg); err != nil {
@@ -940,7 +930,8 @@ func (m *menuModel) View() string {
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: select • s: save • q: exit"))
 
 	case stateSwitchCluster:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select an OSCAR cluster to activate:") + "\n\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select an OSCAR cluster to activate:"))
+		b.WriteString("\n\n")
 		var items []string
 		for _, name := range m.clusterList {
 			prefix := "[ ] "
@@ -955,7 +946,8 @@ func (m *menuModel) View() string {
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: activate • esc: back"))
 
 	case stateClusterListForEdit:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select a cluster to edit or add a new one:") + "\n\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Select a cluster to edit or add a new one:"))
+		b.WriteString("\n\n")
 		var items []string
 		for _, name := range m.clusterList {
 			cl := m.cfg.Clusters[name]
@@ -971,7 +963,8 @@ func (m *menuModel) View() string {
 		if m.targetClusterName != "" {
 			title = fmt.Sprintf("Edit Cluster '%s'", m.targetClusterName)
 		}
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title) + "\n\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title))
+		b.WriteString("\n\n")
 
 		labels := []string{
 			"Cluster Name / ID:   ",
@@ -1013,7 +1006,8 @@ func (m *menuModel) View() string {
 		b.WriteString(helpStyle.Render("tab/↓: next field • shift-tab/↑: prev field • space: toggle SSL • ctrl+s: save • esc: cancel"))
 
 	case stateDeleteClusterList:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F87171")).Render("Select a cluster to DELETE:") + "\n\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#F87171")).Render("Select a cluster to DELETE:"))
+		b.WriteString("\n\n")
 		var items []string
 		for _, name := range m.clusterList {
 			items = append(items, fmt.Sprintf("%-16s (%s)", name, m.cfg.Clusters[name].Endpoint))
@@ -1025,10 +1019,12 @@ func (m *menuModel) View() string {
 	case stateConfirmDeleteCluster:
 		b.WriteString(errorNoticeStyle.Render(fmt.Sprintf("Are you sure you want to permanently delete cluster '%s'?", m.targetClusterName)))
 		b.WriteString("\n\n")
-		b.WriteString(metaValueStyle.Render("Press [y / enter] to confirm, or [n / esc] to cancel.") + "\n")
+		b.WriteString(metaValueStyle.Render("Press [y / enter] to confirm, or [n / esc] to cancel."))
+		b.WriteString("\n")
 
 	case stateEditDefaults:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Edit runtime defaults:") + "\n\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Edit runtime defaults:"))
+		b.WriteString("\n\n")
 		b.WriteString(m.renderList(m.defaultsItems, m.defaultsCursor))
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: edit/toggle • esc: back"))
 
@@ -1044,12 +1040,16 @@ func (m *menuModel) View() string {
 		case fieldGRPCPort:
 			title = "Enter EPP gRPC ext_proc Port:"
 		}
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title) + "\n\n")
-		b.WriteString(activeCursorStyle.Render("▸ ") + m.fieldInput.View() + "\n\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render(title))
+		b.WriteString("\n\n")
+		b.WriteString(activeCursorStyle.Render("▸ "))
+		b.WriteString(m.fieldInput.View())
+		b.WriteString("\n\n")
 		b.WriteString(helpStyle.Render("enter: apply • esc: cancel"))
 
 	case stateShowYAML:
-		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Configuration YAML Preview:") + "\n\n")
+		b.WriteString(lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("#818CF8")).Render("Configuration YAML Preview:"))
+		b.WriteString("\n\n")
 		encoded, _ := yaml.Marshal(m.cfg)
 		b.WriteString(normalItemStyle.Render(strings.TrimRight(string(encoded), "\n")))
 		b.WriteString("\n")
@@ -1057,7 +1057,8 @@ func (m *menuModel) View() string {
 		b.WriteString(helpStyle.Render("enter / esc / q: return to main menu"))
 
 	case stateConfirmExit:
-		b.WriteString(warnNoticeStyle.Render("You have unsaved changes. What would you like to do?") + "\n\n")
+		b.WriteString(warnNoticeStyle.Render("You have unsaved changes. What would you like to do?"))
+		b.WriteString("\n\n")
 		b.WriteString(m.renderList(m.confirmExitList, m.confirmExitIdx))
 		b.WriteString(helpStyle.Render("↑/k: up • ↓/j: down • enter: choose • esc: return"))
 	}
@@ -1069,9 +1070,13 @@ func (m *menuModel) renderList(items []string, cursor int) string {
 	var b strings.Builder
 	for i, item := range items {
 		if i == cursor {
-			b.WriteString(activeCursorStyle.Render("▸ ") + selectedItemStyle.Render(item) + "\n")
+			b.WriteString(activeCursorStyle.Render("▸ "))
+			b.WriteString(selectedItemStyle.Render(item))
+			b.WriteString("\n")
 		} else {
-			b.WriteString("  " + normalItemStyle.Render(item) + "\n")
+			b.WriteString("  ")
+			b.WriteString(normalItemStyle.Render(item))
+			b.WriteString("\n")
 		}
 	}
 	b.WriteString("\n")

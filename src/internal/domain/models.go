@@ -213,13 +213,34 @@ type OscarClusterStatus struct {
 	Error           string   `json:"error,omitempty"`
 }
 
+// ScaleBounds holds the live minimum and maximum worker replica bounds reported by OSCAR.
+type ScaleBounds struct {
+	MinReplicas int  `json:"min_replicas"`
+	MaxReplicas int  `json:"max_replicas"`
+	Configured  bool `json:"configured,omitempty"`
+}
+
 // OscarServiceSummary represents a registered OSCAR service entry.
 type OscarServiceSummary struct {
-	Name      string `json:"name"`
-	Image     string `json:"image"`
-	CPU       string `json:"cpu"`
-	Memory    string `json:"memory"`
-	ClusterID string `json:"cluster_id"`
+	Name                  string `json:"name"`
+	Image                 string `json:"image"`
+	CPU                   string `json:"cpu"`
+	Memory                string `json:"memory"`
+	ClusterID             string `json:"cluster_id"`
+	MinReplicas           int    `json:"min_replicas"`
+	MaxReplicas           int    `json:"max_replicas"`
+	CurrentMinScale       int    `json:"current_min_scale,omitempty"`
+	ScaleBoundsConfigured bool   `json:"scale_bounds_configured,omitempty"`
+	ScaleSource           string `json:"scale_source,omitempty"`
+}
+
+// ScaleBounds returns the live scaling bounds extracted from the OSCAR service definition.
+func (s OscarServiceSummary) ScaleBounds() ScaleBounds {
+	return ScaleBounds{
+		MinReplicas: s.MinReplicas,
+		MaxReplicas: s.MaxReplicas,
+		Configured:  s.ScaleBoundsConfigured,
+	}
 }
 
 func itoa(v int) string {

@@ -46,8 +46,11 @@ func TestE2E_01_CLIConfigAndValidation(t *testing.T) {
 		if out, err := runBinary(t, cli, env, "config", "set", "routing_mode", "least_kv_cache"); err != nil {
 			t.Fatalf("config set routing_mode failed: err=%v out=%s", err, out)
 		}
-		if out, err := runBinary(t, cli, env, "config", "set", "min_replicas", "0"); err != nil {
-			t.Fatalf("config set min_replicas=0 failed: err=%v out=%s", err, out)
+		if out, err := runBinary(t, cli, env, "config", "set", "min_replicas", "0"); err == nil || !strings.Contains(out, "OSCAR") {
+			t.Fatalf("expected config set min_replicas to fail referencing OSCAR, got err=%v out=%s", err, out)
+		}
+		if out, err := runBinary(t, cli, env, "config", "set", "max_replicas", "5"); err == nil || !strings.Contains(out, "OSCAR") {
+			t.Fatalf("expected config set max_replicas to fail referencing OSCAR, got err=%v out=%s", err, out)
 		}
 		if out, err := runBinary(t, cli, env, "config", "import"); err != nil {
 			t.Fatalf("config import failed: err=%v out=%s", err, out)
@@ -59,9 +62,14 @@ func TestE2E_01_CLIConfigAndValidation(t *testing.T) {
 		if err != nil {
 			t.Fatalf("config view failed: err=%v out=%s", err, viewOut)
 		}
-		for _, want := range []string{"llama3-8b", "least_kv_cache", "min_replicas: 0", "current_cluster: staging"} {
+		for _, want := range []string{"llama3-8b", "least_kv_cache", "current_cluster: staging"} {
 			if !strings.Contains(viewOut, want) {
 				t.Fatalf("expected %q in config view:\n%s", want, viewOut)
+			}
+		}
+		for _, forbidden := range []string{"min_replicas", "max_replicas"} {
+			if strings.Contains(viewOut, forbidden) {
+				t.Fatalf("did not expect %q in config view:\n%s", forbidden, viewOut)
 			}
 		}
 		fi, err := os.Stat(cfgPath)
@@ -83,7 +91,6 @@ func TestE2E_01_CLIConfigAndValidation(t *testing.T) {
 			{"invalid_routing_mode", []string{"EPP_ROUTING_MODE=bogus"}},
 			{"negative_weight", []string{"EPP_WEIGHT_KV=-1"}},
 			{"all_zero_composite_weights", []string{"EPP_ROUTING_MODE=composite_score", "EPP_WEIGHT_KV=0", "EPP_WEIGHT_WAITING=0", "EPP_WEIGHT_RUNNING=0"}},
-			{"min_gt_max", []string{"EPP_MIN_REPLICAS=5", "EPP_MAX_REPLICAS=2"}},
 			{"nan_timeout", []string{"EPP_METRICS_TIMEOUT_SEC=NaN"}},
 		}
 		for _, tc := range cases {
@@ -153,8 +160,6 @@ func TestE2E_02_MeshLifecycleDeployerContract(t *testing.T) {
 		MetricsMaxAgeSec:  "12",
 		KVCacheThreshold:  "0.8",
 		QueueThreshold:    "5",
-		MinReplicas:       "1",
-		MaxReplicas:       "4",
 		WorkerWaitTimeout: "30",
 	})
 	if err != nil {
@@ -172,6 +177,11 @@ func TestE2E_02_MeshLifecycleDeployerContract(t *testing.T) {
 	} {
 		if !strings.Contains(eppYAML, want) {
 			t.Fatalf("missing %q in rendered EPP manifest", want)
+		}
+	}
+	for _, forbidden := range []string{"EPP_MIN_REPLICAS", "EPP_MAX_REPLICAS"} {
+		if strings.Contains(eppYAML, forbidden) {
+			t.Fatalf("did not expect %q in rendered EPP manifest", forbidden)
 		}
 	}
 	for _, cmdLine := range cmds {

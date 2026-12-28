@@ -24,6 +24,7 @@ func (p *NoOpAutoscalerPolicy) Evaluate(
 	serviceName string,
 	endpoints []domain.WorkerEndpoint,
 	metrics map[string]domain.EndpointMetrics,
+	_ domain.ScaleBounds,
 ) domain.ScalingDecision {
 	var sumKV float64
 	var reachableCount int
@@ -60,14 +61,13 @@ func (p *NoOpAutoscalerPolicy) Evaluate(
 	}
 }
 
-// ActiveAutoscalerConfig configures threshold, hysteresis, replica bounds, and cooldowns.
+// ActiveAutoscalerConfig configures threshold, hysteresis, and cooldowns.
+// Replica min/max bounds are read live from OSCAR on every evaluation.
 type ActiveAutoscalerConfig struct {
 	KVCacheUpscaleThreshold     float64
 	KVCacheDownscaleThreshold   float64
 	WaitingQueueUpscaleThresh   int
 	WaitingQueueDownscaleThresh int
-	MinReplicas                 int
-	MaxReplicas                 int
 	ScaleUpCooldown             time.Duration
 	ScaleDownCooldown           time.Duration
 	MetricsMaxAge               time.Duration
@@ -87,9 +87,6 @@ type ActiveAutoscalerPolicy struct {
 func NewActiveAutoscalerPolicy(cfg ActiveAutoscalerConfig) *ActiveAutoscalerPolicy {
 	if cfg.MetricsMaxAge <= 0 {
 		cfg.MetricsMaxAge = defaultMaxMetricsAge
-	}
-	if cfg.MaxReplicas < cfg.MinReplicas {
-		cfg.MaxReplicas = cfg.MinReplicas
 	}
 	return &ActiveAutoscalerPolicy{
 		cfg: cfg,
@@ -112,12 +109,22 @@ func (p *ActiveAutoscalerPolicy) RecordApplied(action domain.ScalingAction, at t
 	}
 }
 
-// Evaluate computes a scale_up, scale_down, or no_op decision bounded by [MinReplicas, MaxReplicas].
+// Evaluate computes a scale_up, scale_down, or no_op decision bounded by OSCAR's live [MinReplicas, MaxReplicas].
 func (p *ActiveAutoscalerPolicy) Evaluate(
 	serviceName string,
 	endpoints []domain.WorkerEndpoint,
 	metrics map[string]domain.EndpointMetrics,
+	bounds domain.ScaleBounds,
 ) domain.ScalingDecision {
+	minReplicas := bounds.MinReplicas
+	if minReplicas < 0 {
+		minReplicas = 0
+	}
+	maxReplicas := bounds.MaxReplicas
+	if maxReplicas < minReplicas {
+		maxReplicas = minReplicas
+	}
+
 	now := p.now().UTC()
 	ready := filterReadyEndpoints(endpoints)
 	current := len(ready)
@@ -156,11 +163,11 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 		EvaluatedAt:          now,
 	}
 
-	// 1. Floor guard: scale up to MinReplicas when below configured minimum.
-	if current < p.cfg.MinReplicas && p.cfg.MinReplicas > 0 {
-		target := p.cfg.MinReplicas
-		if target > p.cfg.MaxReplicas {
-			target = p.cfg.MaxReplicas
+	// 1. Floor guard: scale up to MinReplicas when below OSCAR's configured minimum.
+	if current < minReplicas && minReplicas > 0 {
+		target := minReplicas
+		if target > maxReplicas {
+			target = maxReplicas
 		}
 		if !lastUp.IsZero() && p.cfg.ScaleUpCooldown > 0 && now.Sub(lastUp) < p.cfg.ScaleUpCooldown {
 			base.Reason = fmt.Sprintf("scale_up to min_replicas=%d suppressed by cooldown (%s remaining)", target, (p.cfg.ScaleUpCooldown - now.Sub(lastUp)).Round(time.Second))
@@ -168,12 +175,24 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 		}
 		base.Action = domain.ScalingActionScaleUp
 		base.DesiredReplicas = target
-		base.Reason = fmt.Sprintf("below min_replicas (%d < %d): scaling up to %d", current, p.cfg.MinReplicas, target)
+		base.Reason = fmt.Sprintf("below min_replicas (%d < %d): scaling up to %d", current, minReplicas, target)
 		return base
 	}
 
-	// 2. Saturation-driven scale-up.
-	if current < p.cfg.MaxReplicas && freshCount > 0 {
+	// 2. Ceiling guard: scale down to MaxReplicas when OSCAR's max_scale was lowered below current replicas.
+	if current > maxReplicas {
+		if !lastDown.IsZero() && p.cfg.ScaleDownCooldown > 0 && now.Sub(lastDown) < p.cfg.ScaleDownCooldown {
+			base.Reason = fmt.Sprintf("scale_down to max_replicas=%d suppressed by cooldown (%s remaining)", maxReplicas, (p.cfg.ScaleDownCooldown - now.Sub(lastDown)).Round(time.Second))
+			return base
+		}
+		base.Action = domain.ScalingActionScaleDown
+		base.DesiredReplicas = maxReplicas
+		base.Reason = fmt.Sprintf("above max_replicas (%d > %d): scaling down to %d", current, maxReplicas, maxReplicas)
+		return base
+	}
+
+	// 3. Saturation-driven scale-up.
+	if current < maxReplicas && freshCount > 0 {
 		if avgKV >= p.cfg.KVCacheUpscaleThreshold || totalWaiting >= p.cfg.WaitingQueueUpscaleThresh {
 			if !lastUp.IsZero() && p.cfg.ScaleUpCooldown > 0 && now.Sub(lastUp) < p.cfg.ScaleUpCooldown {
 				base.Reason = fmt.Sprintf("scale_up suppressed by cooldown (%s remaining)", (p.cfg.ScaleUpCooldown - now.Sub(lastUp)).Round(time.Second))
@@ -186,8 +205,8 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 		}
 	}
 
-	// 3. Hysteresis-guarded scale-down (blocked whenever telemetry is missing or stale).
-	if current > p.cfg.MinReplicas {
+	// 4. Hysteresis-guarded scale-down (blocked whenever telemetry is missing or stale).
+	if current > minReplicas {
 		if freshCount < current || freshCount == 0 {
 			base.Reason = fmt.Sprintf("scale_down blocked: missing or stale telemetry (%d/%d fresh)", freshCount, current)
 			return base
@@ -208,7 +227,7 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 		}
 	}
 
-	base.Reason = fmt.Sprintf("steady state (avg_kv=%.2f%%, waiting=%d, running=%d, replicas=%d)", avgKV*100, totalWaiting, totalRunning, current)
+	base.Reason = fmt.Sprintf("steady state (avg_kv=%.2f%%, waiting=%d, running=%d, replicas=%d, bounds=[%d,%d])", avgKV*100, totalWaiting, totalRunning, current, minReplicas, maxReplicas)
 	return base
 }
 
@@ -223,6 +242,7 @@ type AutoscalerVerificationState struct {
 	OscarCluster           domain.OscarClusterStatus       `json:"oscar_cluster"`
 	OscarServiceRegistered bool                            `json:"oscar_service_registered"`
 	OscarServiceSummary    *domain.OscarServiceSummary     `json:"oscar_service_summary,omitempty"`
+	OscarScaleBounds       *domain.ScaleBounds             `json:"oscar_scale_bounds,omitempty"`
 	LastScalingDecision    *domain.ScalingDecision         `json:"last_scaling_decision,omitempty"`
 	LastError              string                          `json:"last_error,omitempty"`
 	Lifecycle              *domain.WorkerLifecycleSnapshot `json:"lifecycle,omitempty"`
@@ -245,7 +265,6 @@ type AutoscalerOrchestrator struct {
 	maxHistory  int
 
 	mu                    sync.RWMutex
-	minReplicas           int
 	controllerRunning     bool
 	leaderElectionEnabled bool
 	isLeader              bool
@@ -272,7 +291,6 @@ func NewAutoscalerOrchestrator(
 		policy:      policy,
 		oscarClient: oscarClient,
 		coldStart:   NewColdStartCoordinator(defaultColdStartCooldown, defaultColdStartMaxRetries),
-		minReplicas: 1,
 		isLeader:    true,
 		maxHistory:  50,
 		history:     make([]domain.ScalingDecision, 0, 50),
@@ -286,16 +304,6 @@ func (o *AutoscalerOrchestrator) SetLeadershipState(enabled, isLeader bool, iden
 	o.leaderElectionEnabled = enabled
 	o.isLeader = isLeader
 	o.leaderIdentity = identity
-}
-
-// SetMinReplicas sets the target minimum replicas used when triggering cold-start provisioning.
-func (o *AutoscalerOrchestrator) SetMinReplicas(minReplicas int) {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if minReplicas < 0 {
-		minReplicas = 0
-	}
-	o.minReplicas = minReplicas
 }
 
 // SetControllerRunning marks whether the autonomous background reconciliation loop is active.
@@ -399,7 +407,58 @@ func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.Scali
 	}
 
 	metricsMap := o.metrics.CollectAll(ctx, endpoints)
-	decision := o.policy.Evaluate(o.serviceName, endpoints, metricsMap)
+
+	var bounds domain.ScaleBounds
+	svc, svcErr := o.oscarClient.GetService(ctx, o.serviceName)
+	if _, isNoOp := o.policy.(*NoOpAutoscalerPolicy); !isNoOp {
+		readyCount := len(filterReadyEndpoints(endpoints))
+		if svcErr != nil {
+			decision := domain.ScalingDecision{
+				ServiceName:     o.serviceName,
+				Action:          domain.ScalingActionNoOp,
+				CurrentReplicas: readyCount,
+				DesiredReplicas: readyCount,
+				Reason:          fmt.Sprintf("oscar_bounds_error: %v (scaling paused)", svcErr),
+				Error:           svcErr.Error(),
+				EvaluatedAt:     now,
+			}
+			o.recordDecision(decision, svcErr.Error())
+			return decision
+		}
+		if svc == nil {
+			errMsg := fmt.Sprintf("service %q not found in OSCAR", o.serviceName)
+			decision := domain.ScalingDecision{
+				ServiceName:     o.serviceName,
+				Action:          domain.ScalingActionNoOp,
+				CurrentReplicas: readyCount,
+				DesiredReplicas: readyCount,
+				Reason:          fmt.Sprintf("oscar_service_not_found: service %q not registered in OSCAR (scaling paused)", o.serviceName),
+				Error:           errMsg,
+				EvaluatedAt:     now,
+			}
+			o.recordDecision(decision, errMsg)
+			return decision
+		}
+		if !svc.ScaleBoundsConfigured {
+			errMsg := fmt.Sprintf("service %q has no scale bounds configured in OSCAR", o.serviceName)
+			decision := domain.ScalingDecision{
+				ServiceName:     o.serviceName,
+				Action:          domain.ScalingActionNoOp,
+				CurrentReplicas: readyCount,
+				DesiredReplicas: readyCount,
+				Reason:          fmt.Sprintf("oscar_scale_bounds_missing: service %q has no min_scale/max_scale configured in OSCAR (scaling paused)", o.serviceName),
+				Error:           errMsg,
+				EvaluatedAt:     now,
+			}
+			o.recordDecision(decision, errMsg)
+			return decision
+		}
+		bounds = svc.ScaleBounds()
+	} else if svc != nil && svcErr == nil {
+		bounds = svc.ScaleBounds()
+	}
+
+	decision := o.policy.Evaluate(o.serviceName, endpoints, metricsMap, bounds)
 	if decision.EvaluatedAt.IsZero() {
 		decision.EvaluatedAt = now
 	}
@@ -451,11 +510,28 @@ func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName
 	}
 
 	o.mu.RLock()
-	desired := o.minReplicas
 	coord := o.coldStart
 	o.mu.RUnlock()
+
+	svc, svcErr := o.oscarClient.GetService(ctx, targetService)
+	if svcErr != nil {
+		return fmt.Errorf("failed to fetch OSCAR scale bounds for cold-start of %q: %w", targetService, svcErr)
+	}
+	if svc == nil {
+		return fmt.Errorf("cannot cold-start %q: service not registered in OSCAR", targetService)
+	}
+	if !svc.ScaleBoundsConfigured {
+		return fmt.Errorf("cannot cold-start %q: service has no min_scale/max_scale configured in OSCAR", targetService)
+	}
+	if svc.MaxReplicas < 1 {
+		return fmt.Errorf("cannot cold-start %q: OSCAR max_scale is %d", targetService, svc.MaxReplicas)
+	}
+	desired := svc.MinReplicas
 	if desired < 1 {
 		desired = 1
+	}
+	if desired > svc.MaxReplicas {
+		desired = svc.MaxReplicas
 	}
 
 	var lifecycle domain.WorkerLifecycleSnapshot
@@ -519,12 +595,19 @@ func (o *AutoscalerOrchestrator) GetVerificationState(ctx context.Context) Autos
 		copy(clusters, o.lastClusterStatuses)
 	}
 
+	var scaleBounds *domain.ScaleBounds
+	if svcSummary != nil && svcSummary.ScaleBoundsConfigured {
+		b := svcSummary.ScaleBounds()
+		scaleBounds = &b
+	}
+
 	return AutoscalerVerificationState{
 		ServiceName:            o.serviceName,
 		TotalEvaluations:       o.totalEvaluations,
 		OscarCluster:           clusterInfo,
 		OscarServiceRegistered: svcSummary != nil,
 		OscarServiceSummary:    svcSummary,
+		OscarScaleBounds:       scaleBounds,
 		LastScalingDecision:    last,
 		LastError:              lastErr,
 		Lifecycle:              lc,
