@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 func TestDeployGateway_IdempotentSkip(t *testing.T) {
@@ -482,11 +483,217 @@ func TestDeployGatewayDataPlane_AppliesAndWaits(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected nil error, got: %v", err)
 	}
-	if !strings.Contains(appliedYAML, "name: envoy-ai-gateway") || !strings.Contains(appliedYAML, "port: 8080") {
+	if !strings.Contains(appliedYAML, "name: envoy-ai-gateway") ||
+		!strings.Contains(appliedYAML, "port: 8080") ||
+		!strings.Contains(appliedYAML, "type: NodePort") {
 		t.Fatalf("unexpected rendered Gateway YAML:\n%s", appliedYAML)
+	}
+	if strings.Contains(appliedYAML, "nodePort:") || strings.Contains(appliedYAML, "patch:") {
+		t.Fatalf("expected default NodePort deployment to omit fixed nodePort/patch, got:\n%s", appliedYAML)
 	}
 	if !waitedDeployment {
 		t.Fatal("expected wait for Envoy proxy deployment Available condition")
+	}
+}
+
+func TestDeployGatewayDataPlane_ServiceTypeAndNodePort(t *testing.T) {
+	tests := []struct {
+		name           string
+		opts           GatewayDataPlaneOptions
+		wantType       string
+		wantPatch      bool
+		wantNodePort   int
+	}{
+		{
+			name: "NodePort with auto-assigned port omits patch",
+			opts: GatewayDataPlaneOptions{
+				GatewayNamespace:   "oscar-svc",
+				GatewayPort:        8080,
+				GatewayServiceType: "NodePort",
+				GatewayNodePort:    0,
+			},
+			wantType:  "NodePort",
+			wantPatch: false,
+		},
+		{
+			name: "NodePort with explicit port renders valid StrategicMerge patch",
+			opts: GatewayDataPlaneOptions{
+				GatewayNamespace:   "oscar-svc",
+				GatewayPort:        8080,
+				GatewayServiceType: "NodePort",
+				GatewayNodePort:    30880,
+			},
+			wantType:     "NodePort",
+			wantPatch:    true,
+			wantNodePort: 30880,
+		},
+		{
+			name: "LoadBalancer omits patch and nodePort",
+			opts: GatewayDataPlaneOptions{
+				GatewayNamespace:   "oscar-svc",
+				GatewayPort:        8080,
+				GatewayServiceType: "LoadBalancer",
+				GatewayNodePort:    0,
+			},
+			wantType:  "LoadBalancer",
+			wantPatch: false,
+		},
+		{
+			name: "ClusterIP omits patch and nodePort",
+			opts: GatewayDataPlaneOptions{
+				GatewayNamespace:   "oscar-svc",
+				GatewayPort:        8080,
+				GatewayServiceType: "ClusterIP",
+				GatewayNodePort:    0,
+			},
+			wantType:  "ClusterIP",
+			wantPatch: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var appliedYAML string
+			deployer := &DefaultKubeDeployer{
+				CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+					cmd := name + " " + strings.Join(args, " ")
+					switch {
+					case strings.Contains(cmd, "get gateway "):
+						return nil, context.DeadlineExceeded
+					case strings.Contains(cmd, "apply -f -"):
+						appliedYAML = string(stdin)
+					case strings.Contains(cmd, "get deployment -n envoy-gateway-system"):
+						return []byte("envoy-oscar-svc-envoy-ai-gateway-123"), nil
+					}
+					return []byte("ok"), nil
+				},
+			}
+
+			if err := deployer.DeployGatewayDataPlane(context.Background(), tt.opts); err != nil {
+				t.Fatalf("DeployGatewayDataPlane failed: %v", err)
+			}
+
+			// Parse the first YAML document (EnvoyProxy) to validate structural YAML indentation.
+			docs := strings.Split(appliedYAML, "---")
+			var envoyProxy struct {
+				Kind string `yaml:"kind"`
+				Spec struct {
+					Provider struct {
+						Kubernetes struct {
+							EnvoyService struct {
+								Type  string `yaml:"type"`
+								Patch *struct {
+									Type  string `yaml:"type"`
+									Value struct {
+										Spec struct {
+											Ports []struct {
+												Name       string `yaml:"name"`
+												Port       int    `yaml:"port"`
+												TargetPort int    `yaml:"targetPort"`
+												NodePort   int    `yaml:"nodePort"`
+												Protocol   string `yaml:"protocol"`
+											} `yaml:"ports"`
+										} `yaml:"spec"`
+									} `yaml:"value"`
+								} `yaml:"patch"`
+							} `yaml:"envoyService"`
+						} `yaml:"kubernetes"`
+					} `yaml:"provider"`
+				} `yaml:"spec"`
+			}
+			if err := yaml.Unmarshal([]byte(docs[0]), &envoyProxy); err != nil {
+				t.Fatalf("rendered EnvoyProxy YAML is invalid: %v\nYAML:\n%s", err, docs[0])
+			}
+			if envoyProxy.Kind != "EnvoyProxy" {
+				t.Fatalf("expected EnvoyProxy document, got %q", envoyProxy.Kind)
+			}
+			svc := envoyProxy.Spec.Provider.Kubernetes.EnvoyService
+			if svc.Type != tt.wantType {
+				t.Fatalf("envoyService.type = %q, want %q", svc.Type, tt.wantType)
+			}
+			if !tt.wantPatch {
+				if svc.Patch != nil {
+					t.Fatalf("expected no patch, got %+v\nYAML:\n%s", svc.Patch, docs[0])
+				}
+				if strings.Contains(appliedYAML, "nodePort:") {
+					t.Fatalf("expected no nodePort field in rendered YAML:\n%s", appliedYAML)
+				}
+				return
+			}
+			if svc.Patch == nil || svc.Patch.Type != "StrategicMerge" || len(svc.Patch.Value.Spec.Ports) != 1 {
+				t.Fatalf("expected StrategicMerge patch with 1 port, got %+v\nYAML:\n%s", svc.Patch, docs[0])
+			}
+			p := svc.Patch.Value.Spec.Ports[0]
+			if p.Port != tt.opts.GatewayPort || p.TargetPort != tt.opts.GatewayPort || p.NodePort != tt.wantNodePort {
+				t.Fatalf("unexpected patch port: %+v (want port=%d nodePort=%d)", p, tt.opts.GatewayPort, tt.wantNodePort)
+			}
+		})
+	}
+}
+
+func TestValidateGatewayDataPlaneOptions(t *testing.T) {
+	tests := []struct {
+		name    string
+		opts    GatewayDataPlaneOptions
+		wantErr string
+	}{
+		{
+			name:    "invalid service type",
+			opts:    GatewayDataPlaneOptions{GatewayServiceType: "ExternalName"},
+			wantErr: "unsupported gateway service type",
+		},
+		{
+			name:    "nodePort below range",
+			opts:    GatewayDataPlaneOptions{GatewayServiceType: "NodePort", GatewayNodePort: 80},
+			wantErr: "30000-32767",
+		},
+		{
+			name:    "nodePort 29999",
+			opts:    GatewayDataPlaneOptions{GatewayServiceType: "NodePort", GatewayNodePort: 29999},
+			wantErr: "30000-32767",
+		},
+		{
+			name:    "nodePort 32768",
+			opts:    GatewayDataPlaneOptions{GatewayServiceType: "NodePort", GatewayNodePort: 32768},
+			wantErr: "30000-32767",
+		},
+		{
+			name:    "negative nodePort",
+			opts:    GatewayDataPlaneOptions{GatewayServiceType: "NodePort", GatewayNodePort: -1},
+			wantErr: "30000-32767",
+		},
+		{
+			name:    "LoadBalancer with nodePort",
+			opts:    GatewayDataPlaneOptions{GatewayServiceType: "LoadBalancer", GatewayNodePort: 30880},
+			wantErr: "only valid when gateway service type is NodePort",
+		},
+		{
+			name:    "ClusterIP with nodePort",
+			opts:    GatewayDataPlaneOptions{GatewayServiceType: "ClusterIP", GatewayNodePort: 30880},
+			wantErr: "only valid when gateway service type is NodePort",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			called := false
+			deployer := &DefaultKubeDeployer{
+				CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+					called = true
+					return nil, nil
+				},
+			}
+			err := deployer.DeployGatewayDataPlane(context.Background(), tt.opts)
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tt.wantErr)
+			}
+			if !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tt.wantErr)
+			}
+			if called {
+				t.Fatal("expected validation failure before running kubectl")
+			}
+		})
 	}
 }
 

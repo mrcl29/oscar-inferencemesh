@@ -35,18 +35,18 @@ PYTHONPATH=benchmarks python3 -m unittest discover -s benchmarks -p 'test_*.py' 
 
 ## Test Suite Matrix
 
-| Suite ID | Domain | Roadmap / Gap IDs | Automated Test | Mode | Current Expectation |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **`E2E-01`** | CLI, Config Precedence, Validation & Redaction | `RB-03`, `FG-02` | `TestE2E_01_CLIConfigAndValidation` | Subprocess (`oscar-im` & `epp`) | PASS |
-| **`E2E-02`** | Mesh Lifecycle & Deployer Contract | `RB-02`, `FG-06` | `TestE2E_02_MeshLifecycleDeployerContract` | Deployer + CLI | PASS |
-| **`E2E-03`** | Telemetry Hardening & Bounded Scraping | `FG-04` | `TestE2E_03_TelemetryHardeningAndBoundedScraping` | Loopback HTTP | PASS |
-| **`E2E-04`** | Data-Plane Routing, Modes, Anti-Spoof & Failures | `FG-01`, `FG-02`, `FG-03` | `TestE2E_04_DataPlaneRoutingModesSpoofAndFailures` | Real TLS gRPC `ext_proc` + HTTP | PASS |
-| **`E2E-05`** | OSCAR Control Plane REST & Security | `RB-01`, `FG-06` | `TestE2E_05_OscarControlPlaneAndSecurity` | Loopback TLS/HTTP | PASS |
-| **`E2E-06`** | Active Elastic Autoscaling & Cooldown | `FG-05` | `TestE2E_06_ActiveAutoscalingAndCooldown` | Loopback HTTP + Subprocess | PASS |
-| **`E2E-07`** | Background Reconciliation & Cold-Start Coalescing | `FG-07` | `TestE2E_07_BackgroundControllerAndColdStartCoalescing` | Real `extproc.Server` + gRPC | PASS |
-| **`E2E-08`** | Multi-Cluster Discovery & Cross-Cluster Federation | `FG-08` | `TestE2E_08_MultiClusterDiscoveryAndFederation` | Loopback TLS/gRPC/HTTP + Domain | PASS |
-| **`E2E-09`** | Streaming TTFT & Interception Overhead Harness | `FG-09`, `EA1` | `TestE2E_09_StreamingTTFTBenchmarkHarness` | Loopback SSE + Harness CLI | PASS |
-| **`LIVE`** | Full In-Cluster Routing, Outage/Recovery & vLLM | `FG-02`, `FG-06` | `TestE2E_LiveClusterSuite` | Live Kubernetes Cluster | SKIP unless `E2E_LIVE_CLUSTER=1` |
+| Suite ID     | Domain                                             | Roadmap / Gap IDs         | Automated Test                                          | Mode                            | Current Expectation              |
+| :----------- | :------------------------------------------------- | :------------------------ | :------------------------------------------------------ | :------------------------------ | :------------------------------- |
+| **`E2E-01`** | CLI, Config Precedence, Validation & Redaction     | `RB-03`, `FG-02`          | `TestE2E_01_CLIConfigAndValidation`                     | Subprocess (`oscar-im` & `epp`) | PASS                             |
+| **`E2E-02`** | Mesh Lifecycle & Deployer Contract                 | `RB-02`, `FG-06`          | `TestE2E_02_MeshLifecycleDeployerContract`              | Deployer + CLI                  | PASS                             |
+| **`E2E-03`** | Telemetry Hardening & Bounded Scraping             | `FG-04`                   | `TestE2E_03_TelemetryHardeningAndBoundedScraping`       | Loopback HTTP                   | PASS                             |
+| **`E2E-04`** | Data-Plane Routing, Modes, Anti-Spoof & Failures   | `FG-01`, `FG-02`, `FG-03` | `TestE2E_04_DataPlaneRoutingModesSpoofAndFailures`      | Real TLS gRPC `ext_proc` + HTTP | PASS                             |
+| **`E2E-05`** | OSCAR Control Plane REST & Security                | `RB-01`, `FG-06`          | `TestE2E_05_OscarControlPlaneAndSecurity`               | Loopback TLS/HTTP               | PASS                             |
+| **`E2E-06`** | Active Elastic Autoscaling & Cooldown              | `FG-05`                   | `TestE2E_06_ActiveAutoscalingAndCooldown`               | Loopback HTTP + Subprocess      | PASS                             |
+| **`E2E-07`** | Background Reconciliation & Cold-Start Coalescing  | `FG-07`                   | `TestE2E_07_BackgroundControllerAndColdStartCoalescing` | Real `extproc.Server` + gRPC    | PASS                             |
+| **`E2E-08`** | Multi-Cluster Discovery & Cross-Cluster Federation | `FG-08`                   | `TestE2E_08_MultiClusterDiscoveryAndFederation`         | Loopback TLS/gRPC/HTTP + Domain | PASS                             |
+| **`E2E-09`** | Streaming TTFT & Interception Overhead Harness     | `FG-09`, `EA1`            | `TestE2E_09_StreamingTTFTBenchmarkHarness`              | Loopback SSE + Harness CLI      | PASS                             |
+| **`LIVE`**   | Full In-Cluster Routing, Outage/Recovery & vLLM    | `FG-02`, `FG-06`          | `TestE2E_LiveClusterSuite`                              | Live Kubernetes Cluster         | SKIP unless `E2E_LIVE_CLUSTER=1` |
 
 ---
 
@@ -86,7 +86,7 @@ Verify install, connect, inspect, restart, and clean teardown workflows.
 - [ ] `oscar-im init --skip-gateway` / `--keep-gateway` skips Gateway installation/checks.
 - [ ] `oscar-im init` always converges rendered manifests (`kubectl apply -f -`) and embeds SHA-256 Secret checksum annotations so env, port, image, and Secret changes roll out without `--force`; `--force` triggers an explicit `rollout restart`.
 - [ ] Local image loading into Kind checks `kubectl config current-context` (`kind-<cluster>`) and never matches unrelated `oscar-test-*` clusters.
-- [ ] `oscar-im init` supports `--replicas`, `--gateway`, `--gateway-port`, `--gateway-service-type` (`NodePort`/`LoadBalancer`), `--namespace`, `--model`, `--http-port`, `--grpc-port`, `--worker-wait-timeout`, `--oscar-endpoint`, and `--oscar-cluster`, and persists `http_port`, `grpc_port`, and `worker_wait_timeout_sec` to `config.yaml`.
+- [ ] `oscar-im init` supports `--replicas`, `--gateway`, `--gateway-port`, `--gateway-service-type` (`NodePort`/`LoadBalancer`/`ClusterIP`), `--gateway-node-port`, `--namespace`, `--model`, `--http-port`, `--grpc-port`, `--worker-wait-timeout`, `--oscar-endpoint`, and `--oscar-cluster`, and persists `http_port`, `grpc_port`, and `worker_wait_timeout_sec` to `config.yaml`.
 - [ ] `oscar-im init --replicas 2` applies `PodDisruptionBudget/oscar-inferencemesh-epp` (`minAvailable: 1`) and enables Kubernetes `Lease` leader election for `ReconciliationController`; `--replicas 1` deletes the PDB so node drains are not blocked.
 - [ ] In-cluster EPP receives all effective env vars (`EPP_ROUTING_MODE`, `EPP_WEIGHT_*`, `EPP_METRICS_*`, `EPP_KV_CACHE_THRESHOLD`, `EPP_QUEUE_THRESHOLD`, `EPP_MIN_REPLICAS`, `EPP_MAX_REPLICAS`, `EPP_WORKER_WAIT_TIMEOUT_SEC`, `EPP_HTTP_PORT`, `EPP_GRPC_PORT`, `EPP_LEADER_ELECTION`, `EPP_FEDERATED_CLUSTERS_FILE`, `POD_NAME`, normalized `OSCAR_ENDPOINT`, `OSCAR_CLUSTER_ID`, `OSCAR_VERIFY_SSL`) and `secretKeyRef` mounts.
 - [ ] `oscar-im model add <name>` (with optional `--grpc-port`, `--backend-host`, `--backend-port`, `--gateway`, `--gateway-namespace`, `--force`) creates `InferencePool` + `AIGatewayRoute` targeting `oscar-inferencemesh-epp:<grpc-port>`.
@@ -138,7 +138,7 @@ Verify install, connect, inspect, restart, and clean teardown workflows.
 - [ ] `ApplyScalingDecision` preserves all existing OSCAR service fields (`token`, `script`, `clusters`, `storage_providers`, `model_serving`, etc.), updates `model_serving.llm_inference`/`inference` → `expose` → `synchronous`, accepts `200`/`204`, and skips redundant `PUT`s when already at desired replicas (idempotency).
 - [ ] HTTP/transport errors never embed passwords, tokens, or `Authorization` headers.
 
-### `E2E-06` — Active Elastic Autoscaling & Cooldown (`FG-05`) *(Target: Phase 4.1)*
+### `E2E-06` — Active Elastic Autoscaling & Cooldown (`FG-05`) _(Target: Phase 4.1)_
 
 - [ ] Active policy selectable via config (keeping `no_op` available as experimental baseline).
 - [ ] Emits `scale_up` when average KV-cache usage exceeds `EPP_KV_CACHE_THRESHOLD` or waiting queue exceeds `EPP_QUEUE_THRESHOLD`, bounded by `EPP_MAX_REPLICAS`.
@@ -148,7 +148,7 @@ Verify install, connect, inspect, restart, and clean teardown workflows.
 - [ ] Handles `0`-replica scale-up triggers explicitly.
 - [ ] `AutoscalerOrchestrator.ReconcileOnce` surfaces `ListEndpoints`, `GetService`, and `ApplyScalingDecision` errors explicitly in `ScalingDecision` / `AutoscalerVerificationState` instead of discarding them.
 
-### `E2E-07` — Background Reconciliation & Cold-Start Coalescing (`FG-07`) *(Target: Phase 4.2)*
+### `E2E-07` — Background Reconciliation & Cold-Start Coalescing (`FG-07`) _(Target: Phase 4.2)_
 
 - [ ] `GET /verify` is **strictly read-only**: repeated reads do not invoke `ReconcileOnce` or mutate cluster state.
 - [ ] `VerificationReport.Status` reflects real health (`ok` / `degraded` / `error`) derived from discovery, OSCAR, and controller status—never hardcoded `"ok"`.
@@ -157,7 +157,7 @@ Verify install, connect, inspect, restart, and clean teardown workflows.
 - [ ] Concurrent cold-start requests hitting 0 ready workers coalesce into **exactly one** provisioning action in OSCAR, suppressing duplicate scale-ups while capacity is `provisioning`/`model_loading`.
 - [ ] Bounded readiness waits return `503` cleanly if provisioning times out or fails.
 
-### `E2E-08` — Multi-Cluster Discovery & Cross-Cluster Federation (`FG-08`) *(Target: Phase 5.1)*
+### `E2E-08` — Multi-Cluster Discovery & Cross-Cluster Federation (`FG-08`) _(Target: Phase 5.1)_
 
 - [ ] `WorkerEndpoint` and `EndpointMetrics` carry explicit `ClusterID` and collision-safe keys (`<clusterID>/<namespace>/<name>`).
 - [ ] Identical pod names (e.g., `worker-0`) in two distinct clusters keep independent metrics and never overwrite each other during scraping or selection.
@@ -166,7 +166,7 @@ Verify install, connect, inspect, restart, and clean teardown workflows.
 - [ ] Per-cluster Kubernetes credentials and routing destinations stay strictly isolated.
 - [ ] Envoy Gateway reachability to remote cluster worker endpoints is verified explicitly in an integration check.
 
-### `E2E-09` — Streaming TTFT & Interception Overhead Harness (`FG-09`, `EA1`) *(Target: Phase 6.1)*
+### `E2E-09` — Streaming TTFT & Interception Overhead Harness (`FG-09`, `EA1`) _(Target: Phase 6.1)_
 
 - [ ] Benchmark harness accepts explicit endpoint URL, model, prompt/output sizes, concurrency, repetitions, random seed, warmup count, and request timeout.
 - [ ] SSE parser measures **TTFT** at the **first generated token chunk**, ignoring HTTP headers, role-only deltas, and usage-only frames.

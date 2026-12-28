@@ -56,8 +56,8 @@ func TestMeshInspectorReportsMissingGatewayAndDetectsReadyWorker(t *testing.T) {
 				return []byte(`{"spec":{"replicas":1},"status":{"readyReplicas":1}}`), nil
 			case strings.Contains(joined, "get gateways -A"):
 				return []byte(`{"items":[{"metadata":{"name":"traefik-gateway","namespace":"traefik"},"spec":{"gatewayClassName":"traefik"},"status":{"conditions":[{"type":"Programmed","status":"True"}]}}]}`), nil
-			case strings.Contains(joined, "get svc -A"):
-				return []byte(`{"items":[{"metadata":{"name":"traefik","namespace":"traefik"},"spec":{"ports":[{"port":80,"nodePort":30080}]}}]}`), nil
+			case strings.Contains(joined, "get svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=envoy-ai-gateway"):
+				return []byte(`{"items":[]}`), nil
 			case strings.Contains(joined, "get aigatewayroutes"):
 				return []byte(`{"items":[]}`), nil
 			case strings.Contains(joined, "get envoyextensionpolicy"):
@@ -140,8 +140,8 @@ func TestMeshInspectorReportsHealthyFullStack(t *testing.T) {
 				return []byte(`{"spec":{"replicas":1},"status":{"readyReplicas":1}}`), nil
 			case strings.Contains(joined, "get gateways -A"):
 				return []byte(`{"items":[{"metadata":{"name":"envoy-ai-gateway","namespace":"oscar-svc"},"spec":{"gatewayClassName":"eg"},"status":{"conditions":[{"type":"Programmed","status":"True"}]}}]}`), nil
-			case strings.Contains(joined, "get svc -A"):
-				return []byte(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway","namespace":"envoy-gateway-system"},"spec":{"ports":[{"port":8080,"nodePort":30880}]}}]}`), nil
+			case strings.Contains(joined, "get svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=envoy-ai-gateway"):
+				return []byte(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":31452}]}}]}`), nil
 			case strings.Contains(joined, "get aigatewayroutes"):
 				return []byte(`{"items":[{"metadata":{"name":"qwen-route","namespace":"oscar-svc"},"spec":{"parentRefs":[{"name":"envoy-ai-gateway"}],"rules":[{"matches":[{"headers":[{"name":"x-ai-eg-model","value":"qwen2-5-05b-instruct"}]}],"backendRefs":[{"name":"qwen2-5-05b-instruct-backend"}]}]},"status":{"conditions":[{"type":"Accepted","status":"True"}]}}]}`), nil
 			case strings.Contains(joined, "get backends "):
@@ -231,7 +231,7 @@ func TestMeshInspectorResolvesInferencePoolBackendTarget(t *testing.T) {
 			AIGatewayControllerStatus: "Available (1/1)",
 			DataPlaneStatus:           "Available (1/1)",
 			TargetGatewayExists:       true,
-			GatewayNodePort30880:      "envoy-oscar-svc (8080 -> nodePort 30880)",
+			GatewayService:            "envoy-gateway-system/envoy-oscar-svc (NodePort, port 8080 -> nodePort 31452)",
 			LocalGatewayPortOpen:      true,
 			AIGatewayRoutes:           []RouteSummary{{Name: "qwen-ai-route", Accepted: "True"}},
 			ExtensionPolicy:           ExtensionPolicySummary{Exists: false, Name: "envoy-ai-gateway-epp-ext-proc"},
@@ -292,5 +292,83 @@ func TestMeshInspectorReportsMissingAIGatewayCRDs(t *testing.T) {
 	}
 	if !foundCRDFAIL {
 		t.Fatalf("expected FAIL finding for AIGatewayCRDs, got %+v", report.Findings)
+	}
+}
+
+func TestMeshInspectorGatewayServiceDiscovery(t *testing.T) {
+	tests := []struct {
+		name           string
+		svcJSON        string
+		wantService    string
+		wantIngressErr bool
+	}{
+		{
+			name:           "auto-assigned NodePort",
+			svcJSON:        `{"items":[{"metadata":{"name":"envoy-gw-svc","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":31452}]}}]}`,
+			wantService:    "envoy-gateway-system/envoy-gw-svc (NodePort, port 8080 -> nodePort 31452)",
+			wantIngressErr: false,
+		},
+		{
+			name:           "LoadBalancer with external IP",
+			svcJSON:        `{"items":[{"metadata":{"name":"envoy-gw-svc","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"LoadBalancer","ports":[{"port":8080}]},"status":{"loadBalancer":{"ingress":[{"ip":"203.0.113.10"}]}}}]}`,
+			wantService:    "envoy-gateway-system/envoy-gw-svc (LoadBalancer, 203.0.113.10:8080)",
+			wantIngressErr: false,
+		},
+		{
+			name:           "LoadBalancer pending external IP",
+			svcJSON:        `{"items":[{"metadata":{"name":"envoy-gw-svc","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"LoadBalancer","ports":[{"port":8080}]}}]}`,
+			wantService:    "envoy-gateway-system/envoy-gw-svc (LoadBalancer, external=pending, port 8080)",
+			wantIngressErr: false,
+		},
+		{
+			name:           "ClusterIP service",
+			svcJSON:        `{"items":[{"metadata":{"name":"envoy-gw-svc","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"ClusterIP","clusterIP":"10.96.0.42","ports":[{"port":8080}]}}]}`,
+			wantService:    "envoy-gateway-system/envoy-gw-svc (ClusterIP, 10.96.0.42:8080)",
+			wantIngressErr: false,
+		},
+		{
+			name:           "missing service",
+			svcJSON:        `{"items":[]}`,
+			wantService:    "",
+			wantIngressErr: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			inspector := &MeshInspector{
+				RunCommand: func(_ context.Context, name string, args ...string) ([]byte, error) {
+					joined := name + " " + strings.Join(args, " ")
+					switch {
+					case strings.Contains(joined, "get svc -n envoy-gateway-system -l gateway.envoyproxy.io/owning-gateway-name=envoy-ai-gateway"):
+						return []byte(tt.svcJSON), nil
+					case strings.Contains(joined, "get gateways -A"):
+						return []byte(`{"items":[{"metadata":{"name":"envoy-ai-gateway","namespace":"oscar-svc"},"spec":{"gatewayClassName":"eg"},"status":{"conditions":[{"type":"Programmed","status":"True"}]}}]}`), nil
+					default:
+						return []byte(`{}`), nil
+					}
+				},
+				CheckLocalTCP: func(string) bool { return true },
+			}
+
+			report := inspector.Inspect(context.Background(), StatusOptions{
+				Namespace:   "oscar-svc",
+				GatewayName: "envoy-ai-gateway",
+				GatewayPort: 8080,
+			})
+			if report.Gateway.GatewayService != tt.wantService {
+				t.Fatalf("GatewayService = %q, want %q", report.Gateway.GatewayService, tt.wantService)
+			}
+
+			var hasIngressFail bool
+			for _, f := range report.Findings {
+				if f.Component == "IngressPort" && f.Severity == SeverityFail {
+					hasIngressFail = true
+				}
+			}
+			if hasIngressFail != tt.wantIngressErr {
+				t.Fatalf("IngressPort FAIL = %v, want %v (findings=%+v)", hasIngressFail, tt.wantIngressErr, report.Findings)
+			}
+		})
 	}
 }

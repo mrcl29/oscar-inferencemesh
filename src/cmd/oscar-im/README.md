@@ -4,8 +4,8 @@ This package provides the central command-line interface tool (`oscar-im`) for o
 
 ## Files
 
-| File                                                                                 | Type      | Description                                                                                                                                                                                                         |
-| :----------------------------------------------------------------------------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| File                 | Type      | Description                                                                                                                                                                                                         |
+| :------------------- | :-------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | [`main.go`](main.go) | Go Source | CLI entrypoint implementing `init`, `model` (`add`/`remove`/`list`), `status` (`info`/`check`), `remove`, `restart`, and `config` commands, supporting standalone embedded execution and modular script delegation. |
 
 ## Commands
@@ -28,6 +28,12 @@ oscar-im init --replicas 2 --no-build --epp-image ghcr.io/example/oscar-inferenc
 
 # Custom EPP ports (persisted to config.yaml and reused by model add / status):
 oscar-im init --http-port 9191 --grpc-port 9102
+
+# Production initialization with a LoadBalancer Gateway service (no fixed NodePort):
+oscar-im init --gateway-service-type LoadBalancer --no-build --epp-image ghcr.io/example/oscar-inferencemesh-epp:v0.2.0
+
+# Optional fixed NodePort (e.g., for local Kind clusters configured with extraPortMappings 30880->8080; default 0 lets Kubernetes auto-assign):
+oscar-im init --gateway-service-type NodePort --gateway-node-port 30880
 
 # Force rebuild and explicit rollout restart:
 oscar-im init --force

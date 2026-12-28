@@ -42,6 +42,7 @@ type initOptions struct {
 	gatewayName        string
 	gatewayPort        int
 	gatewayServiceType string
+	gatewayNodePort    int
 	httpPort           int
 	grpcPort           int
 	replicas           int
@@ -235,14 +236,18 @@ func printStatusReport(r k8s.MeshStatusReport) {
 	fmt.Printf("  - Target Gateway:    %s/%s present=%v\n", r.Namespace, r.GatewayName, r.Gateway.TargetGatewayExists)
 	if len(r.Gateway.Gateways) > 0 {
 		for _, gw := range r.Gateway.Gateways {
-			fmt.Printf("      * %s/%s (class=%s, programmed=%s)\n", gw.Namespace, gw.Name, gw.ClassName, gw.Programmed)
+			addrPart := ""
+			if len(gw.Addresses) > 0 {
+				addrPart = fmt.Sprintf(", addresses=[%s]", strings.Join(gw.Addresses, ", "))
+			}
+			fmt.Printf("      * %s/%s (class=%s, programmed=%s%s)\n", gw.Namespace, gw.Name, gw.ClassName, gw.Programmed, addrPart)
 		}
 	}
-	nodePortStr := r.Gateway.GatewayNodePort30880
-	if nodePortStr == "" {
-		nodePortStr = "NONE (no Service binds nodePort 30880)"
+	gwSvcStr := r.Gateway.GatewayService
+	if gwSvcStr == "" {
+		gwSvcStr = "NONE (no Envoy Gateway proxy Service found)"
 	}
-	fmt.Printf("  - NodePort 30880:    %s\n", nodePortStr)
+	fmt.Printf("  - Gateway Service:   %s\n", gwSvcStr)
 	fmt.Printf("  - Localhost Port:    reachable=%v\n", r.Gateway.LocalGatewayPortOpen)
 	fmt.Printf("  - AIGatewayRoutes:   %d in namespace '%s'\n", len(r.Gateway.AIGatewayRoutes), r.Namespace)
 	for _, rt := range r.Gateway.AIGatewayRoutes {
@@ -334,7 +339,8 @@ func registerInitFlags(fs *flag.FlagSet, opts *initOptions, d initFlagDefaults) 
 	fs.StringVar(&opts.namespace, "namespace", envOrDefault("EPP_NAMESPACE", d.namespace), "Target Kubernetes namespace")
 	fs.StringVar(&opts.gatewayName, "gateway", "envoy-ai-gateway", "Envoy Gateway resource name")
 	fs.IntVar(&opts.gatewayPort, "gateway-port", 8080, "Envoy Gateway HTTP ingress port")
-	fs.StringVar(&opts.gatewayServiceType, "gateway-service-type", envOrDefault("GATEWAY_SERVICE_TYPE", "NodePort"), "Envoy proxy Service type (NodePort or LoadBalancer)")
+	fs.StringVar(&opts.gatewayServiceType, "gateway-service-type", envOrDefault("GATEWAY_SERVICE_TYPE", "NodePort"), "Envoy proxy Service type (NodePort, LoadBalancer, or ClusterIP)")
+	fs.IntVar(&opts.gatewayNodePort, "gateway-node-port", envIntOrDefault("GATEWAY_NODE_PORT", 0), "Optional fixed NodePort (30000-32767) when --gateway-service-type=NodePort (0 = Kubernetes auto-assign)")
 	fs.IntVar(&opts.httpPort, "http-port", envIntOrDefault("EPP_HTTP_PORT", d.httpPort), "EPP HTTP verification server port")
 	fs.IntVar(&opts.grpcPort, "grpc-port", envIntOrDefault("EPP_GRPC_PORT", d.grpcPort), "EPP gRPC ext_proc server port")
 	fs.IntVar(&opts.replicas, "replicas", envIntOrDefault("EPP_REPLICAS", 1), "Number of EPP replicas (>= 2 enables PodDisruptionBudget and HA Lease failover)")
@@ -389,6 +395,16 @@ func handleInit(args []string, isRestart bool) {
 	}
 	if opts.replicas < 1 {
 		logErr("--replicas must be greater than or equal to 1")
+		os.Exit(1)
+	}
+	if err := k8s.ValidateGatewayDataPlaneOptions(k8s.GatewayDataPlaneOptions{
+		GatewayName:        opts.gatewayName,
+		GatewayNamespace:   opts.namespace,
+		GatewayPort:        opts.gatewayPort,
+		GatewayServiceType: opts.gatewayServiceType,
+		GatewayNodePort:    opts.gatewayNodePort,
+	}); err != nil {
+		logErr(err.Error())
 		os.Exit(1)
 	}
 	effectiveSettings := buildCLISettings(fileCfg, opts.oscarEndpoint, opts.oscarCluster, opts.modelName, opts.namespace, 0)
@@ -487,13 +503,22 @@ func handleInit(args []string, isRestart bool) {
 			logInfo("Envoy Gateway & Envoy AI Gateway controllers are deployed and Available.")
 		}
 
-		logInfo(fmt.Sprintf("Provisioning Envoy Gateway data plane '%s/%s' (port=%d, type=%s)...",
-			opts.namespace, opts.gatewayName, opts.gatewayPort, opts.gatewayServiceType))
+		gwLogExtra := ""
+		if opts.gatewayServiceType == "NodePort" {
+			if opts.gatewayNodePort > 0 {
+				gwLogExtra = fmt.Sprintf(", nodePort=%d", opts.gatewayNodePort)
+			} else {
+				gwLogExtra = ", nodePort=auto"
+			}
+		}
+		logInfo(fmt.Sprintf("Provisioning Envoy Gateway data plane '%s/%s' (port=%d, type=%s%s)...",
+			opts.namespace, opts.gatewayName, opts.gatewayPort, opts.gatewayServiceType, gwLogExtra))
 		gwOpts := k8s.GatewayDataPlaneOptions{
 			GatewayName:        opts.gatewayName,
 			GatewayNamespace:   opts.namespace,
 			GatewayPort:        opts.gatewayPort,
 			GatewayServiceType: opts.gatewayServiceType,
+			GatewayNodePort:    opts.gatewayNodePort,
 			Force:              opts.force,
 		}
 		if err := deployer.DeployGatewayDataPlane(deployCtx, gwOpts); err != nil {
@@ -701,6 +726,7 @@ func handleRemove(args []string, isRestart bool) {
 	fs.Int("worker-wait-timeout", 30, "Ignored by remove (passed to init during restart)")
 	fs.Int("gateway-port", 8080, "Ignored by remove")
 	fs.String("gateway-service-type", "NodePort", "Ignored by remove")
+	fs.Int("gateway-node-port", 0, "Ignored by remove (passed to init during restart)")
 
 	_ = fs.Parse(args)
 	if opts.skipGateway {

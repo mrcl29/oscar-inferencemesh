@@ -141,7 +141,7 @@ type GatewayStatusSection struct {
 	DataPlaneStatus           string                 `json:"data_plane_status"`
 	TargetGatewayExists       bool                   `json:"target_gateway_exists"`
 	Gateways                  []GatewaySummary       `json:"gateways,omitempty"`
-	GatewayNodePort30880      string                 `json:"gateway_nodeport_30880,omitempty"`
+	GatewayService            string                 `json:"gateway_service,omitempty"`
 	LocalGatewayPortOpen      bool                   `json:"local_gateway_port_open"`
 	AIGatewayRoutes           []RouteSummary         `json:"ai_gateway_routes,omitempty"`
 	ExtensionPolicy           ExtensionPolicySummary `json:"extension_policy"`
@@ -584,29 +584,16 @@ func (m *MeshInspector) inspectGateway(ctx context.Context, opts StatusOptions, 
 		}
 	}
 
-	// Check whether any Kubernetes Service exposes NodePort 30880 (mapped to host 8080 in Kind)
-	if out, err := m.RunCommand(ctx, "kubectl", "get", "svc", "-A", "-o", "json"); err == nil {
+	// Discover the Envoy proxy Service owned by the target Gateway dynamically.
+	if out, err := m.RunCommand(ctx, "kubectl", "get", "svc", "-n", "envoy-gateway-system",
+		"-l", fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", opts.GatewayName),
+		"-o", "json"); err == nil {
 		var svcList struct {
-			Items []struct {
-				Metadata struct {
-					Name      string `json:"name"`
-					Namespace string `json:"namespace"`
-				} `json:"metadata"`
-				Spec struct {
-					Ports []struct {
-						NodePort int32 `json:"nodePort"`
-						Port     int32 `json:"port"`
-					} `json:"ports"`
-				} `json:"spec"`
-			} `json:"items"`
+			Items []gatewayServiceItem `json:"items"`
 		}
 		if json.Unmarshal(out, &svcList) == nil {
-			for _, svc := range svcList.Items {
-				for _, p := range svc.Spec.Ports {
-					if p.NodePort == 30880 {
-						report.Gateway.GatewayNodePort30880 = fmt.Sprintf("%s/%s (port %d -> nodePort 30880)", svc.Metadata.Namespace, svc.Metadata.Name, p.Port)
-					}
-				}
+			if svc, ok := selectGatewayService(svcList.Items, opts.Namespace); ok {
+				report.Gateway.GatewayService = formatGatewayServiceSummary(svc, opts.GatewayPort)
 			}
 		}
 	}
@@ -1217,7 +1204,7 @@ func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []Dia
 			Severity:  SeverityFail,
 			Component: "Gateway",
 			Message:   fmt.Sprintf("Envoy Gateway resource '%s/%s' does not exist (only controllers installed).", opts.Namespace, opts.GatewayName),
-			Hint:      "Run 'oscar-im init' to deploy the Envoy Gateway data plane and bind port 8080/30880.",
+			Hint:      "Run 'oscar-im init' to deploy the Envoy Gateway data plane.",
 		})
 	} else {
 		findings = append(findings, DiagnosticFinding{
@@ -1227,12 +1214,12 @@ func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []Dia
 		})
 	}
 
-	if report.Gateway.GatewayNodePort30880 == "" {
+	if report.Gateway.GatewayService == "" {
 		findings = append(findings, DiagnosticFinding{
 			Severity:  SeverityFail,
 			Component: "IngressPort",
-			Message:   fmt.Sprintf("No Kubernetes Service binds NodePort 30880 (localhost:%d will reset connections).", opts.GatewayPort),
-			Hint:      "Run 'oscar-im init' to provision EnvoyProxy with NodePort 30880.",
+			Message:   fmt.Sprintf("No Envoy Gateway proxy Service found in 'envoy-gateway-system' for gateway '%s/%s'.", opts.Namespace, opts.GatewayName),
+			Hint:      "Run 'oscar-im init' to provision the EnvoyProxy and Gateway data plane.",
 		})
 	}
 
@@ -1357,4 +1344,109 @@ func emptyFallback(val, fallback string) string {
 		return fallback
 	}
 	return val
+}
+
+type gatewayServicePort struct {
+	NodePort int32 `json:"nodePort"`
+	Port     int32 `json:"port"`
+}
+
+type gatewayServiceItem struct {
+	Metadata struct {
+		Name      string            `json:"name"`
+		Namespace string            `json:"namespace"`
+		Labels    map[string]string `json:"labels"`
+	} `json:"metadata"`
+	Spec struct {
+		Type      string               `json:"type"`
+		ClusterIP string               `json:"clusterIP"`
+		Ports     []gatewayServicePort `json:"ports"`
+	} `json:"spec"`
+	Status struct {
+		LoadBalancer struct {
+			Ingress []struct {
+				IP       string `json:"ip"`
+				Hostname string `json:"hostname"`
+			} `json:"ingress"`
+		} `json:"loadBalancer"`
+	} `json:"status"`
+}
+
+func selectGatewayService(items []gatewayServiceItem, targetNamespace string) (gatewayServiceItem, bool) {
+	var fallback *gatewayServiceItem
+	for i := range items {
+		item := items[i]
+		ownerNS := item.Metadata.Labels["gateway.envoyproxy.io/owning-gateway-namespace"]
+		if ownerNS == targetNamespace && targetNamespace != "" {
+			return item, true
+		}
+		if ownerNS == "" && fallback == nil {
+			copyItem := item
+			fallback = &copyItem
+		}
+	}
+	if fallback != nil {
+		return *fallback, true
+	}
+	return gatewayServiceItem{}, false
+}
+
+func formatGatewayServiceSummary(svc gatewayServiceItem, gatewayPort int) string {
+	ns := svc.Metadata.Namespace
+	if ns == "" {
+		ns = "envoy-gateway-system"
+	}
+	name := svc.Metadata.Name
+
+	var selectedPort gatewayServicePort
+	if len(svc.Spec.Ports) > 0 {
+		selectedPort = svc.Spec.Ports[0]
+		for _, p := range svc.Spec.Ports {
+			if p.Port == int32(gatewayPort) {
+				selectedPort = p
+				break
+			}
+		}
+	}
+
+	svcType := svc.Spec.Type
+	if svcType == "" {
+		if selectedPort.NodePort > 0 {
+			svcType = "NodePort"
+		} else {
+			svcType = "ClusterIP"
+		}
+	}
+
+	switch svcType {
+	case "LoadBalancer":
+		addr := ""
+		for _, ing := range svc.Status.LoadBalancer.Ingress {
+			if ing.IP != "" {
+				addr = ing.IP
+				break
+			}
+			if ing.Hostname != "" {
+				addr = ing.Hostname
+				break
+			}
+		}
+		if addr != "" {
+			if selectedPort.Port == 0 {
+				return fmt.Sprintf("%s/%s (LoadBalancer, %s)", ns, name, addr)
+			}
+			return fmt.Sprintf("%s/%s (LoadBalancer, %s:%d)", ns, name, addr, selectedPort.Port)
+		}
+		return fmt.Sprintf("%s/%s (LoadBalancer, external=pending, port %d)", ns, name, selectedPort.Port)
+	case "NodePort":
+		if selectedPort.NodePort > 0 {
+			return fmt.Sprintf("%s/%s (NodePort, port %d -> nodePort %d)", ns, name, selectedPort.Port, selectedPort.NodePort)
+		}
+		return fmt.Sprintf("%s/%s (NodePort, port %d)", ns, name, selectedPort.Port)
+	default:
+		if svc.Spec.ClusterIP != "" {
+			return fmt.Sprintf("%s/%s (%s, %s:%d)", ns, name, svcType, svc.Spec.ClusterIP, selectedPort.Port)
+		}
+		return fmt.Sprintf("%s/%s (%s, port %d)", ns, name, svcType, selectedPort.Port)
+	}
 }

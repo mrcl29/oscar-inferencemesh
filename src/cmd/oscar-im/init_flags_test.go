@@ -78,6 +78,64 @@ func TestRegisterInitFlags(t *testing.T) {
 			t.Fatalf("got http=%d grpc=%d replicas=%d, want 9191/9102/2", opts.httpPort, opts.grpcPort, opts.replicas)
 		}
 	})
+
+	t.Run("gateway service type and optional node port defaults", func(t *testing.T) {
+		fs := flag.NewFlagSet("init", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var opts initOptions
+		registerInitFlags(fs, &opts, defaults)
+
+		if err := fs.Parse(nil); err != nil {
+			t.Fatalf("unexpected parse error: %v", err)
+		}
+		if opts.gatewayServiceType != "NodePort" {
+			t.Fatalf("gatewayServiceType = %q, want %q", opts.gatewayServiceType, "NodePort")
+		}
+		if opts.gatewayNodePort != 0 {
+			t.Fatalf("gatewayNodePort = %d, want 0", opts.gatewayNodePort)
+		}
+	})
+
+	t.Run("accepts GATEWAY_NODE_PORT env var", func(t *testing.T) {
+		t.Setenv("GATEWAY_NODE_PORT", "30880")
+		fs := flag.NewFlagSet("init", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var opts initOptions
+		registerInitFlags(fs, &opts, defaults)
+
+		if err := fs.Parse(nil); err != nil {
+			t.Fatalf("unexpected parse error: %v", err)
+		}
+		if opts.gatewayNodePort != 30880 {
+			t.Fatalf("gatewayNodePort = %d, want 30880", opts.gatewayNodePort)
+		}
+	})
+
+	t.Run("accepts explicit --gateway-service-type and --gateway-node-port", func(t *testing.T) {
+		fs := flag.NewFlagSet("init", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		var opts initOptions
+		registerInitFlags(fs, &opts, defaults)
+
+		if err := fs.Parse([]string{"--gateway-service-type", "LoadBalancer"}); err != nil {
+			t.Fatalf("unexpected parse error: %v", err)
+		}
+		if opts.gatewayServiceType != "LoadBalancer" || opts.gatewayNodePort != 0 {
+			t.Fatalf("got type=%q nodePort=%d, want LoadBalancer/0", opts.gatewayServiceType, opts.gatewayNodePort)
+		}
+
+		fs2 := flag.NewFlagSet("init", flag.ContinueOnError)
+		fs2.SetOutput(io.Discard)
+		var opts2 initOptions
+		registerInitFlags(fs2, &opts2, defaults)
+
+		if err := fs2.Parse([]string{"--gateway-service-type", "NodePort", "--gateway-node-port", "30880"}); err != nil {
+			t.Fatalf("unexpected parse error: %v", err)
+		}
+		if opts2.gatewayServiceType != "NodePort" || opts2.gatewayNodePort != 30880 {
+			t.Fatalf("got type=%q nodePort=%d, want NodePort/30880", opts2.gatewayServiceType, opts2.gatewayNodePort)
+		}
+	})
 }
 
 func TestIsUnpinnedOrLocalImage(t *testing.T) {

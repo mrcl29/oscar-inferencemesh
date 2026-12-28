@@ -86,6 +86,7 @@ type GatewayDataPlaneOptions struct {
 	GatewayNamespace   string
 	GatewayPort        int
 	GatewayServiceType string
+	GatewayNodePort    int
 	DiskManifestPath   string
 	Force              bool
 }
@@ -329,7 +330,11 @@ func (d *DefaultKubeDeployer) DeployGateway(ctx context.Context, force bool) err
 
 // DeployGatewayDataPlane deploys the GatewayClass, EnvoyProxy, and Gateway listener resources.
 func (d *DefaultKubeDeployer) DeployGatewayDataPlane(ctx context.Context, opts GatewayDataPlaneOptions) error {
-	gwName, gwNS, gwPort, svcType := normalizeGatewayDataPlaneOpts(opts)
+	if err := ValidateGatewayDataPlaneOptions(opts); err != nil {
+		return err
+	}
+
+	gwName, gwNS, gwPort, svcType, gwNodePort := normalizeGatewayDataPlaneOpts(opts)
 
 	if !opts.Force {
 		if _, gwErr := d.CommandRunner(ctx, nil, "kubectl", "get", "gateway", gwName, "-n", gwNS); gwErr == nil {
@@ -348,10 +353,11 @@ func (d *DefaultKubeDeployer) DeployGatewayDataPlane(ctx context.Context, opts G
 	}
 
 	rendered := manifests.RenderManifest(rawYAML, map[string]string{
-		"GATEWAY_NAME":         gwName,
-		"GATEWAY_NAMESPACE":    gwNS,
-		"GATEWAY_PORT":         strconv.Itoa(gwPort),
-		"GATEWAY_SERVICE_TYPE": svcType,
+		"GATEWAY_NAME":          gwName,
+		"GATEWAY_NAMESPACE":     gwNS,
+		"GATEWAY_PORT":          strconv.Itoa(gwPort),
+		"GATEWAY_SERVICE_TYPE":  svcType,
+		"GATEWAY_SERVICE_PATCH": renderGatewayServicePatch(svcType, gwPort, gwNodePort),
 	})
 
 	if out, err := d.CommandRunner(ctx, []byte(rendered), "kubectl", "apply", "-f", "-"); err != nil {
@@ -391,7 +397,7 @@ func (d *DefaultKubeDeployer) waitForEnvoyDataPlane(ctx context.Context, gwName 
 
 // RemoveGatewayDataPlane deletes the Gateway and EnvoyProxy resources for the configured Gateway.
 func (d *DefaultKubeDeployer) RemoveGatewayDataPlane(ctx context.Context, opts GatewayDataPlaneOptions) error {
-	gwName, gwNS, _, _ := normalizeGatewayDataPlaneOpts(opts)
+	gwName, gwNS, _, _, _ := normalizeGatewayDataPlaneOpts(opts)
 	if out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "gateway", gwName, "-n", gwNS, "--ignore-not-found=true"); err != nil {
 		return fmt.Errorf("failed to delete Gateway %s/%s: %w (%s)", gwNS, gwName, err, string(out))
 	}
@@ -464,7 +470,7 @@ func (d *DefaultKubeDeployer) DisconnectModelRoute(ctx context.Context, opts Mod
 	return nil
 }
 
-func normalizeGatewayDataPlaneOpts(opts GatewayDataPlaneOptions) (name, ns string, port int, svcType string) {
+func normalizeGatewayDataPlaneOpts(opts GatewayDataPlaneOptions) (name, ns string, port int, svcType string, nodePort int) {
 	name = opts.GatewayName
 	if name == "" {
 		name = "envoy-ai-gateway"
@@ -481,7 +487,41 @@ func normalizeGatewayDataPlaneOpts(opts GatewayDataPlaneOptions) (name, ns strin
 	if svcType == "" {
 		svcType = "NodePort"
 	}
-	return name, ns, port, svcType
+	return name, ns, port, svcType, opts.GatewayNodePort
+}
+
+// ValidateGatewayDataPlaneOptions checks that the requested Envoy proxy Service type and optional NodePort are valid.
+func ValidateGatewayDataPlaneOptions(opts GatewayDataPlaneOptions) error {
+	_, _, _, svcType, nodePort := normalizeGatewayDataPlaneOpts(opts)
+	switch svcType {
+	case "NodePort", "LoadBalancer", "ClusterIP":
+	default:
+		return fmt.Errorf("unsupported gateway service type %q (must be NodePort, LoadBalancer, or ClusterIP)", svcType)
+	}
+	if nodePort < 0 || (nodePort > 0 && (nodePort < 30000 || nodePort > 32767)) {
+		return fmt.Errorf("gateway nodePort must be 0 (auto-assign) or in range 30000-32767, got %d", nodePort)
+	}
+	if nodePort > 0 && svcType != "NodePort" {
+		return fmt.Errorf("gateway nodePort %d is only valid when gateway service type is NodePort (got %q)", nodePort, svcType)
+	}
+	return nil
+}
+
+func renderGatewayServicePatch(svcType string, gwPort, gwNodePort int) string {
+	if svcType != "NodePort" || gwNodePort <= 0 {
+		return ""
+	}
+	return fmt.Sprintf(`
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+                - name: http-%d
+                  port: %d
+                  targetPort: %d
+                  nodePort: %d
+                  protocol: TCP`, gwPort, gwPort, gwPort, gwNodePort)
 }
 
 func normalizeModelRouteOpts(opts ModelRouteOptions) ModelRouteOptions {
