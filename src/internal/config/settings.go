@@ -104,9 +104,6 @@ func (s Settings) Validate() error {
 	if s.DefaultBackendPort < 1 || s.DefaultBackendPort > 65535 {
 		return fmt.Errorf("default_backend_port must be in 1..65535, got %d", s.DefaultBackendPort)
 	}
-	if strings.TrimSpace(s.ModelName) == "" {
-		return fmt.Errorf("model_name must not be empty")
-	}
 	if strings.TrimSpace(s.Namespace) == "" {
 		return fmt.Errorf("namespace must not be empty")
 	}

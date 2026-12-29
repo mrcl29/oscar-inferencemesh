@@ -162,6 +162,11 @@ func handleStatus(args []string) {
 	fs.IntVar(&opts.GatewayPort, "gateway-port", 8080, "Local Envoy Gateway ingress port")
 	fs.BoolVar(&jsonOut, "json", false, "Print full diagnostic report as JSON")
 	_ = fs.Parse(args)
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "model" {
+			opts.ExplicitModel = true
+		}
+	})
 
 	settings := buildCLISettings(fileCfg, opts.OscarEndpoint, opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
@@ -310,6 +315,28 @@ func printStatusReport(r k8s.MeshStatusReport) {
 			v.Picker.TotalRequestsProcessed, v.Picker.RecentDecisionsBuffered)
 		fmt.Printf("  - EPP->OSCAR State:  connected=%v (mode=%s)\n",
 			v.Autoscaler.OscarCluster.Connected, v.Autoscaler.OscarCluster.AdapterMode)
+		if v.Autoscaler.DynamicModelDiscovery {
+			monitored := "none (waiting for oscar-im model add)"
+			if len(v.Autoscaler.ConnectedModels) > 0 {
+				monitored = strings.Join(v.Autoscaler.ConnectedModels, ", ")
+			}
+			fmt.Printf("  - Monitored Models:  %s\n", monitored)
+			if len(v.Autoscaler.Models) > 1 {
+				for _, ms := range v.Autoscaler.Models {
+					boundsStr := "unconfigured"
+					if ms.OscarScaleBounds != nil && ms.OscarScaleBounds.Configured {
+						boundsStr = fmt.Sprintf("min=%d, max=%d", ms.OscarScaleBounds.MinReplicas, ms.OscarScaleBounds.MaxReplicas)
+					}
+					reason := "pending"
+					if ms.LastScalingDecision != nil && ms.LastScalingDecision.Reason != "" {
+						reason = ms.LastScalingDecision.Reason
+					} else if ms.LastError != "" {
+						reason = ms.LastError
+					}
+					fmt.Printf("      * %-28s [%s] %s\n", ms.ServiceName, boundsStr, reason)
+				}
+			}
+		}
 		if v.Autoscaler.OscarScaleBounds != nil && v.Autoscaler.OscarScaleBounds.Configured {
 			fmt.Printf("  - OSCAR ScaleBounds: min=%d, max=%d\n",
 				v.Autoscaler.OscarScaleBounds.MinReplicas, v.Autoscaler.OscarScaleBounds.MaxReplicas)

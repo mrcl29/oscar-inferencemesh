@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"math"
 	"sort"
 	"strconv"
@@ -389,6 +390,7 @@ type EndpointPickerService struct {
 
 	mu               sync.RWMutex
 	coldStartTrigger func(context.Context, string) error
+	activityRecorder func(string)
 	totalProcessed   int
 	history          []domain.RoutingDecision
 }
@@ -400,12 +402,32 @@ func (s *EndpointPickerService) SetColdStartTrigger(fn func(context.Context, str
 	s.coldStartTrigger = fn
 }
 
+// SetActivityRecorder registers a callback invoked whenever a request is routed to a model.
+func (s *EndpointPickerService) SetActivityRecorder(fn func(string)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.activityRecorder = fn
+}
+
+func (s *EndpointPickerService) recordActivity(modelName string) {
+	s.mu.RLock()
+	fn := s.activityRecorder
+	s.mu.RUnlock()
+	if fn != nil {
+		fn(modelName)
+	}
+}
+
 func (s *EndpointPickerService) triggerColdStart(ctx context.Context, modelName string) {
 	s.mu.RLock()
 	fn := s.coldStartTrigger
 	s.mu.RUnlock()
-	if fn != nil {
-		_ = fn(ctx, modelName)
+	if fn == nil {
+		return
+	}
+	log.Printf("[EPP-ColdStart] Triggering cold start for model %q (0 ready workers)", modelName)
+	if err := fn(ctx, modelName); err != nil {
+		log.Printf("[EPP-ColdStart] Cold start failed for model %q: %v", modelName, err)
 	}
 }
 
@@ -509,6 +531,7 @@ func (s *EndpointPickerService) ProcessRequest(
 	}
 	metricsMap := s.metrics.CollectAll(ctx, endpoints)
 	decision := s.selector.SelectEndpoint(reqCtx, endpoints, metricsMap)
+	s.recordActivity(reqCtx.Model)
 
 	s.mu.Lock()
 	s.totalProcessed++

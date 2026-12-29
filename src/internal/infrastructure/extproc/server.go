@@ -73,6 +73,7 @@ func NewServer(
 ) *Server {
 	if picker != nil && autoscaler != nil {
 		picker.SetColdStartTrigger(autoscaler.RequestColdStart)
+		picker.SetActivityRecorder(autoscaler.RecordRequestActivity)
 	}
 	return &Server{
 		settings:   settings,
@@ -143,6 +144,10 @@ func (s *Server) SimulateRequest(
 // Handler returns the http.Handler Multiplexer for the EPP verification server.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
+	reportedModel := s.settings.ModelName
+	if reportedModel == "" {
+		reportedModel = "dynamic"
+	}
 
 	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -152,7 +157,7 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status": "healthy",
 			"mode":   s.settings.RoutingMode,
-			"model":  s.settings.ModelName,
+			"model":  reportedModel,
 		}, nil)
 	})
 
@@ -164,7 +169,7 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, http.StatusOK, map[string]string{
 			"status": "alive",
 			"mode":   s.settings.RoutingMode,
-			"model":  s.settings.ModelName,
+			"model":  reportedModel,
 		}, nil)
 	})
 
@@ -184,7 +189,7 @@ func (s *Server) Handler() http.Handler {
 			"status":     statusText,
 			"grpc_ready": ready,
 			"mode":       s.settings.RoutingMode,
-			"model":      s.settings.ModelName,
+			"model":      reportedModel,
 		}, nil)
 	})
 

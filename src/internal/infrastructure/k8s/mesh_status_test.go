@@ -372,3 +372,71 @@ func TestMeshInspectorGatewayServiceDiscovery(t *testing.T) {
 		})
 	}
 }
+
+func TestMeshInspectorResolvesActiveGatewayModelAndMultiModelEPPTargets(t *testing.T) {
+	inspector := &MeshInspector{
+		RunCommand: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			joined := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "config current-context"):
+				return []byte("kind-oscar-test\n"), nil
+			case strings.Contains(joined, "cluster-info"):
+				return []byte("Kubernetes control plane is running\n"), nil
+			case strings.Contains(joined, "get aigatewayroutes"):
+				return []byte(`{"items":[
+					{"metadata":{"name":"qwen-ai-route","namespace":"oscar-svc"},"spec":{"parentRefs":[{"name":"envoy-ai-gateway"}],"rules":[{"matches":[{"headers":[{"name":"x-ai-eg-model","value":"qwen2-5-05b-instruct"}]}],"backendRefs":[{"name":"qwen2-5-05b-instruct-pool"}]}]},"status":{"conditions":[{"type":"Accepted","status":"True"}]}},
+					{"metadata":{"name":"mistral-ai-route","namespace":"oscar-svc"},"spec":{"parentRefs":[{"name":"envoy-ai-gateway"}],"rules":[{"matches":[{"headers":[{"name":"x-ai-eg-model","value":"mistral-7b"}]}],"backendRefs":[{"name":"mistral-7b-pool"}]}]},"status":{"conditions":[{"type":"Accepted","status":"True"}]}}
+				]}`), nil
+			case strings.Contains(joined, "get deployment envoy-gateway"), strings.Contains(joined, "get deployment ai-gateway-controller"), strings.Contains(joined, "get deployment oscar-inferencemesh-epp"):
+				return []byte(`{"spec":{"replicas":1},"status":{"readyReplicas":1}}`), nil
+			case strings.Contains(joined, "get gateways -A"):
+				return []byte(`{"items":[{"metadata":{"name":"envoy-ai-gateway","namespace":"oscar-svc"},"spec":{"gatewayClassName":"eg"},"status":{"conditions":[{"type":"Programmed","status":"True"}]}}]}`), nil
+			case strings.Contains(joined, "get pods -n oscar-svc -l app.kubernetes.io/name=qwen2-5-05b-instruct"):
+				return []byte(`{"items":[{"metadata":{"name":"qwen-pod-1","labels":{"app.kubernetes.io/component":"llminferenceservice-workload"}},"status":{"phase":"Running","podIP":"10.244.0.62","containerStatuses":[{"name":"main","ready":true}]}}]}`), nil
+			case strings.Contains(joined, "get pods -n oscar-svc -l app.kubernetes.io/name=mistral-7b"):
+				return []byte(`{"items":[{"metadata":{"name":"mistral-pod-1","labels":{"app.kubernetes.io/component":"llminferenceservice-workload"}},"status":{"phase":"Running","podIP":"10.244.0.63","containerStatuses":[{"name":"main","ready":true}]}}]}`), nil
+			case strings.Contains(joined, "get llminferenceservice qwen2-5-05b-instruct"):
+				return []byte(`{"spec":{"replicas":1}}`), nil
+			case strings.Contains(joined, "get llminferenceservice mistral-7b"):
+				return []byte(`{"spec":{"replicas":1}}`), nil
+			case strings.Contains(joined, "get pods -n oscar-svc -l app.kubernetes.io/name=oscar-inferencemesh-epp"):
+				return []byte(`{"items":[{"metadata":{"name":"epp-pod"},"status":{"phase":"Running","podIP":"10.244.0.34"}}]}`), nil
+			default:
+				return []byte(`{"items":[]}`), nil
+			}
+		},
+		OscarClient: stubOscarClient{
+			cluster: domain.OscarClusterStatus{
+				Connected:       true,
+				ClusterID:       "local",
+				AdapterMode:     "oscar-rest",
+				RawServiceTable: []string{"qwen2-5-05b-instruct", "mistral-7b"},
+			},
+			svc: &domain.OscarServiceSummary{Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "kserve"},
+		},
+		EndpointDiscovery: stubDiscovery{
+			endpoints: []domain.WorkerEndpoint{{Name: "qwen-pod-1", Address: "10.244.0.62", Port: 8000, Ready: true}},
+		},
+		FetchEPPVerify: func(context.Context, string, string, int, bool) ([]byte, string, error) {
+			return []byte(`{"status":"ok","mode":"least_kv_cache","autoscaler":{"dynamic_model_discovery":true,"connected_models":["mistral-7b","qwen2-5-05b-instruct"],"oscar_cluster":{"connected":true,"adapter_mode":"oscar-rest"},"last_scaling_decision":{"action":"no_op","reason":"steady"}}}`), "cluster", nil
+		},
+		CheckLocalTCP: func(string) bool { return true },
+	}
+
+	report := inspector.Inspect(context.Background(), StatusOptions{
+		Namespace:     "oscar-svc",
+		ModelName:     "llama-3-8b",
+		ExplicitModel: false,
+	})
+	if report.ModelName != "qwen2-5-05b-instruct" {
+		t.Fatalf("expected stale non-explicit model 'llama-3-8b' to resolve to 'qwen2-5-05b-instruct', got %q", report.ModelName)
+	}
+	if len(report.ConnectedModels) != 2 {
+		t.Fatalf("expected 2 connected models, got %d", len(report.ConnectedModels))
+	}
+	for _, cm := range report.ConnectedModels {
+		if !cm.IsEPPDefaultTarget {
+			t.Fatalf("expected multi-model dynamic EPP to mark %q as EPP target, got %+v", cm.ModelName, cm)
+		}
+	}
+}

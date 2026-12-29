@@ -186,11 +186,30 @@ func TestDeployEPP_ApplyEmbeddedManifest(t *testing.T) {
 		`oscar-inferencemesh.io/auth-secret-sha256: "none"`,
 		`oscar-inferencemesh.io/federation-secret-sha256: "none"`,
 		`resources: ["leases"]`,
+		`apiGroups: ["aigateway.envoyproxy.io"]`,
+		`resources: ["aigatewayroutes"]`,
+		`apiGroups: ["inference.networking.k8s.io"]`,
+		`resources: ["inferencepools"]`,
+		`apiGroups: ["serving.kserve.io"]`,
+		`resources: ["llminferenceservices"]`,
+		`verbs: ["get", "patch"]`,
 		`name: POD_NAME`,
 		`defaultMode: 0440`,
 	} {
 		if !strings.Contains(manifestStr, want) {
 			t.Fatalf("expected snippet %q in rendered EPP manifest:\n%s", want, manifestStr)
+		}
+	}
+	if strings.Contains(manifestStr, "EPP_MODEL_NAME") {
+		t.Fatalf("did not expect static EPP_MODEL_NAME in rendered EPP manifest:\n%s", manifestStr)
+	}
+	if idx := strings.Index(manifestStr, `resources: ["llminferenceservices"]`); idx >= 0 {
+		snippet := manifestStr[idx:]
+		if end := strings.Index(snippet, "\n  - "); end >= 0 {
+			snippet = snippet[:end]
+		}
+		if strings.Contains(snippet, "delete") || strings.Contains(snippet, "create") {
+			t.Fatalf("llminferenceservices RBAC rule must not grant create/delete:\n%s", snippet)
 		}
 	}
 	if !rolloutChecked {

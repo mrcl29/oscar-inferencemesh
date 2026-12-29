@@ -515,3 +515,237 @@ func TestE2E_09_StreamingTTFTBenchmarkHarness(t *testing.T) {
 		t.Fatalf("expected 4 CSV lines (header + 3 samples), got %d", len(lines))
 	}
 }
+
+type e2eMultiModelDiscovery struct {
+	mu        sync.Mutex
+	endpoints map[string][]domain.WorkerEndpoint
+	connected []string
+}
+
+func (d *e2eMultiModelDiscovery) ListEndpoints(_ context.Context, modelName string) ([]domain.WorkerEndpoint, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	eps := d.endpoints[modelName]
+	out := make([]domain.WorkerEndpoint, len(eps))
+	copy(out, eps)
+	return out, nil
+}
+
+func (d *e2eMultiModelDiscovery) ListConnectedModels(context.Context) ([]string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	out := make([]string, len(d.connected))
+	copy(out, d.connected)
+	return out, nil
+}
+
+func (d *e2eMultiModelDiscovery) setConnected(models []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.connected = models
+}
+
+func TestE2E_MultiModelDynamicGatewayAutoscaling(t *testing.T) {
+	qwenWorker := newMockVLLMWorker(t, "qwen-w0", 0.95, 6, 1)
+	mistralWorker := newMockVLLMWorker(t, "mistral-w0", 0.92, 7, 1)
+
+	disc := &e2eMultiModelDiscovery{
+		endpoints: map[string][]domain.WorkerEndpoint{
+			"qwen2-5-05b-instruct": {qwenWorker.endpoint("qwen2-5-05b-instruct")},
+			"mistral-7b":           {mistralWorker.endpoint("mistral-7b")},
+		},
+		connected: []string{"qwen2-5-05b-instruct"},
+	}
+
+	mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
+		"qwen2-5-05b-instruct": {
+			"name":       "qwen2-5-05b-instruct",
+			"cluster_id": "local",
+			"kserve":     map[string]any{"type": "llm_inference", "min_scale": 1, "max_scale": 3},
+		},
+		"mistral-7b": {
+			"name":       "mistral-7b",
+			"cluster_id": "local",
+			"kserve":     map[string]any{"type": "llm_inference", "min_scale": 1, "max_scale": 3},
+		},
+	})
+
+	settings := config.Settings{
+		Namespace:      "oscar-svc",
+		RoutingMode:    "composite_score",
+		OscarEndpoint:  mockOsc.server.URL,
+		OscarClusterID: "local",
+	}
+	collector := metrics.NewVllmPrometheusAdapter(settings)
+	t.Cleanup(collector.Close)
+	picker := application.NewEndpointPickerService(disc, collector, application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second))
+	policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+		KVCacheUpscaleThreshold:   0.80,
+		KVCacheDownscaleThreshold: 0.30,
+		WaitingQueueUpscaleThresh: 5,
+		ScaleUpCooldown:           5 * time.Minute,
+		ScaleDownCooldown:         5 * time.Minute,
+		MetricsMaxAge:             10 * time.Second,
+	})
+	orch := application.NewAutoscalerOrchestrator("", disc, collector, policy, oscar.NewControlPlaneAdapter(settings))
+	orch.SetConnectedModelDiscovery(disc)
+	stack := startRealEPPStack(t, settings, picker, orch)
+
+	readVerify := func() extproc.VerificationReport {
+		resp, err := http.Get(stack.httpServer.URL + "/verify")
+		if err != nil {
+			t.Fatalf("GET /verify failed: %v", err)
+		}
+		defer resp.Body.Close()
+		var rep extproc.VerificationReport
+		if err := json.NewDecoder(resp.Body).Decode(&rep); err != nil {
+			t.Fatalf("decode /verify failed: %v", err)
+		}
+		return rep
+	}
+
+	// Cycle 1: only qwen connected -> scales qwen 1->2.
+	orch.ReconcileOnce(context.Background())
+	rep := readVerify()
+	if !rep.Autoscaler.DynamicModelDiscovery || len(rep.Autoscaler.ConnectedModels) != 1 || rep.Autoscaler.ConnectedModels[0] != "qwen2-5-05b-instruct" {
+		t.Fatalf("unexpected verify connected models after cycle 1: %+v", rep.Autoscaler)
+	}
+	if got := len(rep.Autoscaler.Models); got != 1 {
+		t.Fatalf("expected 1 model entry, got %d", got)
+	}
+
+	// Cycle 2: add mistral-7b dynamically while qwen is in cooldown -> mistral scales 1->2 independently.
+	disc.setConnected([]string{"mistral-7b", "qwen2-5-05b-instruct"})
+	orch.ReconcileOnce(context.Background())
+	rep = readVerify()
+	if len(rep.Autoscaler.ConnectedModels) != 2 || len(rep.Autoscaler.Models) != 2 {
+		t.Fatalf("expected 2 connected models after adding mistral-7b, got %+v", rep.Autoscaler)
+	}
+	if mockOsc.getPutCalls() != 2 {
+		t.Fatalf("expected 2 OSCAR PUT calls (1 qwen + 1 mistral), got %d", mockOsc.getPutCalls())
+	}
+
+	// Cycle 3: remove qwen2-5-05b-instruct -> pruned from /verify immediately.
+	disc.setConnected([]string{"mistral-7b"})
+	orch.ReconcileOnce(context.Background())
+	rep = readVerify()
+	if len(rep.Autoscaler.ConnectedModels) != 1 || rep.Autoscaler.ConnectedModels[0] != "mistral-7b" {
+		t.Fatalf("expected qwen pruned after removal, got %+v", rep.Autoscaler.ConnectedModels)
+	}
+}
+
+type e2eRecordingWorkloadScaler struct {
+	mu    sync.Mutex
+	calls []struct {
+		service string
+		desired int
+	}
+}
+
+func (s *e2eRecordingWorkloadScaler) ScaleWorkload(_ context.Context, serviceName string, desiredReplicas int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, struct {
+		service string
+		desired int
+	}{service: serviceName, desired: desiredReplicas})
+	return nil
+}
+
+func (s *e2eRecordingWorkloadScaler) snapshot() []struct {
+	service string
+	desired int
+} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]struct {
+		service string
+		desired int
+	}, len(s.calls))
+	copy(out, s.calls)
+	return out
+}
+
+func TestE2E_KServeWorkloadScalerScaleToZeroAndColdStart(t *testing.T) {
+	idleWorker := newMockVLLMWorker(t, "qwen-w0", 0.02, 0, 0)
+	disc := &e2eMultiModelDiscovery{
+		endpoints: map[string][]domain.WorkerEndpoint{
+			"qwen2-5-05b-instruct": {idleWorker.endpoint("qwen2-5-05b-instruct")},
+		},
+		connected: []string{"qwen2-5-05b-instruct"},
+	}
+
+	mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
+		"qwen2-5-05b-instruct": {
+			"name":       "qwen2-5-05b-instruct",
+			"cluster_id": "local",
+			"model_serving": map[string]any{
+				"llm_inference": map[string]any{
+					"source":    "oci://example/qwen",
+					"min_scale": 0,
+					"max_scale": 2,
+				},
+			},
+		},
+	})
+
+	settings := config.Settings{
+		Namespace:      "oscar-svc",
+		RoutingMode:    "composite_score",
+		OscarEndpoint:  mockOsc.server.URL,
+		OscarClusterID: "local",
+	}
+	collector := metrics.NewVllmPrometheusAdapter(settings)
+	t.Cleanup(collector.Close)
+	picker := application.NewEndpointPickerService(disc, collector, application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second))
+	policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+		KVCacheUpscaleThreshold:   0.80,
+		KVCacheDownscaleThreshold: 0.30,
+		WaitingQueueUpscaleThresh: 5,
+		ScaleUpCooldown:           0,
+		ScaleDownCooldown:         0,
+		MetricsMaxAge:             10 * time.Second,
+	})
+	scaler := &e2eRecordingWorkloadScaler{}
+	orch := application.NewAutoscalerOrchestrator("", disc, collector, policy, oscar.NewControlPlaneAdapter(settings))
+	orch.SetConnectedModelDiscovery(disc)
+	orch.SetWorkloadScaler(scaler)
+	orch.SetColdStartCoordinator(application.NewColdStartCoordinator(30*time.Second, 3))
+	stack := startRealEPPStack(t, settings, picker, orch)
+	_ = stack
+
+	// 1. Idle worker scales down 1 -> 0 via WorkloadScaler with 0 OSCAR PUTs.
+	dec := orch.ReconcileOnce(context.Background())
+	if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
+		t.Fatalf("expected applied scale_down 1->0, got %+v", dec)
+	}
+
+	// 2. Pool now has 0 ready endpoints; concurrent cold-start demand coalesces into 1 call 0 -> 1.
+	disc.mu.Lock()
+	disc.endpoints["qwen2-5-05b-instruct"] = nil
+	disc.mu.Unlock()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_ = orch.RequestColdStart(context.Background(), "qwen2-5-05b-instruct")
+		}()
+	}
+	wg.Wait()
+
+	calls := scaler.snapshot()
+	if len(calls) != 2 || calls[0].desired != 0 || calls[1].desired != 1 {
+		t.Fatalf("expected [0, 1] workload scaler calls, got %+v", calls)
+	}
+	if mockOsc.getPutCalls() != 0 {
+		t.Fatalf("expected 0 OSCAR PUT calls (OSCAR read-only policy), got %d", mockOsc.getPutCalls())
+	}
+
+	// 3. Verify OSCAR's min_scale remained untouched (0).
+	svc, err := oscar.NewControlPlaneAdapter(settings).GetService(context.Background(), "qwen2-5-05b-instruct")
+	if err != nil || svc == nil || svc.MinReplicas != 0 || svc.MaxReplicas != 2 {
+		t.Fatalf("expected OSCAR bounds untouched [0,2], got svc=%+v err=%v", svc, err)
+	}
+}

@@ -4,9 +4,9 @@ This directory contains the `main` package and composition root for the OSCAR In
 
 ## Files
 
-| File                                                                            | Type      | Description                                                                                                                                                              |
-| :------------------------------------------------------------------------------ | :-------- | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`main.go`](main.go) | Go Source | Wires the Hexagonal ports and adapters (`k8s`, `metrics`, `oscar`, `application`, `extproc`) and supports `--self-check` one-shot verification or HTTP server execution. |
+| File                 | Type      | Description                                                                                                                                                                                                                        |
+| :------------------- | :-------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`main.go`](main.go) | Go Source | Wires the Hexagonal ports and adapters (`k8s` discovery, `KServeWorkloadScaler`, `metrics`, read-only `oscar` policy bounds, `application`, `extproc`) and supports `--self-check` one-shot verification or HTTP server execution. |
 
 ## Usage
 

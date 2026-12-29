@@ -179,9 +179,31 @@ func TestE2E_02_MeshLifecycleDeployerContract(t *testing.T) {
 			t.Fatalf("missing %q in rendered EPP manifest", want)
 		}
 	}
-	for _, forbidden := range []string{"EPP_MIN_REPLICAS", "EPP_MAX_REPLICAS"} {
+	for _, forbidden := range []string{"EPP_MIN_REPLICAS", "EPP_MAX_REPLICAS", "EPP_MODEL_NAME"} {
 		if strings.Contains(eppYAML, forbidden) {
 			t.Fatalf("did not expect %q in rendered EPP manifest", forbidden)
+		}
+	}
+	for _, wantRBAC := range []string{
+		`apiGroups: ["aigateway.envoyproxy.io"]`,
+		`resources: ["aigatewayroutes"]`,
+		`apiGroups: ["inference.networking.k8s.io"]`,
+		`resources: ["inferencepools"]`,
+		`apiGroups: ["serving.kserve.io"]`,
+		`resources: ["llminferenceservices"]`,
+		`verbs: ["get", "patch"]`,
+	} {
+		if !strings.Contains(eppYAML, wantRBAC) {
+			t.Fatalf("missing RBAC %q in rendered EPP manifest", wantRBAC)
+		}
+	}
+	if idx := strings.Index(eppYAML, `resources: ["llminferenceservices"]`); idx >= 0 {
+		snippet := eppYAML[idx:]
+		if end := strings.Index(snippet, "\n  - "); end >= 0 {
+			snippet = snippet[:end]
+		}
+		if strings.Contains(snippet, "delete") || strings.Contains(snippet, "create") {
+			t.Fatalf("llminferenceservices RBAC rule must not grant create/delete:\n%s", snippet)
 		}
 	}
 	for _, cmdLine := range cmds {

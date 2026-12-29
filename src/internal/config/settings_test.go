@@ -103,12 +103,11 @@ func TestSettingsValidate(t *testing.T) {
 			errContains: "default_backend_port",
 		},
 		{
-			name: "empty_model_name",
+			name: "empty_model_name_allowed_for_dynamic_discovery",
 			mutate: func(s *config.Settings) {
 				s.ModelName = "   "
 			},
-			wantErr:     true,
-			errContains: "model_name",
+			wantErr: false,
 		},
 		{
 			name: "empty_namespace",

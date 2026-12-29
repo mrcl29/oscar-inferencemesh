@@ -52,11 +52,10 @@ func buildAutoscalerPolicy(settings config.Settings) domain.AutoscalerPolicyPort
 }
 
 func buildServer(settings config.Settings) (*extproc.Server, *application.AutoscalerOrchestrator, func()) {
-	var discovery domain.EndpointDiscoveryPort
+	localGatewayDiscovery := k8s.NewEndpointDiscoveryAdapter(settings)
+	var discovery domain.EndpointDiscoveryPort = localGatewayDiscovery
 	if len(settings.FederatedClusters) > 0 {
 		discovery = k8s.NewMultiClusterDiscoveryAdapter(settings, settings.FederatedClusters)
-	} else {
-		discovery = k8s.NewEndpointDiscoveryAdapter(settings)
 	}
 	metricsCollector := metrics.NewVllmPrometheusAdapter(settings)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
@@ -77,6 +76,8 @@ func buildServer(settings config.Settings) (*extproc.Server, *application.Autosc
 		autoscalerPolicy,
 		oscarClient,
 	)
+	autoscaler.SetConnectedModelDiscovery(localGatewayDiscovery)
+	autoscaler.SetWorkloadScaler(k8s.NewKServeWorkloadScaler(settings))
 
 	return extproc.NewServer(settings, pickerService, autoscaler), autoscaler, metricsCollector.Close
 }
@@ -109,13 +110,17 @@ func main() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
-		simDecision := server.SimulateRequest(ctx, extproc.SimulateRequestPayload{
-			RequestID: "self-check-001",
-			Model:     settings.ModelName,
-			Prompt:    "Verify Golang EPP pass-through pipeline and OSCAR connectivity",
-		})
 		_ = autoscaler.ReconcileOnce(ctx)
 		report := server.BuildVerificationReport(ctx)
+		simModel := settings.ModelName
+		if len(report.Autoscaler.ConnectedModels) > 0 {
+			simModel = report.Autoscaler.ConnectedModels[0]
+		}
+		simDecision := server.SimulateRequest(ctx, extproc.SimulateRequestPayload{
+			RequestID: "self-check-001",
+			Model:     simModel,
+			Prompt:    "Verify Golang EPP pass-through pipeline and OSCAR connectivity",
+		})
 		report.SimulatedRoutingOutcome = &simDecision
 
 		encoded, err := json.MarshalIndent(report, "", "  ")

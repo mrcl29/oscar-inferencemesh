@@ -29,6 +29,7 @@ const (
 type StatusOptions struct {
 	Namespace           string `json:"namespace"`
 	ModelName           string `json:"model_name"`
+	ExplicitModel       bool   `json:"explicit_model,omitempty"`
 	GatewayName         string `json:"gateway_name"`
 	ExtensionPolicyName string `json:"extension_policy_name"`
 	EPPServiceName      string `json:"epp_service_name"`
@@ -147,6 +148,21 @@ type GatewayStatusSection struct {
 	ExtensionPolicy           ExtensionPolicySummary `json:"extension_policy"`
 }
 
+// EPPVerifyModelAutoscalerSnapshot mirrors per-model autoscaler diagnostics from GET /verify.
+type EPPVerifyModelAutoscalerSnapshot struct {
+	ServiceName            string              `json:"service_name"`
+	Evaluations            int                 `json:"evaluations"`
+	OscarServiceRegistered bool                `json:"oscar_service_registered"`
+	OscarScaleBounds       *domain.ScaleBounds `json:"oscar_scale_bounds,omitempty"`
+	LastError              string              `json:"last_error,omitempty"`
+	LastScalingDecision    *struct {
+		Action          string `json:"action"`
+		CurrentReplicas int    `json:"current_replicas"`
+		DesiredReplicas int    `json:"desired_replicas"`
+		Reason          string `json:"reason"`
+	} `json:"last_scaling_decision,omitempty"`
+}
+
 // EPPVerifySnapshot mirrors the relevant diagnostic fields from EPP GET /verify.
 type EPPVerifySnapshot struct {
 	Status string `json:"status"`
@@ -162,14 +178,17 @@ type EPPVerifySnapshot struct {
 		RecentDecisionsBuffered int    `json:"recent_decisions_buffered"`
 	} `json:"picker"`
 	Autoscaler struct {
-		ServiceName      string `json:"service_name"`
-		TotalEvaluations uint64 `json:"total_evaluations"`
-		OscarCluster     struct {
+		ServiceName           string                             `json:"service_name"`
+		TotalEvaluations      uint64                             `json:"total_evaluations"`
+		DynamicModelDiscovery bool                               `json:"dynamic_model_discovery,omitempty"`
+		ConnectedModels       []string                           `json:"connected_models,omitempty"`
+		Models                []EPPVerifyModelAutoscalerSnapshot `json:"models,omitempty"`
+		OscarCluster          struct {
 			Connected   bool   `json:"connected"`
 			AdapterMode string `json:"adapter_mode"`
 			Error       string `json:"error"`
 		} `json:"oscar_cluster"`
-		OscarScaleBounds *domain.ScaleBounds `json:"oscar_scale_bounds,omitempty"`
+		OscarScaleBounds    *domain.ScaleBounds `json:"oscar_scale_bounds,omitempty"`
 		LastScalingDecision struct {
 			Action          string `json:"action"`
 			CurrentReplicas int    `json:"current_replicas"`
@@ -262,20 +281,46 @@ func (m *MeshInspector) Inspect(ctx context.Context, opts StatusOptions) MeshSta
 	}
 
 	m.inspectKubernetes(ctx, &report)
-	m.inspectOscar(ctx, opts, &report)
 
 	if report.KubeConnected {
-		m.inspectWorkload(ctx, opts, &report)
 		m.inspectGateway(ctx, opts, &report)
 		m.inspectEPP(ctx, opts, &report)
+		if !opts.ExplicitModel {
+			if resolved := resolveActiveModelFromGateway(opts.ModelName, report.Gateway.AIGatewayRoutes); resolved != "" && resolved != opts.ModelName {
+				opts.ModelName = resolved
+				report.ModelName = resolved
+			}
+		}
+		m.inspectOscar(ctx, opts, &report)
+		m.inspectWorkload(ctx, opts, &report)
 		m.inspectConnectedModels(ctx, opts, &report)
 	} else {
+		m.inspectOscar(ctx, opts, &report)
 		// Allow local EPP /verify check even when Kubernetes API is offline (host mode).
 		m.inspectEPPViaHTTP(ctx, opts, &report, false)
 	}
 
 	report.Findings = buildDiagnosticFindings(opts, &report)
 	return report
+}
+
+func resolveActiveModelFromGateway(currentModel string, routes []RouteSummary) string {
+	var first string
+	for _, rt := range routes {
+		for _, m := range rt.Models {
+			m = strings.TrimSpace(m)
+			if m == "" {
+				continue
+			}
+			if m == currentModel {
+				return currentModel
+			}
+			if first == "" {
+				first = m
+			}
+		}
+	}
+	return first
 }
 
 func applyDefaultStatusOptions(opts StatusOptions) StatusOptions {
@@ -929,8 +974,17 @@ func (m *MeshInspector) inspectConnectedModels(ctx context.Context, opts StatusO
 	backendTargets := m.resolveBackendTargets(ctx, opts.Namespace, &report.Gateway)
 
 	eppTargetModel := opts.ModelName
-	if report.EPP.Verify != nil && report.EPP.Verify.Config.ModelName != "" {
-		eppTargetModel = report.EPP.Verify.Config.ModelName
+	dynamicEPP := false
+	eppConnectedSet := map[string]bool{}
+	if report.EPP.Verify != nil {
+		if report.EPP.Verify.Autoscaler.DynamicModelDiscovery {
+			dynamicEPP = true
+			for _, m := range report.EPP.Verify.Autoscaler.ConnectedModels {
+				eppConnectedSet[m] = true
+			}
+		} else if report.EPP.Verify.Config.ModelName != "" {
+			eppTargetModel = report.EPP.Verify.Config.ModelName
+		}
 	}
 
 	oscarSet := map[string]bool{}
@@ -960,6 +1014,10 @@ func (m *MeshInspector) inspectConnectedModels(ctx context.Context, opts StatusO
 			} else {
 				wl = m.inspectModelWorkload(ctx, opts.Namespace, modelName)
 			}
+			isEPPTarget := modelName == eppTargetModel
+			if dynamicEPP {
+				isEPPTarget = len(eppConnectedSet) == 0 || eppConnectedSet[modelName]
+			}
 			report.ConnectedModels = append(report.ConnectedModels, ConnectedModelSummary{
 				ModelName:           modelName,
 				RouteName:           rt.Name,
@@ -972,7 +1030,7 @@ func (m *MeshInspector) inspectConnectedModels(ctx context.Context, opts StatusO
 				TotalWorkers:        wl.TotalWorkerCount,
 				WorkerPods:          wl.WorkerPods,
 				DiscoveredEndpoints: wl.DiscoveredEndpoints,
-				IsEPPDefaultTarget:  modelName == eppTargetModel,
+				IsEPPDefaultTarget:  isEPPTarget,
 			})
 		}
 	}
@@ -1162,7 +1220,17 @@ func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []Dia
 	}
 
 	// Model workload & endpoint discovery checks
-	if report.Workload.TotalWorkerCount == 0 {
+	noRoutesDynamicEPP := len(report.Gateway.AIGatewayRoutes) == 0 &&
+		report.EPP.Verify != nil &&
+		report.EPP.Verify.Autoscaler.DynamicModelDiscovery
+	if report.Workload.TotalWorkerCount == 0 && noRoutesDynamicEPP {
+		findings = append(findings, DiagnosticFinding{
+			Severity:  SeverityOK,
+			Component: "Workers",
+			Message:   fmt.Sprintf("Dynamic multi-model EPP is idle with no models connected to Envoy Gateway in namespace '%s'.", opts.Namespace),
+			Hint:      "Connect a deployed model with 'oscar-im model add <model-name>'.",
+		})
+	} else if report.Workload.TotalWorkerCount == 0 {
 		findings = append(findings, DiagnosticFinding{
 			Severity:  SeverityFail,
 			Component: "Workers",

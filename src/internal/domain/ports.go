@@ -9,6 +9,18 @@ type EndpointDiscoveryPort interface {
 	ListEndpoints(ctx context.Context, modelName string) ([]WorkerEndpoint, error)
 }
 
+// ConnectedModelDiscoveryPort discovers distinct LLM model names currently
+// connected to Envoy Gateway / InferencePool routes in the cluster.
+type ConnectedModelDiscoveryPort interface {
+	ListConnectedModels(ctx context.Context) ([]string, error)
+}
+
+// WorkloadScalerPort scales the live inference workload (for example, a KServe
+// LLMInferenceService) to a desired replica count within OSCAR's live scale bounds.
+type WorkloadScalerPort interface {
+	ScaleWorkload(ctx context.Context, serviceName string, desiredReplicas int) error
+}
+
 // FederatedDiscoveryPort is an optional extension of EndpointDiscoveryPort that exposes
 // per-cluster partial-failure outcomes alongside discovered ready endpoints.
 type FederatedDiscoveryPort interface {

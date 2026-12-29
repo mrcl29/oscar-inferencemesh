@@ -428,3 +428,611 @@ func TestAutoscalerOrchestrator_PartialClusterFailurePausesScalingAndSurfacesErr
 		t.Fatalf("expected LastError and 2 ClusterDiscovery statuses, got %+v", st)
 	}
 }
+
+type stubConnectedModels struct {
+	mu     sync.Mutex
+	models []string
+	err    error
+}
+
+func (s *stubConnectedModels) ListConnectedModels(context.Context) ([]string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.err != nil {
+		return nil, s.err
+	}
+	out := make([]string, len(s.models))
+	copy(out, s.models)
+	return out, nil
+}
+
+func (s *stubConnectedModels) set(models []string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.models = models
+	s.err = err
+}
+
+type perModelOscar struct {
+	mu       sync.Mutex
+	services map[string]*domain.OscarServiceSummary
+	queried  []string
+	applied  []domain.ScalingDecision
+}
+
+func (p *perModelOscar) GetClusterInfo(context.Context) domain.OscarClusterStatus {
+	return domain.OscarClusterStatus{Connected: true, ClusterID: "local", AdapterMode: "oscar-rest"}
+}
+
+func (p *perModelOscar) GetService(_ context.Context, name string) (*domain.OscarServiceSummary, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.queried = append(p.queried, name)
+	svc, ok := p.services[name]
+	if !ok || svc == nil {
+		return nil, nil
+	}
+	cp := *svc
+	return &cp, nil
+}
+
+func (p *perModelOscar) ApplyScalingDecision(_ context.Context, d domain.ScalingDecision) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.applied = append(p.applied, d)
+	return nil
+}
+
+func (p *perModelOscar) queriedList() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]string, len(p.queried))
+	copy(out, p.queried)
+	return out
+}
+
+func (p *perModelOscar) appliedList() []domain.ScalingDecision {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]domain.ScalingDecision, len(p.applied))
+	copy(out, p.applied)
+	return out
+}
+
+type perModelDiscovery struct {
+	mu        sync.Mutex
+	endpoints map[string][]domain.WorkerEndpoint
+}
+
+func (d *perModelDiscovery) ListEndpoints(_ context.Context, modelName string) ([]domain.WorkerEndpoint, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	eps := d.endpoints[modelName]
+	out := make([]domain.WorkerEndpoint, len(eps))
+	copy(out, eps)
+	return out, nil
+}
+
+func (d *perModelDiscovery) ObserveLifecycle(_ context.Context, modelName string) (domain.WorkerLifecycleSnapshot, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	eps := d.endpoints[modelName]
+	ready := 0
+	for _, ep := range eps {
+		if ep.Ready {
+			ready++
+		}
+	}
+	state := domain.WorkerLifecycleAbsent
+	if ready > 0 {
+		state = domain.WorkerLifecycleReady
+	}
+	return domain.WorkerLifecycleSnapshot{
+		State:      state,
+		ReadyCount: ready,
+		TotalCount: ready,
+		ObservedAt: time.Now().UTC(),
+	}, nil
+}
+
+func TestAutoscalerOrchestrator_DynamicMultiModelDiscoveryAndIsolation(t *testing.T) {
+	now := time.Now().UTC()
+	epQwen := domain.WorkerEndpoint{Name: "qwen-w1", Address: "10.0.0.1", Port: 8000, ModelName: "qwen2-5-05b-instruct", Ready: true}
+	epMistral := domain.WorkerEndpoint{Name: "mistral-w1", Address: "10.0.0.2", Port: 8000, ModelName: "mistral-7b", Ready: true}
+
+	t.Run("overrides_static_model_and_isolates_cooldowns", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 3, ScaleBoundsConfigured: true, ScaleSource: "kserve"},
+				"mistral-7b":           {Name: "mistral-7b", MinReplicas: 0, MaxReplicas: 3, ScaleBoundsConfigured: true, ScaleSource: "kserve"},
+			},
+		}
+		disc := &perModelDiscovery{
+			endpoints: map[string][]domain.WorkerEndpoint{
+				"qwen2-5-05b-instruct": {epQwen},
+				"mistral-7b":           {epMistral},
+			},
+		}
+		metricsMap := &stubMetrics{
+			metrics: map[string]domain.EndpointMetrics{
+				epQwen.Key():    {EndpointName: epQwen.Name, KVCacheUsagePerc: 0.95, WaitingRequests: 6, Reachable: true, ScrapedAt: now},
+				epMistral.Key(): {EndpointName: epMistral.Name, KVCacheUsagePerc: 0.10, WaitingRequests: 0, RunningRequests: 1, Reachable: true, ScrapedAt: now},
+			},
+		}
+		modelDisc := &stubConnectedModels{models: []string{"mistral-7b", "qwen2-5-05b-instruct"}}
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   0.80,
+			KVCacheDownscaleThreshold: 0.30,
+			WaitingQueueUpscaleThresh: 5,
+			ScaleUpCooldown:           5 * time.Minute,
+			ScaleDownCooldown:         5 * time.Minute,
+			MetricsMaxAge:             30 * time.Second,
+		})
+
+		orch := application.NewAutoscalerOrchestrator("llama-3-8b", disc, metricsMap, policy, osc)
+		orch.SetConnectedModelDiscovery(modelDisc)
+
+		// Cycle 1: qwen scales up and enters cooldown; mistral stays steady.
+		orch.ReconcileOnce(context.Background())
+		for _, q := range osc.queriedList() {
+			if q == "llama-3-8b" {
+				t.Fatalf("expected stale static model 'llama-3-8b' never to be queried in OSCAR")
+			}
+		}
+		applied := osc.appliedList()
+		if len(applied) != 1 || applied[0].ServiceName != "qwen2-5-05b-instruct" || applied[0].DesiredReplicas != 2 {
+			t.Fatalf("expected only qwen scale_up 1->2 in cycle 1, got %+v", applied)
+		}
+
+		// Cycle 2: immediately saturate mistral within qwen's cooldown -> mistral MUST scale up.
+		metricsMap.metrics[epMistral.Key()] = domain.EndpointMetrics{
+			EndpointName: epMistral.Name, KVCacheUsagePerc: 0.92, WaitingRequests: 7, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+		metricsMap.metrics[epQwen.Key()] = domain.EndpointMetrics{
+			EndpointName: epQwen.Name, KVCacheUsagePerc: 0.95, WaitingRequests: 6, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+		orch.ReconcileOnce(context.Background())
+		applied = osc.appliedList()
+		if len(applied) != 2 || applied[1].ServiceName != "mistral-7b" || applied[1].DesiredReplicas != 2 {
+			t.Fatalf("expected mistral to scale up independently of qwen cooldown, got %+v", applied)
+		}
+
+		st := orch.GetVerificationState(context.Background())
+		if !st.DynamicModelDiscovery || len(st.ConnectedModels) != 2 || len(st.Models) != 2 {
+			t.Fatalf("unexpected multi-model verification state: %+v", st)
+		}
+	})
+
+	t.Run("isolates_per_model_oscar_errors_and_prunes_removed_models", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 3, ScaleBoundsConfigured: true, ScaleSource: "kserve"},
+			},
+		}
+		disc := &perModelDiscovery{
+			endpoints: map[string][]domain.WorkerEndpoint{
+				"qwen2-5-05b-instruct": {epQwen},
+				"mistral-7b":           {epMistral},
+			},
+		}
+		metricsMap := &stubMetrics{
+			metrics: map[string]domain.EndpointMetrics{
+				epQwen.Key(): {EndpointName: epQwen.Name, KVCacheUsagePerc: 0.95, WaitingRequests: 6, Reachable: true, ScrapedAt: now},
+			},
+		}
+		modelDisc := &stubConnectedModels{models: []string{"mistral-7b", "qwen2-5-05b-instruct"}}
+		orch := application.NewAutoscalerOrchestrator("llama-3-8b", disc, metricsMap, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold: 0.80,
+			MetricsMaxAge:           30 * time.Second,
+		}), osc)
+		orch.SetConnectedModelDiscovery(modelDisc)
+
+		orch.ReconcileOnce(context.Background())
+		applied := osc.appliedList()
+		if len(applied) != 1 || applied[0].ServiceName != "qwen2-5-05b-instruct" {
+			t.Fatalf("expected qwen to still scale despite mistral missing in OSCAR, got %+v", applied)
+		}
+		st := orch.GetVerificationState(context.Background())
+		if !strings.Contains(st.LastError, "mistral-7b") {
+			t.Fatalf("expected LastError to surface missing mistral-7b, got %q", st.LastError)
+		}
+
+		// Disconnect mistral-7b -> next reconcile prunes it and clears LastError.
+		modelDisc.set([]string{"qwen2-5-05b-instruct"}, nil)
+		orch.ReconcileOnce(context.Background())
+		st = orch.GetVerificationState(context.Background())
+		if st.LastError != "" || len(st.ConnectedModels) != 1 || st.ConnectedModels[0] != "qwen2-5-05b-instruct" {
+			t.Fatalf("expected stale mistral-7b error pruned, got LastError=%q connected=%v", st.LastError, st.ConnectedModels)
+		}
+	})
+
+	t.Run("zero_connected_models_is_healthy_idle", func(t *testing.T) {
+		osc := &perModelOscar{services: map[string]*domain.OscarServiceSummary{}}
+		modelDisc := &stubConnectedModels{models: []string{}}
+		orch := application.NewAutoscalerOrchestrator("llama-3-8b", &perModelDiscovery{}, &stubMetrics{}, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), osc)
+		orch.SetConnectedModelDiscovery(modelDisc)
+
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "no_connected_models") {
+			t.Fatalf("expected no_connected_models no_op, got %+v", dec)
+		}
+		if len(osc.appliedList()) != 0 {
+			t.Fatalf("expected 0 OSCAR apply calls with 0 connected models")
+		}
+		st := orch.GetVerificationState(context.Background())
+		if !st.DynamicModelDiscovery || len(st.ConnectedModels) != 0 || st.Models != nil || st.LastError != "" || st.ServiceName != "" {
+			t.Fatalf("expected healthy idle multi-model verification state, got %+v", st)
+		}
+	})
+
+	t.Run("surfaces_connected_models_discovery_error_without_put", func(t *testing.T) {
+		osc := &perModelOscar{services: map[string]*domain.OscarServiceSummary{}}
+		modelDisc := &stubConnectedModels{err: errors.New("kubernetes API returned HTTP 403")}
+		orch := application.NewAutoscalerOrchestrator("llama-3-8b", &perModelDiscovery{}, &stubMetrics{}, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), osc)
+		orch.SetConnectedModelDiscovery(modelDisc)
+
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "connected_models_discovery_error") {
+			t.Fatalf("expected connected_models_discovery_error, got %+v", dec)
+		}
+		if len(osc.appliedList()) != 0 {
+			t.Fatalf("expected 0 OSCAR apply calls on discovery error")
+		}
+		st := orch.GetVerificationState(context.Background())
+		if !strings.Contains(st.LastError, "403") {
+			t.Fatalf("expected LastError containing 403, got %q", st.LastError)
+		}
+	})
+
+	t.Run("isolates_cold_start_coordinators_per_model", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"model-a": {Name: "model-a", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "kserve"},
+				"model-b": {Name: "model-b", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "kserve"},
+			},
+		}
+		orch := application.NewAutoscalerOrchestrator("", &perModelDiscovery{}, &stubMetrics{}, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), osc)
+		orch.SetConnectedModelDiscovery(&stubConnectedModels{models: []string{"model-a", "model-b"}})
+		orch.SetColdStartCoordinator(application.NewColdStartCoordinator(30*time.Second, 3))
+
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				_ = orch.RequestColdStart(context.Background(), "model-a")
+			}()
+			go func() {
+				defer wg.Done()
+				_ = orch.RequestColdStart(context.Background(), "model-b")
+			}()
+		}
+		wg.Wait()
+
+		counts := map[string]int{}
+		for _, d := range osc.appliedList() {
+			counts[d.ServiceName]++
+		}
+		if counts["model-a"] != 1 || counts["model-b"] != 1 {
+			t.Fatalf("expected exactly 1 coalesced cold-start PUT per model, got counts=%v", counts)
+		}
+	})
+}
+
+type recordingWorkloadScaler struct {
+	mu    sync.Mutex
+	calls []struct {
+		service string
+		desired int
+	}
+	err error
+}
+
+func (s *recordingWorkloadScaler) ScaleWorkload(_ context.Context, serviceName string, desiredReplicas int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = append(s.calls, struct {
+		service string
+		desired int
+	}{service: serviceName, desired: desiredReplicas})
+	return s.err
+}
+
+func (s *recordingWorkloadScaler) snapshot() []struct {
+	service string
+	desired int
+} {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]struct {
+		service string
+		desired int
+	}, len(s.calls))
+	copy(out, s.calls)
+	return out
+}
+
+func TestAutoscalerOrchestrator_WorkloadScalerActuation(t *testing.T) {
+	now := time.Now().UTC()
+	ep1 := domain.WorkerEndpoint{Name: "w1", Address: "10.0.0.1", Port: 8000, ModelName: "qwen2-5-05b-instruct", Ready: true}
+
+	t.Run("scales_down_to_zero_and_up_without_oscar_put", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
+			},
+		}
+		scaler := &recordingWorkloadScaler{}
+		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{"qwen2-5-05b-instruct": {ep1}}}
+		metricsMap := &stubMetrics{
+			metrics: map[string]domain.EndpointMetrics{
+				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.02, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: now},
+			},
+		}
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   0.80,
+			KVCacheDownscaleThreshold: 0.30,
+			WaitingQueueUpscaleThresh: 5,
+			ScaleUpCooldown:           0,
+			ScaleDownCooldown:         0,
+			MetricsMaxAge:             30 * time.Second,
+		})
+		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetWorkloadScaler(scaler)
+
+		// Scale down 1 -> 0.
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
+			t.Fatalf("expected applied scale_down 1->0, got %+v", dec)
+		}
+
+		// Scale up 1 -> 2.
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.95, WaitingRequests: 6, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+		dec = orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionScaleUp || dec.DesiredReplicas != 2 || !dec.Applied {
+			t.Fatalf("expected applied scale_up 1->2, got %+v", dec)
+		}
+
+		calls := scaler.snapshot()
+		if len(calls) != 2 || calls[0].desired != 0 || calls[1].desired != 2 {
+			t.Fatalf("unexpected scaler calls: %+v", calls)
+		}
+		if len(osc.appliedList()) != 0 {
+			t.Fatalf("expected 0 OSCAR PUT calls when WorkloadScaler is configured, got %+v", osc.appliedList())
+		}
+	})
+
+	t.Run("coalesced_cold_start_scales_0_to_1_without_oscar_put", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
+			},
+		}
+		scaler := &recordingWorkloadScaler{}
+		orch := application.NewAutoscalerOrchestrator("", &perModelDiscovery{}, &stubMetrics{}, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), osc)
+		orch.SetWorkloadScaler(scaler)
+		orch.SetColdStartCoordinator(application.NewColdStartCoordinator(30*time.Second, 3))
+
+		var wg sync.WaitGroup
+		for i := 0; i < 6; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_ = orch.RequestColdStart(context.Background(), "qwen2-5-05b-instruct")
+			}()
+		}
+		wg.Wait()
+
+		calls := scaler.snapshot()
+		if len(calls) != 1 || calls[0].service != "qwen2-5-05b-instruct" || calls[0].desired != 1 {
+			t.Fatalf("expected exactly 1 coalesced ScaleWorkload(qwen, 1), got %+v", calls)
+		}
+		if len(osc.appliedList()) != 0 {
+			t.Fatalf("expected 0 OSCAR PUT calls during cold start, got %+v", osc.appliedList())
+		}
+	})
+
+	t.Run("fail_closed_when_bounds_missing_or_max_zero", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"no-bounds": {Name: "no-bounds", ScaleBoundsConfigured: false},
+				"max-zero":  {Name: "max-zero", MinReplicas: 0, MaxReplicas: 0, ScaleBoundsConfigured: true},
+			},
+		}
+		scaler := &recordingWorkloadScaler{}
+		orch := application.NewAutoscalerOrchestrator("", &perModelDiscovery{}, &stubMetrics{}, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), osc)
+		orch.SetWorkloadScaler(scaler)
+
+		if err := orch.RequestColdStart(context.Background(), "no-bounds"); err == nil {
+			t.Fatalf("expected error when OSCAR bounds are missing")
+		}
+		if err := orch.RequestColdStart(context.Background(), "max-zero"); err == nil {
+			t.Fatalf("expected error when OSCAR max_scale is 0")
+		}
+		if err := orch.RequestColdStart(context.Background(), ""); err == nil {
+			t.Fatalf("expected error for empty model name")
+		}
+		if len(scaler.snapshot()) != 0 {
+			t.Fatalf("expected 0 ScaleWorkload calls on fail-closed checks, got %+v", scaler.snapshot())
+		}
+	})
+
+	t.Run("propagates_scaler_error_and_skips_cooldown", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
+			},
+		}
+		scaler := &recordingWorkloadScaler{err: errors.New("LLMInferenceService returned HTTP 403")}
+		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{"qwen2-5-05b-instruct": {ep1}}}
+		metricsMap := &stubMetrics{
+			metrics: map[string]domain.EndpointMetrics{
+				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.95, WaitingRequests: 8, Reachable: true, ScrapedAt: now},
+			},
+		}
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold: 0.80,
+			ScaleUpCooldown:         5 * time.Minute,
+			MetricsMaxAge:           30 * time.Second,
+		})
+		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetWorkloadScaler(scaler)
+
+		dec1 := orch.ReconcileOnce(context.Background())
+		if dec1.Applied || dec1.Error == "" || !strings.Contains(dec1.Reason, "apply_error") {
+			t.Fatalf("expected apply_error and Applied=false, got %+v", dec1)
+		}
+
+		// Clear error -> must NOT be blocked by cooldown since first call failed.
+		scaler.err = nil
+		dec2 := orch.ReconcileOnce(context.Background())
+		if !dec2.Applied || dec2.Action != domain.ScalingActionScaleUp {
+			t.Fatalf("expected retry after failed apply not to be blocked by cooldown, got %+v", dec2)
+		}
+	})
+}
+
+func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t *testing.T) {
+	ep1 := domain.WorkerEndpoint{Name: "w1", Address: "10.0.0.1", Port: 8000, ModelName: "qwen2-5-05b-instruct", Ready: true}
+
+	t.Run("slow_cold_start_warmup_gets_full_grace_period_after_ready", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
+			},
+		}
+		scaler := &recordingWorkloadScaler{}
+		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{}}
+		metricsMap := &stubMetrics{metrics: map[string]domain.EndpointMetrics{}}
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   0.80,
+			KVCacheDownscaleThreshold: 0.30,
+			WaitingQueueUpscaleThresh: 5,
+			ScaleUpCooldown:           0,
+			ScaleDownCooldown:         150 * time.Millisecond,
+			MetricsMaxAge:             30 * time.Second,
+		})
+		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetWorkloadScaler(scaler)
+		orch.SetColdStartCoordinator(application.NewColdStartCoordinator(30*time.Second, 3))
+
+		// Cold start requested at 0 workers.
+		if err := orch.RequestColdStart(context.Background(), "qwen2-5-05b-instruct"); err != nil {
+			t.Fatalf("RequestColdStart failed: %v", err)
+		}
+		// Simulate slow warmup exceeding ScaleDownCooldown while still at 0 ready workers.
+		time.Sleep(180 * time.Millisecond)
+
+		// Worker finally becomes Ready with idle metrics -> MUST get full grace period (no immediate scale-down).
+		disc.mu.Lock()
+		disc.endpoints["qwen2-5-05b-instruct"] = []domain.WorkerEndpoint{ep1}
+		disc.mu.Unlock()
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "idle grace period") {
+			t.Fatalf("expected immediate post-readiness scale_down suppressed by idle grace period, got %+v", dec)
+		}
+		if len(scaler.snapshot()) != 1 {
+			t.Fatalf("expected only initial cold-start call, got %+v", scaler.snapshot())
+		}
+
+		// After grace period elapses with worker still idle -> scales down 1 -> 0.
+		time.Sleep(170 * time.Millisecond)
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+		dec = orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
+			t.Fatalf("expected scale_down 1->0 after idle grace period elapsed, got %+v", dec)
+		}
+	})
+
+	t.Run("request_activity_resets_idle_grace_period", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
+			},
+		}
+		scaler := &recordingWorkloadScaler{}
+		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{"qwen2-5-05b-instruct": {ep1}}}
+		metricsMap := &stubMetrics{
+			metrics: map[string]domain.EndpointMetrics{
+				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC()},
+			},
+		}
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   0.80,
+			KVCacheDownscaleThreshold: 0.30,
+			WaitingQueueUpscaleThresh: 5,
+			ScaleDownCooldown:         150 * time.Millisecond,
+			MetricsMaxAge:             30 * time.Second,
+		})
+		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetWorkloadScaler(scaler)
+
+		orch.RecordRequestActivity("qwen2-5-05b-instruct")
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "idle grace period") {
+			t.Fatalf("expected scale_down suppressed by idle grace period after request activity, got %+v", dec)
+		}
+
+		time.Sleep(170 * time.Millisecond)
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+		dec = orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
+			t.Fatalf("expected scale_down 1->0 after request grace period elapsed, got %+v", dec)
+		}
+	})
+
+	t.Run("active_metrics_running_or_waiting_reset_idle_grace_period", func(t *testing.T) {
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
+			},
+		}
+		scaler := &recordingWorkloadScaler{}
+		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{"qwen2-5-05b-instruct": {ep1}}}
+		metricsMap := &stubMetrics{
+			metrics: map[string]domain.EndpointMetrics{
+				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.05, WaitingRequests: 0, RunningRequests: 1, Reachable: true, ScrapedAt: time.Now().UTC()},
+			},
+		}
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   0.80,
+			KVCacheDownscaleThreshold: 0.30,
+			WaitingQueueUpscaleThresh: 5,
+			ScaleDownCooldown:         150 * time.Millisecond,
+			MetricsMaxAge:             30 * time.Second,
+		})
+		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetWorkloadScaler(scaler)
+
+		// Active request in metrics records activity.
+		_ = orch.ReconcileOnce(context.Background())
+
+		// Immediately idle -> must still be suppressed by grace period.
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "idle grace period") {
+			t.Fatalf("expected scale_down suppressed by idle grace period after active metrics, got %+v", dec)
+		}
+
+		time.Sleep(170 * time.Millisecond)
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+		}
+		dec = orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
+			t.Fatalf("expected scale_down 1->0 after active metrics grace period elapsed, got %+v", dec)
+		}
+	})
+}

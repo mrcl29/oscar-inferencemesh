@@ -5,6 +5,8 @@ package application
 import (
 	"context"
 	"fmt"
+	"log"
+	"strings"
 	"sync"
 	"time"
 
@@ -73,14 +75,20 @@ type ActiveAutoscalerConfig struct {
 	MetricsMaxAge               time.Duration
 }
 
+type serviceCooldownState struct {
+	lastScaleUpAt   time.Time
+	lastScaleDownAt time.Time
+	lastActiveAt    time.Time
+}
+
 // ActiveAutoscalerPolicy evaluates real-time saturation telemetry with hysteresis and cooldowns.
 type ActiveAutoscalerPolicy struct {
 	cfg ActiveAutoscalerConfig
 	now func() time.Time
 
-	mu              sync.Mutex
-	lastScaleUpAt   time.Time
-	lastScaleDownAt time.Time
+	mu                   sync.Mutex
+	cooldowns            map[string]serviceCooldownState
+	lastEvaluatedService string
 }
 
 // NewActiveAutoscalerPolicy creates an ActiveAutoscalerPolicy with safe defaults for zeroed fields.
@@ -89,23 +97,66 @@ func NewActiveAutoscalerPolicy(cfg ActiveAutoscalerConfig) *ActiveAutoscalerPoli
 		cfg.MetricsMaxAge = defaultMaxMetricsAge
 	}
 	return &ActiveAutoscalerPolicy{
-		cfg: cfg,
-		now: func() time.Time { return time.Now().UTC() },
+		cfg:       cfg,
+		now:       func() time.Time { return time.Now().UTC() },
+		cooldowns: make(map[string]serviceCooldownState),
 	}
 }
 
-// RecordApplied records a successfully applied scaling mutation for cooldown tracking.
+// RecordApplied records a successfully applied scaling mutation for the most recently evaluated service.
 func (p *ActiveAutoscalerPolicy) RecordApplied(action domain.ScalingAction, at time.Time) {
+	p.mu.Lock()
+	serviceName := p.lastEvaluatedService
+	p.mu.Unlock()
+	p.RecordServiceApplied(serviceName, action, at)
+}
+
+// RecordServiceApplied records a successfully applied scaling mutation for serviceName's cooldown tracking.
+func (p *ActiveAutoscalerPolicy) RecordServiceApplied(serviceName string, action domain.ScalingAction, at time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if at.IsZero() {
 		at = p.now().UTC()
 	}
+	if p.cooldowns == nil {
+		p.cooldowns = make(map[string]serviceCooldownState)
+	}
+	st := p.cooldowns[serviceName]
 	switch action {
 	case domain.ScalingActionScaleUp:
-		p.lastScaleUpAt = at.UTC()
+		st.lastScaleUpAt = at.UTC()
 	case domain.ScalingActionScaleDown:
-		p.lastScaleDownAt = at.UTC()
+		st.lastScaleDownAt = at.UTC()
+	}
+	p.cooldowns[serviceName] = st
+}
+
+// RecordServiceActivity updates the last readiness or request activity timestamp for
+// serviceName so scale_down waits a full ScaleDownCooldown idle grace period.
+func (p *ActiveAutoscalerPolicy) RecordServiceActivity(serviceName string, at time.Time) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if at.IsZero() {
+		at = p.now().UTC()
+	}
+	if p.cooldowns == nil {
+		p.cooldowns = make(map[string]serviceCooldownState)
+	}
+	st := p.cooldowns[serviceName]
+	if at.UTC().After(st.lastActiveAt) {
+		st.lastActiveAt = at.UTC()
+	}
+	p.cooldowns[serviceName] = st
+}
+
+// PruneServices removes cooldown tracking entries for services no longer connected.
+func (p *ActiveAutoscalerPolicy) PruneServices(active map[string]bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for name := range p.cooldowns {
+		if !active[name] {
+			delete(p.cooldowns, name)
+		}
 	}
 }
 
@@ -149,8 +200,11 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 	}
 
 	p.mu.Lock()
-	lastUp := p.lastScaleUpAt
-	lastDown := p.lastScaleDownAt
+	p.lastEvaluatedService = serviceName
+	st := p.cooldowns[serviceName]
+	lastUp := st.lastScaleUpAt
+	lastDown := st.lastScaleDownAt
+	lastActive := st.lastActiveAt
 	p.mu.Unlock()
 
 	base := domain.ScalingDecision{
@@ -220,6 +274,10 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 				base.Reason = fmt.Sprintf("scale_down suppressed after recent scale_up (%s remaining)", (p.cfg.ScaleDownCooldown - now.Sub(lastUp)).Round(time.Second))
 				return base
 			}
+			if !lastActive.IsZero() && p.cfg.ScaleDownCooldown > 0 && now.Sub(lastActive) < p.cfg.ScaleDownCooldown {
+				base.Reason = fmt.Sprintf("scale_down suppressed by idle grace period after readiness/activity (%s remaining)", (p.cfg.ScaleDownCooldown - now.Sub(lastActive)).Round(time.Second))
+				return base
+			}
 			base.Action = domain.ScalingActionScaleDown
 			base.DesiredReplicas = current - 1
 			base.Reason = fmt.Sprintf("idle pool below downscale threshold (avg_kv=%.2f%%, waiting=%d, running=%d): scaling down %d->%d", avgKV*100, totalWaiting, totalRunning, current, current-1)
@@ -235,10 +293,50 @@ type appliedDecisionRecorder interface {
 	RecordApplied(action domain.ScalingAction, at time.Time)
 }
 
+type perServiceDecisionRecorder interface {
+	RecordServiceApplied(serviceName string, action domain.ScalingAction, at time.Time)
+}
+
+type serviceActivityRecorder interface {
+	RecordServiceActivity(serviceName string, at time.Time)
+}
+
+type servicePruner interface {
+	PruneServices(active map[string]bool)
+}
+
+// ModelAutoscalerState exposes per-model diagnostic telemetry in multi-model mode.
+type ModelAutoscalerState struct {
+	ServiceName            string                          `json:"service_name"`
+	Evaluations            int                             `json:"evaluations"`
+	OscarServiceRegistered bool                            `json:"oscar_service_registered"`
+	OscarServiceSummary    *domain.OscarServiceSummary     `json:"oscar_service_summary,omitempty"`
+	OscarScaleBounds       *domain.ScaleBounds             `json:"oscar_scale_bounds,omitempty"`
+	LastScalingDecision    *domain.ScalingDecision         `json:"last_scaling_decision,omitempty"`
+	LastError              string                          `json:"last_error,omitempty"`
+	Lifecycle              *domain.WorkerLifecycleSnapshot `json:"lifecycle,omitempty"`
+	PendingColdStart       bool                            `json:"pending_cold_start,omitempty"`
+	ClusterDiscovery       []domain.ClusterDiscoveryStatus `json:"cluster_discovery,omitempty"`
+}
+
+type managedModelState struct {
+	coldStart           *ColdStartCoordinator
+	evaluations         int
+	prevReadyCount      int
+	hasReadyObservation bool
+	lastDecision        *domain.ScalingDecision
+	lastError           string
+	lastLifecycle       *domain.WorkerLifecycleSnapshot
+	clusterStatuses     []domain.ClusterDiscoveryStatus
+}
+
 // AutoscalerVerificationState exposes diagnostic telemetry for the OSCAR control loop.
 type AutoscalerVerificationState struct {
 	ServiceName            string                          `json:"service_name"`
 	TotalEvaluations       int                             `json:"total_evaluations"`
+	DynamicModelDiscovery  bool                            `json:"dynamic_model_discovery,omitempty"`
+	ConnectedModels        []string                        `json:"connected_models,omitempty"`
+	Models                 []ModelAutoscalerState          `json:"models,omitempty"`
 	OscarCluster           domain.OscarClusterStatus       `json:"oscar_cluster"`
 	OscarServiceRegistered bool                            `json:"oscar_service_registered"`
 	OscarServiceSummary    *domain.OscarServiceSummary     `json:"oscar_service_summary,omitempty"`
@@ -256,13 +354,15 @@ type AutoscalerVerificationState struct {
 
 // AutoscalerOrchestrator connects vLLM saturation telemetry with the OSCAR control plane.
 type AutoscalerOrchestrator struct {
-	serviceName string
-	discovery   domain.EndpointDiscoveryPort
-	metrics     domain.MetricsCollectorPort
-	policy      domain.AutoscalerPolicyPort
-	oscarClient domain.OscarClientPort
-	coldStart   *ColdStartCoordinator
-	maxHistory  int
+	serviceName    string
+	discovery      domain.EndpointDiscoveryPort
+	modelDiscovery domain.ConnectedModelDiscoveryPort
+	metrics        domain.MetricsCollectorPort
+	policy         domain.AutoscalerPolicyPort
+	oscarClient    domain.OscarClientPort
+	workloadScaler domain.WorkloadScalerPort
+	coldStart      *ColdStartCoordinator
+	maxHistory     int
 
 	mu                    sync.RWMutex
 	controllerRunning     bool
@@ -274,6 +374,9 @@ type AutoscalerOrchestrator struct {
 	lastClusterStatuses   []domain.ClusterDiscoveryStatus
 	totalEvaluations      int
 	history               []domain.ScalingDecision
+	models                map[string]*managedModelState
+	connectedModels       []string
+	hasConnectedSnapshot  bool
 }
 
 // NewAutoscalerOrchestrator wires the AutoscalerOrchestrator with its ports.
@@ -294,7 +397,48 @@ func NewAutoscalerOrchestrator(
 		isLeader:    true,
 		maxHistory:  50,
 		history:     make([]domain.ScalingDecision, 0, 50),
+		models:      make(map[string]*managedModelState),
 	}
+}
+
+// SetConnectedModelDiscovery enables dynamic multi-model discovery from Envoy Gateway routes.
+func (o *AutoscalerOrchestrator) SetConnectedModelDiscovery(port domain.ConnectedModelDiscoveryPort) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.modelDiscovery = port
+}
+
+// SetWorkloadScaler configures a direct inference workload actuator (e.g. KServe
+// LLMInferenceService merge patch). When set, OSCAR is read-only for [min_scale, max_scale]
+// policy bounds and scaling mutations patch the workload directly without OSCAR PUT calls.
+func (o *AutoscalerOrchestrator) SetWorkloadScaler(scaler domain.WorkloadScalerPort) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.workloadScaler = scaler
+}
+
+func (o *AutoscalerOrchestrator) applyScalingMutation(
+	ctx context.Context,
+	decision domain.ScalingDecision,
+	bounds domain.ScaleBounds,
+) error {
+	o.mu.RLock()
+	scaler := o.workloadScaler
+	o.mu.RUnlock()
+
+	if scaler == nil {
+		return o.oscarClient.ApplyScalingDecision(ctx, decision)
+	}
+	if !bounds.Configured {
+		return fmt.Errorf("oscar service %q has no min_scale/max_scale configured", decision.ServiceName)
+	}
+	if decision.DesiredReplicas < bounds.MinReplicas {
+		return fmt.Errorf("desired_replicas %d is below OSCAR min_scale %d for service %q", decision.DesiredReplicas, bounds.MinReplicas, decision.ServiceName)
+	}
+	if decision.DesiredReplicas > bounds.MaxReplicas {
+		return fmt.Errorf("desired_replicas %d exceeds OSCAR max_scale %d for service %q", decision.DesiredReplicas, bounds.MaxReplicas, decision.ServiceName)
+	}
+	return scaler.ScaleWorkload(ctx, decision.ServiceName, decision.DesiredReplicas)
 }
 
 // SetLeadershipState records the current leader election status for /verify diagnostics.
@@ -319,39 +463,215 @@ func (o *AutoscalerOrchestrator) SetColdStartCoordinator(c *ColdStartCoordinator
 	defer o.mu.Unlock()
 	if c != nil {
 		o.coldStart = c
+		if st, ok := o.models[o.serviceName]; ok && st != nil {
+			st.coldStart = c
+		}
 	}
+}
+
+func (o *AutoscalerOrchestrator) getOrCreateModelStateLocked(serviceName string) *managedModelState {
+	if o.models == nil {
+		o.models = make(map[string]*managedModelState)
+	}
+	if st, ok := o.models[serviceName]; ok && st != nil {
+		return st
+	}
+	var coord *ColdStartCoordinator
+	if serviceName == o.serviceName && o.coldStart != nil {
+		coord = o.coldStart
+	} else if o.coldStart != nil {
+		coord = o.coldStart.cloneEmpty()
+	} else {
+		coord = NewColdStartCoordinator(defaultColdStartCooldown, defaultColdStartMaxRetries)
+	}
+	st := &managedModelState{coldStart: coord}
+	o.models[serviceName] = st
+	return st
+}
+
+func (o *AutoscalerOrchestrator) pruneDisconnectedModels(connected []string) {
+	active := make(map[string]bool, len(connected))
+	for _, m := range connected {
+		active[m] = true
+	}
+
+	o.mu.Lock()
+	copied := make([]string, len(connected))
+	copy(copied, connected)
+	o.connectedModels = copied
+	o.hasConnectedSnapshot = true
+	for name, st := range o.models {
+		if active[name] {
+			continue
+		}
+		if st != nil && st.coldStart != nil && st.coldStart.isInFlight() {
+			continue
+		}
+		delete(o.models, name)
+	}
+	o.mu.Unlock()
+
+	if pruner, ok := o.policy.(servicePruner); ok {
+		pruner.PruneServices(active)
+	}
+}
+
+func (o *AutoscalerOrchestrator) recordModelOutcome(serviceName string, decision domain.ScalingDecision, errMsg string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	st := o.getOrCreateModelStateLocked(serviceName)
+	st.evaluations++
+	copyDec := decision
+	st.lastDecision = &copyDec
+	st.lastError = errMsg
+	if serviceName == o.serviceName || o.modelDiscovery == nil {
+		o.lastError = errMsg
+	}
+}
+
+func (o *AutoscalerOrchestrator) recordApplied(serviceName string, action domain.ScalingAction, at time.Time) {
+	if rec, ok := o.policy.(perServiceDecisionRecorder); ok {
+		rec.RecordServiceApplied(serviceName, action, at)
+		return
+	}
+	if rec, ok := o.policy.(appliedDecisionRecorder); ok {
+		rec.RecordApplied(action, at)
+	}
+}
+
+func (o *AutoscalerOrchestrator) recordActivity(serviceName string, at time.Time) {
+	if rec, ok := o.policy.(serviceActivityRecorder); ok {
+		rec.RecordServiceActivity(serviceName, at)
+	}
+}
+
+// RecordRequestActivity records that a request was routed to modelName so scale_down
+// waits a full ScaleDownCooldown idle grace period after traffic subsides.
+func (o *AutoscalerOrchestrator) RecordRequestActivity(modelName string) {
+	target := strings.TrimSpace(modelName)
+	if target == "" {
+		target = strings.TrimSpace(o.serviceName)
+	}
+	if target == "" {
+		return
+	}
+	o.recordActivity(target, time.Now().UTC())
 }
 
 // ReconcileOnce runs a single autoscaling evaluation and OSCAR synchronization cycle,
 // surfacing discovery, lifecycle, and apply failures explicitly.
+// When dynamic connected-model discovery is configured, all connected Gateway models
+// are reconciled independently with isolated cooldowns, cold-starts, and errors.
 func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.ScalingDecision {
 	now := time.Now().UTC()
+
+	o.mu.RLock()
+	modelDisc := o.modelDiscovery
+	o.mu.RUnlock()
+
+	if modelDisc == nil {
+		decision, errMsg := o.reconcileServiceOnce(ctx, now, o.serviceName)
+		o.recordDecision(decision, errMsg)
+		return decision
+	}
+
+	connected, err := modelDisc.ListConnectedModels(ctx)
+	if err != nil {
+		errMsg := err.Error()
+		decision := domain.ScalingDecision{
+			Action:      domain.ScalingActionNoOp,
+			Reason:      fmt.Sprintf("connected_models_discovery_error: %s", errMsg),
+			Error:       errMsg,
+			EvaluatedAt: now,
+		}
+		o.recordDecision(decision, errMsg)
+		return decision
+	}
+
+	o.pruneDisconnectedModels(connected)
+
+	if len(connected) == 0 {
+		decision := domain.ScalingDecision{
+			Action:      domain.ScalingActionNoOp,
+			Reason:      "no_connected_models: no models attached to Envoy Gateway",
+			EvaluatedAt: now,
+		}
+		o.recordDecision(decision, "")
+		return decision
+	}
+
+	var errParts []string
+	var lastDecision domain.ScalingDecision
+	var firstErrorDecision *domain.ScalingDecision
+
+	for _, modelName := range connected {
+		dec, errMsg := o.reconcileServiceOnce(ctx, now, modelName)
+		lastDecision = dec
+		if errMsg != "" {
+			errParts = append(errParts, fmt.Sprintf("%s: %s", modelName, errMsg))
+			if firstErrorDecision == nil {
+				cp := dec
+				firstErrorDecision = &cp
+			}
+		}
+	}
+
+	summaryDecision := lastDecision
+	if firstErrorDecision != nil {
+		summaryDecision = *firstErrorDecision
+	}
+	aggregatedErr := strings.Join(errParts, "; ")
+	o.recordDecision(summaryDecision, aggregatedErr)
+	return summaryDecision
+}
+
+func (o *AutoscalerOrchestrator) reconcileServiceOnce(
+	ctx context.Context,
+	now time.Time,
+	serviceName string,
+) (domain.ScalingDecision, string) {
+	o.mu.Lock()
+	modelState := o.getOrCreateModelStateLocked(serviceName)
+	coord := modelState.coldStart
+	prevReady := modelState.prevReadyCount
+	hasPrevReady := modelState.hasReadyObservation
+	o.mu.Unlock()
+	wasPendingColdStart := coord.IsPending()
 
 	var lifecycle domain.WorkerLifecycleSnapshot
 	var hasLifecycle bool
 	if obs, ok := o.discovery.(domain.WorkerLifecycleObserverPort); ok {
-		snap, err := obs.ObserveLifecycle(ctx, o.serviceName)
+		snap, err := obs.ObserveLifecycle(ctx, serviceName)
 		if err == nil {
 			lifecycle = snap
 			hasLifecycle = true
 			o.mu.Lock()
 			copySnap := snap
-			o.lastLifecycle = &copySnap
+			modelState.lastLifecycle = &copySnap
+			if o.modelDiscovery == nil || serviceName == o.serviceName {
+				copySnap2 := snap
+				o.lastLifecycle = &copySnap2
+			}
 			o.mu.Unlock()
 			if snap.ReadyCount > 0 {
-				o.coldStart.MarkReady()
+				coord.MarkReady()
 			}
 		}
 	}
 
 	var endpoints []domain.WorkerEndpoint
 	if fed, ok := o.discovery.(domain.FederatedDiscoveryPort); ok {
-		fedRes, err := fed.DiscoverFederated(ctx, o.serviceName)
+		fedRes, err := fed.DiscoverFederated(ctx, serviceName)
 		o.mu.Lock()
 		if len(fedRes.Clusters) > 0 {
 			copied := make([]domain.ClusterDiscoveryStatus, len(fedRes.Clusters))
 			copy(copied, fedRes.Clusters)
-			o.lastClusterStatuses = copied
+			modelState.clusterStatuses = copied
+			if o.modelDiscovery == nil || serviceName == o.serviceName {
+				copied2 := make([]domain.ClusterDiscoveryStatus, len(fedRes.Clusters))
+				copy(copied2, fedRes.Clusters)
+				o.lastClusterStatuses = copied2
+			}
 		}
 		o.mu.Unlock()
 		if err != nil || fedRes.AllFailed() {
@@ -362,20 +682,20 @@ func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.Scali
 				errMsg = fedRes.FailedClusterSummary()
 			}
 			decision := domain.ScalingDecision{
-				ServiceName: o.serviceName,
+				ServiceName: serviceName,
 				Action:      domain.ScalingActionNoOp,
 				Reason:      fmt.Sprintf("discovery_error: %s", errMsg),
 				Error:       errMsg,
 				EvaluatedAt: now,
 			}
-			o.recordDecision(decision, errMsg)
-			return decision
+			o.recordModelOutcome(serviceName, decision, errMsg)
+			return decision, errMsg
 		}
 		if fedRes.HasPartialFailure() {
 			summary := fedRes.FailedClusterSummary()
 			readyCount := len(filterReadyEndpoints(fedRes.Endpoints))
 			decision := domain.ScalingDecision{
-				ServiceName:     o.serviceName,
+				ServiceName:     serviceName,
 				Action:          domain.ScalingActionNoOp,
 				CurrentReplicas: readyCount,
 				DesiredReplicas: readyCount,
@@ -383,38 +703,53 @@ func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.Scali
 				Error:           summary,
 				EvaluatedAt:     now,
 			}
-			o.recordDecision(decision, summary)
-			return decision
+			o.recordModelOutcome(serviceName, decision, summary)
+			return decision, summary
 		}
 		endpoints = fedRes.Endpoints
 	} else {
 		var err error
-		endpoints, err = o.discovery.ListEndpoints(ctx, o.serviceName)
+		endpoints, err = o.discovery.ListEndpoints(ctx, serviceName)
 		if err != nil {
 			decision := domain.ScalingDecision{
-				ServiceName: o.serviceName,
+				ServiceName: serviceName,
 				Action:      domain.ScalingActionNoOp,
 				Reason:      fmt.Sprintf("discovery_error: %v", err),
 				Error:       err.Error(),
 				EvaluatedAt: now,
 			}
-			o.recordDecision(decision, err.Error())
-			return decision
+			o.recordModelOutcome(serviceName, decision, err.Error())
+			return decision, err.Error()
 		}
 	}
-	if len(filterReadyEndpoints(endpoints)) > 0 {
-		o.coldStart.MarkReady()
+	readyEndpoints := filterReadyEndpoints(endpoints)
+	readyCount := len(readyEndpoints)
+	if readyCount > 0 {
+		coord.MarkReady()
+		if wasPendingColdStart || (hasPrevReady && readyCount > prevReady) {
+			o.recordActivity(serviceName, now)
+		}
 	}
+	o.mu.Lock()
+	modelState.prevReadyCount = readyCount
+	modelState.hasReadyObservation = true
+	o.mu.Unlock()
 
 	metricsMap := o.metrics.CollectAll(ctx, endpoints)
+	for _, ep := range readyEndpoints {
+		if m, ok := lookupEndpointMetrics(metricsMap, ep); ok && m.Reachable && (m.RunningRequests > 0 || m.WaitingRequests > 0) {
+			o.recordActivity(serviceName, now)
+			break
+		}
+	}
 
 	var bounds domain.ScaleBounds
-	svc, svcErr := o.oscarClient.GetService(ctx, o.serviceName)
+	svc, svcErr := o.oscarClient.GetService(ctx, serviceName)
 	if _, isNoOp := o.policy.(*NoOpAutoscalerPolicy); !isNoOp {
 		readyCount := len(filterReadyEndpoints(endpoints))
 		if svcErr != nil {
 			decision := domain.ScalingDecision{
-				ServiceName:     o.serviceName,
+				ServiceName:     serviceName,
 				Action:          domain.ScalingActionNoOp,
 				CurrentReplicas: readyCount,
 				DesiredReplicas: readyCount,
@@ -422,43 +757,43 @@ func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.Scali
 				Error:           svcErr.Error(),
 				EvaluatedAt:     now,
 			}
-			o.recordDecision(decision, svcErr.Error())
-			return decision
+			o.recordModelOutcome(serviceName, decision, svcErr.Error())
+			return decision, svcErr.Error()
 		}
 		if svc == nil {
-			errMsg := fmt.Sprintf("service %q not found in OSCAR", o.serviceName)
+			errMsg := fmt.Sprintf("service %q not found in OSCAR", serviceName)
 			decision := domain.ScalingDecision{
-				ServiceName:     o.serviceName,
+				ServiceName:     serviceName,
 				Action:          domain.ScalingActionNoOp,
 				CurrentReplicas: readyCount,
 				DesiredReplicas: readyCount,
-				Reason:          fmt.Sprintf("oscar_service_not_found: service %q not registered in OSCAR (scaling paused)", o.serviceName),
+				Reason:          fmt.Sprintf("oscar_service_not_found: service %q not registered in OSCAR (scaling paused)", serviceName),
 				Error:           errMsg,
 				EvaluatedAt:     now,
 			}
-			o.recordDecision(decision, errMsg)
-			return decision
+			o.recordModelOutcome(serviceName, decision, errMsg)
+			return decision, errMsg
 		}
 		if !svc.ScaleBoundsConfigured {
-			errMsg := fmt.Sprintf("service %q has no scale bounds configured in OSCAR", o.serviceName)
+			errMsg := fmt.Sprintf("service %q has no scale bounds configured in OSCAR", serviceName)
 			decision := domain.ScalingDecision{
-				ServiceName:     o.serviceName,
+				ServiceName:     serviceName,
 				Action:          domain.ScalingActionNoOp,
 				CurrentReplicas: readyCount,
 				DesiredReplicas: readyCount,
-				Reason:          fmt.Sprintf("oscar_scale_bounds_missing: service %q has no min_scale/max_scale configured in OSCAR (scaling paused)", o.serviceName),
+				Reason:          fmt.Sprintf("oscar_scale_bounds_missing: service %q has no min_scale/max_scale configured in OSCAR (scaling paused)", serviceName),
 				Error:           errMsg,
 				EvaluatedAt:     now,
 			}
-			o.recordDecision(decision, errMsg)
-			return decision
+			o.recordModelOutcome(serviceName, decision, errMsg)
+			return decision, errMsg
 		}
 		bounds = svc.ScaleBounds()
 	} else if svc != nil && svcErr == nil {
 		bounds = svc.ScaleBounds()
 	}
 
-	decision := o.policy.Evaluate(o.serviceName, endpoints, metricsMap, bounds)
+	decision := o.policy.Evaluate(serviceName, endpoints, metricsMap, bounds)
 	if decision.EvaluatedAt.IsZero() {
 		decision.EvaluatedAt = now
 	}
@@ -468,26 +803,24 @@ func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.Scali
 		decision.Action = domain.ScalingActionNoOp
 		decision.DesiredReplicas = decision.CurrentReplicas
 		decision.Reason = fmt.Sprintf("scale_up suppressed: capacity already %s (provisioning=%d, model_loading=%d)", lifecycle.State, lifecycle.ProvisioningCount, lifecycle.ModelLoadingCount)
-		o.recordDecision(decision, "")
-		return decision
+		o.recordModelOutcome(serviceName, decision, "")
+		return decision, ""
 	}
 
 	if decision.Action != domain.ScalingActionNoOp {
-		if applyErr := o.oscarClient.ApplyScalingDecision(ctx, decision); applyErr != nil {
+		if applyErr := o.applyScalingMutation(ctx, decision, bounds); applyErr != nil {
 			decision.Applied = false
 			decision.Error = applyErr.Error()
 			decision.Reason = fmt.Sprintf("apply_error: %v (%s)", applyErr, decision.Reason)
-			o.recordDecision(decision, applyErr.Error())
-			return decision
+			o.recordModelOutcome(serviceName, decision, applyErr.Error())
+			return decision, applyErr.Error()
 		}
 		decision.Applied = true
-		if rec, ok := o.policy.(appliedDecisionRecorder); ok {
-			rec.RecordApplied(decision.Action, decision.EvaluatedAt)
-		}
+		o.recordApplied(serviceName, decision.Action, decision.EvaluatedAt)
 	}
 
-	o.recordDecision(decision, "")
-	return decision
+	o.recordModelOutcome(serviceName, decision, "")
+	return decision, ""
 }
 
 func (o *AutoscalerOrchestrator) recordDecision(decision domain.ScalingDecision, errMsg string) {
@@ -502,16 +835,20 @@ func (o *AutoscalerOrchestrator) recordDecision(decision domain.ScalingDecision,
 }
 
 // RequestColdStart coalesces concurrent cold-start demand at 0 ready workers into a single
-// OSCAR scale_up mutation.
+// scale_up mutation bounded by live OSCAR [min_scale, max_scale], isolated per target model.
 func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName string) error {
-	targetService := modelName
+	targetService := strings.TrimSpace(modelName)
 	if targetService == "" {
-		targetService = o.serviceName
+		targetService = strings.TrimSpace(o.serviceName)
+	}
+	if targetService == "" {
+		return fmt.Errorf("cannot cold-start: model name must not be empty")
 	}
 
-	o.mu.RLock()
-	coord := o.coldStart
-	o.mu.RUnlock()
+	o.mu.Lock()
+	modelState := o.getOrCreateModelStateLocked(targetService)
+	coord := modelState.coldStart
+	o.mu.Unlock()
 
 	svc, svcErr := o.oscarClient.GetService(ctx, targetService)
 	if svcErr != nil {
@@ -533,6 +870,7 @@ func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName
 	if desired > svc.MaxReplicas {
 		desired = svc.MaxReplicas
 	}
+	bounds := svc.ScaleBounds()
 
 	var lifecycle domain.WorkerLifecycleSnapshot
 	if obs, ok := o.discovery.(domain.WorkerLifecycleObserverPort); ok {
@@ -540,23 +878,28 @@ func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName
 			lifecycle = snap
 			o.mu.Lock()
 			copySnap := snap
-			o.lastLifecycle = &copySnap
+			modelState.lastLifecycle = &copySnap
+			if o.modelDiscovery == nil || targetService == o.serviceName {
+				copySnap2 := snap
+				o.lastLifecycle = &copySnap2
+			}
 			o.mu.Unlock()
 		}
 	}
 
 	triggered, err := coord.Trigger(ctx, targetService, desired, lifecycle, func(callCtx context.Context, dec domain.ScalingDecision) error {
-		applyErr := o.oscarClient.ApplyScalingDecision(callCtx, dec)
+		applyErr := o.applyScalingMutation(callCtx, dec, bounds)
 		if applyErr != nil {
 			dec.Error = applyErr.Error()
 			dec.Reason = fmt.Sprintf("cold_start apply_error: %v", applyErr)
+			o.recordModelOutcome(targetService, dec, applyErr.Error())
 			o.recordDecision(dec, applyErr.Error())
 			return applyErr
 		}
+		log.Printf("[EPP-ColdStart] Scaled workload %q to %d replica(s)", targetService, dec.DesiredReplicas)
 		dec.Applied = true
-		if rec, ok := o.policy.(appliedDecisionRecorder); ok {
-			rec.RecordApplied(dec.Action, dec.EvaluatedAt)
-		}
+		o.recordApplied(targetService, dec.Action, dec.EvaluatedAt)
+		o.recordModelOutcome(targetService, dec, "")
 		o.recordDecision(dec, "")
 		return nil
 	})
@@ -566,10 +909,94 @@ func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName
 	return err
 }
 
-// GetVerificationState returns read-only diagnostic evidence for the autoscaler loop and OSCAR connection.
+// GetVerificationState returns strictly read-only diagnostic evidence for the autoscaler loop
+// and OSCAR connection without mutating evaluation counters, model state, or history.
 func (o *AutoscalerOrchestrator) GetVerificationState(ctx context.Context) AutoscalerVerificationState {
 	clusterInfo := o.oscarClient.GetClusterInfo(ctx)
-	svcSummary, svcErr := o.oscarClient.GetService(ctx, o.serviceName)
+
+	o.mu.RLock()
+	modelDisc := o.modelDiscovery
+	hasSnapshot := o.hasConnectedSnapshot
+	connectedSnapshot := make([]string, len(o.connectedModels))
+	copy(connectedSnapshot, o.connectedModels)
+	o.mu.RUnlock()
+
+	if modelDisc == nil {
+		svcSummary, svcErr := o.oscarClient.GetService(ctx, o.serviceName)
+
+		o.mu.RLock()
+		defer o.mu.RUnlock()
+
+		var last *domain.ScalingDecision
+		if len(o.history) > 0 {
+			copyLast := o.history[len(o.history)-1]
+			last = &copyLast
+		}
+		var lc *domain.WorkerLifecycleSnapshot
+		if o.lastLifecycle != nil {
+			copyLC := *o.lastLifecycle
+			lc = &copyLC
+		}
+		lastErr := o.lastError
+		if lastErr == "" && svcErr != nil {
+			lastErr = svcErr.Error()
+		}
+
+		var clusters []domain.ClusterDiscoveryStatus
+		if len(o.lastClusterStatuses) > 0 {
+			clusters = make([]domain.ClusterDiscoveryStatus, len(o.lastClusterStatuses))
+			copy(clusters, o.lastClusterStatuses)
+		}
+
+		var scaleBounds *domain.ScaleBounds
+		if svcSummary != nil && svcSummary.ScaleBoundsConfigured {
+			b := svcSummary.ScaleBounds()
+			scaleBounds = &b
+		}
+
+		return AutoscalerVerificationState{
+			ServiceName:            o.serviceName,
+			TotalEvaluations:       o.totalEvaluations,
+			OscarCluster:           clusterInfo,
+			OscarServiceRegistered: svcSummary != nil,
+			OscarServiceSummary:    svcSummary,
+			OscarScaleBounds:       scaleBounds,
+			LastScalingDecision:    last,
+			LastError:              lastErr,
+			Lifecycle:              lc,
+			PendingColdStart:       o.coldStart.IsPending(),
+			ControllerRunning:      o.controllerRunning,
+			LeaderElectionEnabled:  o.leaderElectionEnabled,
+			IsLeader:               o.isLeader,
+			LeaderIdentity:         o.leaderIdentity,
+			ClusterDiscovery:       clusters,
+		}
+	}
+
+	connected := connectedSnapshot
+	var discErr string
+	if !hasSnapshot {
+		discovered, err := modelDisc.ListConnectedModels(ctx)
+		if err != nil {
+			discErr = err.Error()
+		} else {
+			connected = discovered
+		}
+	}
+	if connected == nil {
+		connected = []string{}
+	}
+
+	// Read-only OSCAR summaries per connected model (no locks held during network calls).
+	svcSummaries := make(map[string]*domain.OscarServiceSummary, len(connected))
+	svcErrors := make(map[string]error, len(connected))
+	for _, m := range connected {
+		sum, err := o.oscarClient.GetService(ctx, m)
+		svcSummaries[m] = sum
+		if err != nil {
+			svcErrors[m] = err
+		}
+	}
 
 	o.mu.RLock()
 	defer o.mu.RUnlock()
@@ -579,43 +1006,77 @@ func (o *AutoscalerOrchestrator) GetVerificationState(ctx context.Context) Autos
 		copyLast := o.history[len(o.history)-1]
 		last = &copyLast
 	}
-	var lc *domain.WorkerLifecycleSnapshot
-	if o.lastLifecycle != nil {
-		copyLC := *o.lastLifecycle
-		lc = &copyLC
-	}
-	lastErr := o.lastError
-	if lastErr == "" && svcErr != nil {
-		lastErr = svcErr.Error()
+
+	var modelStates []ModelAutoscalerState
+	primaryIdx := -1
+	for i, m := range connected {
+		ms := ModelAutoscalerState{
+			ServiceName:            m,
+			OscarServiceRegistered: svcSummaries[m] != nil,
+			OscarServiceSummary:    svcSummaries[m],
+		}
+		if sum := svcSummaries[m]; sum != nil && sum.ScaleBoundsConfigured {
+			b := sum.ScaleBounds()
+			ms.OscarScaleBounds = &b
+		}
+		if st, ok := o.models[m]; ok && st != nil {
+			ms.Evaluations = st.evaluations
+			if st.lastDecision != nil {
+				cp := *st.lastDecision
+				ms.LastScalingDecision = &cp
+			}
+			ms.LastError = st.lastError
+			if st.lastLifecycle != nil {
+				cpLC := *st.lastLifecycle
+				ms.Lifecycle = &cpLC
+			}
+			if st.coldStart != nil {
+				ms.PendingColdStart = st.coldStart.IsPending()
+			}
+			if len(st.clusterStatuses) > 0 {
+				cpCl := make([]domain.ClusterDiscoveryStatus, len(st.clusterStatuses))
+				copy(cpCl, st.clusterStatuses)
+				ms.ClusterDiscovery = cpCl
+			}
+		}
+		if ms.LastError == "" && svcErrors[m] != nil {
+			ms.LastError = svcErrors[m].Error()
+		}
+		if m == o.serviceName {
+			primaryIdx = i
+		}
+		modelStates = append(modelStates, ms)
 	}
 
-	var clusters []domain.ClusterDiscoveryStatus
-	if len(o.lastClusterStatuses) > 0 {
-		clusters = make([]domain.ClusterDiscoveryStatus, len(o.lastClusterStatuses))
-		copy(clusters, o.lastClusterStatuses)
+	if len(modelStates) > 0 && primaryIdx == -1 {
+		primaryIdx = 0
 	}
 
-	var scaleBounds *domain.ScaleBounds
-	if svcSummary != nil && svcSummary.ScaleBoundsConfigured {
-		b := svcSummary.ScaleBounds()
-		scaleBounds = &b
+	out := AutoscalerVerificationState{
+		TotalEvaluations:      o.totalEvaluations,
+		DynamicModelDiscovery: true,
+		ConnectedModels:       connected,
+		Models:                modelStates,
+		OscarCluster:          clusterInfo,
+		LastScalingDecision:   last,
+		LastError:             o.lastError,
+		ControllerRunning:     o.controllerRunning,
+		LeaderElectionEnabled: o.leaderElectionEnabled,
+		IsLeader:              o.isLeader,
+		LeaderIdentity:        o.leaderIdentity,
 	}
-
-	return AutoscalerVerificationState{
-		ServiceName:            o.serviceName,
-		TotalEvaluations:       o.totalEvaluations,
-		OscarCluster:           clusterInfo,
-		OscarServiceRegistered: svcSummary != nil,
-		OscarServiceSummary:    svcSummary,
-		OscarScaleBounds:       scaleBounds,
-		LastScalingDecision:    last,
-		LastError:              lastErr,
-		Lifecycle:              lc,
-		PendingColdStart:       o.coldStart.IsPending(),
-		ControllerRunning:      o.controllerRunning,
-		LeaderElectionEnabled:  o.leaderElectionEnabled,
-		IsLeader:               o.isLeader,
-		LeaderIdentity:         o.leaderIdentity,
-		ClusterDiscovery:       clusters,
+	if out.LastError == "" && discErr != "" {
+		out.LastError = discErr
 	}
+	if primaryIdx >= 0 {
+		primary := modelStates[primaryIdx]
+		out.ServiceName = primary.ServiceName
+		out.OscarServiceRegistered = primary.OscarServiceRegistered
+		out.OscarServiceSummary = primary.OscarServiceSummary
+		out.OscarScaleBounds = primary.OscarScaleBounds
+		out.Lifecycle = primary.Lifecycle
+		out.PendingColdStart = primary.PendingColdStart
+		out.ClusterDiscovery = primary.ClusterDiscovery
+	}
+	return out
 }

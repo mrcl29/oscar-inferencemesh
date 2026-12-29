@@ -138,6 +138,28 @@ func (c *ColdStartCoordinator) IsPending() bool {
 	return c.inFlight || c.pending
 }
 
+func (c *ColdStartCoordinator) isInFlight() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.inFlight
+}
+
+func (c *ColdStartCoordinator) cloneEmpty() *ColdStartCoordinator {
+	c.mu.Lock()
+	cooldown := c.cooldown
+	maxRetries := c.maxRetries
+	nowFn := c.now
+	c.mu.Unlock()
+	if nowFn == nil {
+		nowFn = func() time.Time { return time.Now().UTC() }
+	}
+	return &ColdStartCoordinator{
+		cooldown:   cooldown,
+		maxRetries: maxRetries,
+		now:        nowFn,
+	}
+}
+
 // LastError returns the most recent cold-start provisioning error, if any.
 func (c *ColdStartCoordinator) LastError() string {
 	c.mu.Lock()

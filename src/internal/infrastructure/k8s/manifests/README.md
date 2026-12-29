@@ -12,11 +12,11 @@ To make `oscar-im` a true **standalone binary** while avoiding configuration dri
 
 ## Files
 
-| File | Purpose |
-| :--- | :--- |
-| [`embed.go`](embed.go) | Go embed driver providing `ManifestsFS`, `GetManifest`, and `RenderManifest`. |
-| [`embed_test.go`](embed_test.go) | Unit tests for embedded manifest reading, templating, and disk fallback logic. |
-| [`epp-deployment.yaml`](epp-deployment.yaml) | Declarative manifest for EPP RBAC, Service, and Deployment. |
-| [`envoy-ai-gateway.yaml`](envoy-ai-gateway.yaml) | Declarative manifest for `EnvoyProxy`, `GatewayClass` (`eg`), and `Gateway`. |
-| [`aigateway-route.yaml`](aigateway-route.yaml) | Declarative manifest wiring `InferencePool` (`endpointPickerRef`) and `AIGatewayRoute`. |
-| [`envoy-extension-policy.yaml`](envoy-extension-policy.yaml) | Legacy fallback `EnvoyExtensionPolicy` manifest for non-`InferencePool` gateways (superseded by `InferencePool.spec.endpointPickerRef`). |
+| File                                                         | Purpose                                                                                                                                                                                                                                                                                  |
+| :----------------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| [`embed.go`](embed.go)                                       | Go embed driver providing `ManifestsFS`, `GetManifest`, and `RenderManifest`.                                                                                                                                                                                                            |
+| [`embed_test.go`](embed_test.go)                             | Unit tests for embedded manifest reading, templating, and disk fallback logic.                                                                                                                                                                                                           |
+| [`epp-deployment.yaml`](epp-deployment.yaml)                 | Declarative manifest for EPP namespace-scoped RBAC (read-only on pods/services/endpoints/`aigatewayroutes`/`inferencepools`, `get`/`patch` on `serving.kserve.io/llminferenceservices` for surgical replica scaling, and lease leader election), Service, and model-agnostic Deployment. |
+| [`envoy-ai-gateway.yaml`](envoy-ai-gateway.yaml)             | Declarative manifest for `EnvoyProxy`, `GatewayClass` (`eg`), and `Gateway`.                                                                                                                                                                                                             |
+| [`aigateway-route.yaml`](aigateway-route.yaml)               | Declarative manifest wiring `InferencePool` (`endpointPickerRef`) and `AIGatewayRoute`.                                                                                                                                                                                                  |
+| [`envoy-extension-policy.yaml`](envoy-extension-policy.yaml) | Legacy fallback `EnvoyExtensionPolicy` manifest for non-`InferencePool` gateways (superseded by `InferencePool.spec.endpointPickerRef`).                                                                                                                                                 |

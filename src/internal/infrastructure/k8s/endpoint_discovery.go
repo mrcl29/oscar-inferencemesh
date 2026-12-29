@@ -6,11 +6,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"time"
 
@@ -35,8 +37,17 @@ type EndpointDiscoveryAdapter struct {
 	forceAPIServer  bool
 	readToken       func() ([]byte, error)
 	readCACert      func() ([]byte, error)
-	inClusterFetch  func(ctx context.Context, url, token string) ([]byte, error)
-	kubectlFetch    func(ctx context.Context, namespace string) ([]byte, error)
+	inClusterFetch       func(ctx context.Context, url, token string) ([]byte, error)
+	kubectlFetch         func(ctx context.Context, namespace string) ([]byte, error)
+	kubectlResourceFetch func(ctx context.Context, resource, namespace string) ([]byte, error)
+}
+
+type k8sHTTPStatusError struct {
+	StatusCode int
+}
+
+func (e *k8sHTTPStatusError) Error() string {
+	return fmt.Sprintf("kubernetes API returned HTTP %d", e.StatusCode)
 }
 
 // NewEndpointDiscoveryAdapter creates a new Kubernetes EndpointDiscoveryAdapter for the local cluster.
@@ -58,6 +69,7 @@ func NewEndpointDiscoveryAdapter(settings config.Settings) *EndpointDiscoveryAda
 	}
 	adapter.inClusterFetch = adapter.defaultInClusterFetch
 	adapter.kubectlFetch = adapter.defaultKubectlFetch
+	adapter.kubectlResourceFetch = adapter.defaultKubectlResourceFetch
 	return adapter
 }
 
@@ -125,6 +137,7 @@ func NewClusterEndpointDiscoveryAdapter(
 
 	adapter.inClusterFetch = adapter.defaultInClusterFetch
 	adapter.kubectlFetch = adapter.defaultKubectlFetch
+	adapter.kubectlResourceFetch = adapter.defaultKubectlResourceFetch
 	return adapter
 }
 
@@ -265,7 +278,7 @@ func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 
 	if resp.StatusCode != http.StatusOK {
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
-		return nil, fmt.Errorf("kubernetes API returned HTTP %d", resp.StatusCode)
+		return nil, &k8sHTTPStatusError{StatusCode: resp.StatusCode}
 	}
 
 	return io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
@@ -273,6 +286,14 @@ func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 
 func (a *EndpointDiscoveryAdapter) defaultKubectlFetch(
 	ctx context.Context,
+	namespace string,
+) ([]byte, error) {
+	return a.defaultKubectlResourceFetch(ctx, "pods", namespace)
+}
+
+func (a *EndpointDiscoveryAdapter) defaultKubectlResourceFetch(
+	ctx context.Context,
+	resource string,
 	namespace string,
 ) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
@@ -285,14 +306,211 @@ func (a *EndpointDiscoveryAdapter) defaultKubectlFetch(
 	if a.kubeContext != "" {
 		args = append(args, "--context", a.kubeContext)
 	}
-	args = append(args, "get", "pods", "-n", namespace, "-o", "json")
+	args = append(args, "get", resource, "-n", namespace, "-o", "json")
 
 	cmd := exec.CommandContext(cmdCtx, "kubectl", args...)
 	out, err := cmd.Output()
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
+			return nil, fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exitErr.Stderr)))
+		}
 		return nil, err
 	}
 	return out, nil
+}
+
+// ListConnectedModels discovers distinct LLM model names attached to Envoy Gateway
+// via AIGatewayRoute or managed InferencePool resources in the adapter's namespace.
+// A missing CRD (HTTP 404 or unknown resource type) is treated as empty, whereas
+// authentication/RBAC/server/transport errors are surfaced directly.
+func (a *EndpointDiscoveryAdapter) ListConnectedModels(ctx context.Context) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	routesData, err := a.fetchNamespacedResource(
+		ctx,
+		fmt.Sprintf("/apis/aigateway.envoyproxy.io/v1beta1/namespaces/%s/aigatewayroutes", a.settings.Namespace),
+		"aigatewayroutes.aigateway.envoyproxy.io",
+	)
+	if err != nil && !isMissingCRDError(err) {
+		return nil, fmt.Errorf("aigatewayroutes discovery failed: %w", err)
+	}
+
+	poolsData, err := a.fetchNamespacedResource(
+		ctx,
+		fmt.Sprintf("/apis/inference.networking.k8s.io/v1/namespaces/%s/inferencepools", a.settings.Namespace),
+		"inferencepools.inference.networking.k8s.io",
+	)
+	if err != nil && !isMissingCRDError(err) {
+		return nil, fmt.Errorf("inferencepools discovery failed: %w", err)
+	}
+
+	seen := make(map[string]struct{})
+	if len(routesData) > 0 {
+		models, err := parseAIGatewayRouteModelsJSON(routesData)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range models {
+			seen[m] = struct{}{}
+		}
+	}
+	if len(poolsData) > 0 {
+		models, err := parseInferencePoolModelsJSON(poolsData)
+		if err != nil {
+			return nil, err
+		}
+		for _, m := range models {
+			seen[m] = struct{}{}
+		}
+	}
+
+	result := make([]string, 0, len(seen))
+	for m := range seen {
+		result = append(result, m)
+	}
+	sort.Strings(result)
+	return result, nil
+}
+
+func (a *EndpointDiscoveryAdapter) fetchNamespacedResource(
+	ctx context.Context,
+	apiPath string,
+	kubectlResource string,
+) ([]byte, error) {
+	apiBase := a.apiServerURL
+	if apiBase == "" {
+		apiBase = "https://kubernetes.default.svc"
+	}
+	tokenBytes, readErr := a.readToken()
+	if a.forceAPIServer {
+		if readErr != nil {
+			return nil, fmt.Errorf("cluster %q token read failed: %w", a.clusterID, readErr)
+		}
+		token := strings.TrimSpace(string(tokenBytes))
+		if token == "" {
+			return nil, fmt.Errorf("cluster %q token is empty", a.clusterID)
+		}
+		return a.inClusterFetch(ctx, apiBase+apiPath, token)
+	}
+	if readErr == nil {
+		token := strings.TrimSpace(string(tokenBytes))
+		if token != "" {
+			return a.inClusterFetch(ctx, apiBase+apiPath, token)
+		}
+	}
+	if a.kubectlResourceFetch == nil {
+		return a.defaultKubectlResourceFetch(ctx, kubectlResource, a.settings.Namespace)
+	}
+	return a.kubectlResourceFetch(ctx, kubectlResource, a.settings.Namespace)
+}
+
+func isMissingCRDError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var statusErr *k8sHTTPStatusError
+	if errors.As(err, &statusErr) {
+		return statusErr.StatusCode == http.StatusNotFound
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "doesn't have a resource type") ||
+		strings.Contains(lower, "could not find the requested resource")
+}
+
+func parseAIGatewayRouteModelsJSON(data []byte) ([]string, error) {
+	var routeList struct {
+		Items []struct {
+			Metadata struct {
+				DeletionTimestamp string            `json:"deletionTimestamp,omitempty"`
+				Labels            map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Spec struct {
+				Rules []struct {
+					Matches []struct {
+						Headers []struct {
+							Name  string `json:"name"`
+							Value string `json:"value"`
+						} `json:"headers"`
+					} `json:"matches"`
+				} `json:"rules"`
+			} `json:"spec"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(data, &routeList); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal aigatewayroutes: %w", err)
+	}
+
+	var models []string
+	for _, item := range routeList.Items {
+		if item.Metadata.DeletionTimestamp != "" {
+			continue
+		}
+		var itemModels []string
+		for _, rule := range item.Spec.Rules {
+			for _, match := range rule.Matches {
+				for _, h := range match.Headers {
+					if strings.EqualFold(strings.TrimSpace(h.Name), "x-ai-eg-model") {
+						if val := strings.TrimSpace(h.Value); val != "" {
+							itemModels = append(itemModels, val)
+						}
+					}
+				}
+			}
+		}
+		if len(itemModels) == 0 {
+			if labelModel := strings.TrimSpace(item.Metadata.Labels["oscar-inferencemesh.io/model"]); labelModel != "" {
+				itemModels = append(itemModels, labelModel)
+			}
+		}
+		models = append(models, itemModels...)
+	}
+	return models, nil
+}
+
+func parseInferencePoolModelsJSON(data []byte) ([]string, error) {
+	var poolList struct {
+		Items []struct {
+			Metadata struct {
+				DeletionTimestamp string            `json:"deletionTimestamp,omitempty"`
+				Labels            map[string]string `json:"labels"`
+			} `json:"metadata"`
+			Spec struct {
+				Selector struct {
+					MatchLabels map[string]string `json:"matchLabels"`
+				} `json:"selector"`
+				EndpointPickerRef *struct {
+					Name string `json:"name"`
+				} `json:"endpointPickerRef"`
+			} `json:"spec"`
+		} `json:"items"`
+	}
+	if err := json.Unmarshal(data, &poolList); err != nil {
+		return nil, fmt.Errorf("failed to unmarshal inferencepools: %w", err)
+	}
+
+	var models []string
+	for _, item := range poolList.Items {
+		if item.Metadata.DeletionTimestamp != "" {
+			continue
+		}
+		managed := item.Metadata.Labels["app.kubernetes.io/part-of"] == "oscar-inferencemesh"
+		targetsSharedEPP := item.Spec.EndpointPickerRef != nil &&
+			strings.TrimSpace(item.Spec.EndpointPickerRef.Name) == "oscar-inferencemesh-epp"
+		if !managed && !targetsSharedEPP {
+			continue
+		}
+		model := strings.TrimSpace(item.Metadata.Labels["oscar-inferencemesh.io/model"])
+		if model == "" {
+			model = strings.TrimSpace(item.Spec.Selector.MatchLabels["app.kubernetes.io/name"])
+		}
+		if model != "" {
+			models = append(models, model)
+		}
+	}
+	return models, nil
 }
 
 func (a *EndpointDiscoveryAdapter) parsePodsJSON(
