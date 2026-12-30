@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="{{ site.Language.Locale | default "en-us" }}" data-theme="light">
+<html lang="{{ site.Language.Locale | default "en-us" }}" data-theme="dark">
 <head>
   {{ partial "head.html" . }}
 </head>
@@ -31,7 +31,7 @@
     </div>
   </div>
 
-  <script src="{{ "js/main.js" | relURL }}" defer></script>
+  <script src="{{ "js/main.js" | relURL }}?v=2" defer></script>
 
   {{ if .Store.Get "hasMermaid" }}
   <script type="module">

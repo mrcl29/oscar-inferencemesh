@@ -16,9 +16,7 @@
     if (stored === "light" || stored === "dark") {
       return stored;
     }
-    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
-      ? "dark"
-      : "light";
+    return "dark";
   }
 
   function applyTheme(theme, emit) {

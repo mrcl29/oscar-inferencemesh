@@ -4,7 +4,7 @@ description: HTTP server endpoints, gRPC ext_proc TLS+ALPN 6-phase contract, hea
 weight: 40
 ---
 
-Complete wire-level specification for the EPP HTTP server (`src/internal/infrastructure/extproc/server.go`), gRPC `ext_proc` server (`grpc_server.go`), and OSCAR v4 REST client adapter (`src/internal/infrastructure/oscar/oscar_client.go`).
+Wire-level specification for the EPP HTTP server, gRPC `ext_proc` server, and OSCAR v4 REST control plane contract.
 
 ## EPP HTTP Verification & Probe Endpoints
 
@@ -86,8 +86,6 @@ On `RequestHeaders`:
 ---
 
 ## OSCAR v4 REST Control Plane Contract
-
-Implemented in `src/internal/infrastructure/oscar/oscar_client.go`.
 
 ### Authentication Precedence & TLS
 

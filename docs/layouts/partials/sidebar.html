@@ -19,9 +19,6 @@
   {{ end }}
 
   <div class="sidebar-footer-links">
-    {{ with site.Params.proposalPDF }}
-    <a href="{{ strings.TrimPrefix "/" . | relURL }}" target="_blank" rel="noopener noreferrer">Initial Proposal (ES, PDF)</a>
-    {{ end }}
     <a href="{{ site.Params.repoURL }}" target="_blank" rel="noopener noreferrer">Source on GitHub</a>
   </div>
 </aside>

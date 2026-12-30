@@ -31,7 +31,7 @@ At startup, EPP generates an **ephemeral, in-memory ECDSA P-256 self-signed cert
 
 ### In-Cluster Kubernetes API Clients
 
-All in-cluster HTTP clients (`endpoint_discovery.go`, `workload_scaler.go`, `lease_elector.go`, `multi_cluster_discovery.go`):
+All in-cluster Kubernetes API clients (endpoint discovery, workload scaling, leader election, and multi-cluster discovery):
 
 - Verify the mounted ServiceAccount CA bundle (`RootCAs`).
 - Enforce **TLS 1.2+**.
@@ -67,4 +67,4 @@ Port `9091` serves operational endpoints (`/healthz`, `/livez`, `/readyz`, `/ver
 
 ## Next Step
 
-Dive into the Go codebase structure in **[Hexagonal Architecture]({{< relref "/architecture/hexagonal-architecture.md" >}})**.
+Follow how every inference request flows through Envoy AI Gateway and EPP in **[Request Lifecycle]({{< relref "/architecture/request-lifecycle.md" >}})**.

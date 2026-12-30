@@ -8,12 +8,12 @@ EPP selects the best worker pod on every request using validated, freshness-chec
 
 ## Routing Modes
 
-| Mode (`EPP_ROUTING_MODE`)         | Selection Rule                                                                             | Default Weights / Notes                                                 |
-| :-------------------------------- | :----------------------------------------------------------------------------------------- | :---------------------------------------------------------------------- |
-| **`composite_score`** _(default)_ | Minimum weighted saturation score: `kv * w_kv + waiting * w_waiting + running * w_running` | `EPP_WEIGHT_KV=1.0`, `EPP_WEIGHT_WAITING=0.5`, `EPP_WEIGHT_RUNNING=0.1` |
-| **`least_kv_cache`**              | Minimum KV-cache usage percentage (`0.0–1.0`)                                              | Prioritizes memory headroom to avoid KV preemption                      |
-| **`least_queue_depth`**           | Minimum waiting request count (`vllm:num_requests_waiting`)                                | Prioritizes immediate queueing delay (**requests**, not tokens)         |
-| **`pass_through`**                | Does not set `x-gateway-destination-endpoint` (strips any spoofed header)                  | Baseline mode used to isolate `ext_proc` overhead in benchmarks         |
+| Mode (`EPP_ROUTING_MODE`)         | Selection Rule                                                                             | Default Weights / Notes                                                       |
+| :-------------------------------- | :----------------------------------------------------------------------------------------- | :---------------------------------------------------------------------------- |
+| **`composite_score`** _(default)_ | Minimum weighted saturation score: `kv * w_kv + waiting * w_waiting + running * w_running` | `EPP_WEIGHT_KV=1.0`, `EPP_WEIGHT_WAITING=0.5`, `EPP_WEIGHT_RUNNING=0.1`       |
+| **`least_kv_cache`**              | Minimum KV-cache usage percentage (`0.0–1.0`)                                              | Prioritizes memory headroom to avoid KV preemption                            |
+| **`least_queue_depth`**           | Minimum waiting request count (`vllm:num_requests_waiting`)                                | Prioritizes immediate queueing delay (**requests**, not tokens)               |
+| **`pass_through`**                | Does not set `x-gateway-destination-endpoint` (strips any spoofed header)                  | Baseline mode that disables endpoint steering while keeping `ext_proc` active |
 
 ## Freshness Window, Tie-Breaking & Fallback
 
@@ -25,7 +25,7 @@ EPP selects the best worker pod on every request using validated, freshness-chec
 2. **Tie-breaking (`scoreEpsilon = 1e-9`):** Candidates whose scores fall within `1e-9` of the minimum are treated as tied and rotated deterministically using an atomic round-robin counter (`rrCounter`).
 3. **All-stale fallback:** If zero ready workers have fresh metrics, EPP never fails a healthy request — it falls back deterministically to **`fallback_rr`** (round-robin across ready candidates).
 
-## vLLM Telemetry Scraper (`vllm_metrics_scraper.go`)
+## vLLM Telemetry Scraper
 
 `VllmPrometheusAdapter` parses Prometheus text exposition from `http://<worker-ip>:8000/metrics` with strict validation so malformed or partially scraped payloads can never poison routing decisions.
 

@@ -4,7 +4,7 @@ description: "Aggregate vLLM workers across multiple Kubernetes clusters with is
 weight: 50
 ---
 
-`MultiClusterDiscoveryAdapter` (`src/internal/infrastructure/k8s/multi_cluster_discovery.go`) lets a single hub EPP deployment discover and route across vLLM worker pools running in multiple Kubernetes clusters without merging kubeconfigs or sacrificing failure isolation.
+Multi-cluster federation lets a single hub EPP deployment discover and route across vLLM worker pools running in multiple Kubernetes clusters without merging kubeconfigs or sacrificing failure isolation.
 
 ## Architecture & Discovery Flow
 

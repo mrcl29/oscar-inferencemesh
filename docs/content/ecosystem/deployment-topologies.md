@@ -1,21 +1,20 @@
 ---
 title: "Deployment Topologies"
-description: "Choose between local Kind, single-cluster production, high-availability leader-elected EPP, and multi-cluster federation."
+description: "Choose between single-cluster production, high-availability leader-elected EPP, and multi-cluster federation."
 weight: 20
 ---
 
-OSCAR InferenceMesh scales cleanly from a laptop Kind cluster to a multi-cluster inference mesh using the same `oscar-im` binary and `epp` container image.
+OSCAR InferenceMesh scales cleanly from a single GPU cluster to a multi-cluster inference mesh using the same `oscar-im` binary and `epp` container image.
 
 ## Topology Comparison
 
 | Topology                     | EPP Replicas          | Leader Election                                     | Gateway Service                                                | Best For                                                      |
 | :--------------------------- | :-------------------- | :-------------------------------------------------- | :------------------------------------------------------------- | :------------------------------------------------------------ |
-| **Local Kind**               | `1`                   | Disabled                                            | `NodePort` (auto-assigned, discovered via `docker port`)       | Development, mock vLLM tests, FG-02 verification              |
 | **Single-Cluster Standard**  | `1`                   | Disabled                                            | `LoadBalancer` or `NodePort` (`--gateway-node-port 0` default) | Small GPU clusters and staging environments                   |
 | **High Availability (HA)**   | `2+` (`--replicas 2`) | Enabled (`Lease`: `oscar-inferencemesh-epp-leader`) | `LoadBalancer` or `NodePort`                                   | Production SLA workloads requiring zero-downtime EPP rollouts |
 | **Multi-Cluster Federation** | `1` or `2+`           | Optional (`Lease` in hub cluster)                   | Hub cluster Gateway                                            | Aggregating GPU pools across multiple Kubernetes clusters     |
 
-## 1. Local Kind & Single-Cluster Standard
+## 1. Single-Cluster Standard
 
 ```mermaid
 flowchart LR
@@ -31,14 +30,11 @@ flowchart LR
 ```
 
 ```bash
-# Local Kind (builds image from deploy/Dockerfile.epp and loads into Kind)
-oscar-im init
-
-# Remote production (uses pre-built registry image, no local Docker needed)
+# Single-cluster production (uses a pinned registry image, no local Docker needed)
 oscar-im init --no-build --epp-image <registry>/oscar-inferencemesh-epp:v0.1.0
 ```
 
-Gateway endpoint resolution (`ResolveGatewayEndpoint`) automatically inspects `LoadBalancer` ingress, `NodePort` (including Kind `docker port` host bindings), or `ClusterIP` — you never have to hardcode a NodePort unless an external firewall requires it.
+Gateway endpoint resolution automatically inspects `LoadBalancer` ingress, `NodePort`, or `ClusterIP` — you never have to hardcode a NodePort unless an external firewall requires it.
 
 ## 2. High Availability (`--replicas 2`)
 
@@ -46,7 +42,7 @@ Passing `--replicas 2` (or higher) enables three coordinated protections:
 
 1. **Conditional `PodDisruptionBudget`:** Created automatically when `replicas >= 2` to preserve availability during node drains and rolling upgrades.
 2. **All replicas serve routing:** Every EPP pod accepts TLS gRPC `ext_proc` traffic concurrently through the Kubernetes `Service` (`oscar-inferencemesh-epp:9002`).
-3. **Single-active autoscaling via `Lease`:** `k8s/lease_elector.go` runs a zero-`client-go` HTTP leader election loop on `coordination.k8s.io/v1` `Lease` (`oscar-inferencemesh-epp-leader`) so only one pod executes `ReconciliationController` scaling patches at a time.
+3. **Single-active autoscaling via `Lease`:** EPP runs a lightweight Kubernetes `Lease` leader election loop (`coordination.k8s.io/v1`, `oscar-inferencemesh-epp-leader`) so only one pod executes scaling patches at a time.
 
 ```bash
 oscar-im init --replicas 2 --no-build --epp-image <registry>/oscar-inferencemesh-epp:v0.1.0

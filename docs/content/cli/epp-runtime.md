@@ -1,10 +1,10 @@
 ---
 title: "CLI & Runtime Reference: epp"
 description: Complete reference for the epp binary flags, all environment variables, defaults, Settings.Validate() bounds, Dockerfile.epp build, security context, ports, and shutdown order.
-weight: 20
+weight: 30
 ---
 
-The `epp` binary (`src/cmd/epp/main.go`) is the Endpoint Picker and OSCAR Elastic Autoscaler runtime. It serves an Envoy `ext_proc` gRPC TLS server and an HTTP health/verification/simulation server from a single static Go binary.
+The `epp` binary is the Endpoint Picker and OSCAR Elastic Autoscaler runtime. It serves an Envoy `ext_proc` gRPC TLS server and an HTTP health/verification/simulation server from a single static Go binary.
 
 ## Command-Line Flags
 
@@ -99,7 +99,7 @@ Multi-stage static build (`deploy/Dockerfile.epp`):
 
 ## Pod Security Context & Probes
 
-Applied by `src/internal/infrastructure/k8s/manifests/epp-deployment.yaml`:
+Applied by the embedded `epp-deployment.yaml` manifest:
 
 - **Pod `securityContext`:** `runAsNonRoot: true`, `runAsUser: 65532`, `runAsGroup: 65532`, `fsGroup: 65532`, `seccompProfile.type: RuntimeDefault`.
 - **Container `securityContext`:** `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`.

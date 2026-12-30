@@ -1,4 +1,4 @@
-baseURL = "https://grycap.github.io/oscar-inferencemesh/"
+baseURL = "https://mrcl29.github.io/oscar-inferencemesh/"
 locale = "en-us"
 title = "OSCAR InferenceMesh"
 enableGitInfo = false
@@ -32,13 +32,9 @@ summaryLength = 30
   [[module.mounts]]
     source = "static"
     target = "static"
-  [[module.mounts]]
-    source = "Initial_Proposal_ES.pdf"
-    target = "static/Initial_Proposal_ES.pdf"
 
 [params]
-  repoURL = "https://github.com/grycap/oscar-inferencemesh"
+  repoURL = "https://github.com/mrcl29/oscar-inferencemesh"
   branch = "dev"
   version = "v0.1.0"
   description = "Telemetry-aware AI Gateway and Endpoint Picker (EPP) control plane integrating OSCAR serverless AI with KServe LLMInferenceService and Envoy AI Gateway."
-  proposalPDF = "/Initial_Proposal_ES.pdf"

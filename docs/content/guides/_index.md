@@ -1,19 +1,18 @@
 ---
 title: Guides
-description: Practical operator guides for use cases, configuration, day-2 operations, troubleshooting, benchmarking, and automated testing.
+description: Practical operator guides for production use cases, day-2 operations, and troubleshooting.
 weight: 40
 ---
 
-Operational guides for running **OSCAR InferenceMesh** in single-cluster, serverless, multi-model, high-availability, and federated deployments. Start with the scenario that matches your workload, then consult the [Reference]({{< relref "/reference/_index.md" >}}) section for exhaustive flags, environment variables, schemas, and protocol contracts.
+Operational guides for running **OSCAR InferenceMesh** in single-cluster, serverless, multi-model, high-availability, and federated deployments. Start with the scenario that matches your workload, then consult [CLI & Configuration]({{< relref "/cli/_index.md" >}}) and [Reference]({{< relref "/reference/_index.md" >}}) for exhaustive flags, environment variables, schemas, and protocol contracts.
 
 ## Guide Catalog
 
-| Guide                                                                                        | Purpose                                                                                                            | Best Starting Point For                                                                                        |
-| :------------------------------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------- |
-| [Use Cases]({{< relref "/guides/use-cases.md" >}})                                           | Six end-to-end recipes with architecture notes, commands, and YAML configs.                                        | Picking a deployment pattern (load balancing, scale-to-zero, multi-model, HA, federation, A/B testing).        |
-| [Configuration Guide]({{< relref "/guides/configuration-guide.md" >}})                       | 4-tier precedence, `config.yaml`, `oscar-im config` subcommands, and the 10-screen Bubble Tea TUI.                 | Persisting defaults, managing multiple OSCAR clusters, or configuring keys not exposed via `config set`.       |
-| [Operations and Troubleshooting]({{< relref "/guides/operations-and-troubleshooting.md" >}}) | `status`/`info`/`check` walkthrough, every `OK`/`WARN`/`FAIL` finding, endpoint discovery, secrets, and playbooks. | Diagnosing degraded routing, missing CRDs, Envoy Gateway `v1.9.3` `FailOpen` behavior, or credential rotation. |
-| [Benchmarking and Testing]({{< relref "/guides/benchmarking-and-testing.md" >}})             | `streaming_ttft.py`, `run_matrix.py`, Chapter 4 comparison matrix, and full Go/Python/Bash test coverage.          | Measuring TTFT/TPOT/E2E accurately and verifying changes offline or against a live cluster.                    |
+| Guide                                                                                        | Purpose                                                                                                             | Best Starting Point For                                                                                        |
+| :------------------------------------------------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------- |
+| [Use Cases]({{< relref "/guides/use-cases.md" >}})                                           | Five end-to-end production recipes with architecture notes, commands, and YAML configs.                             | Picking a deployment pattern (load balancing, scale-to-zero, multi-model, HA, federation).                     |
+| [Configuration Guide]({{< relref "/cli/configuration.md" >}})                                | 4-tier precedence, `config.yaml`, `oscar-im config` subcommands, and the interactive TUI.                           | Persisting defaults, managing multiple OSCAR clusters, or configuring keys not exposed via `config set`.       |
+| [Operations and Troubleshooting]({{< relref "/guides/operations-and-troubleshooting.md" >}}) | `status`/`info`/`check` walkthrough, actionable `WARN`/`FAIL` findings, endpoint discovery, secrets, and playbooks. | Diagnosing degraded routing, missing CRDs, Envoy Gateway `v1.9.3` `FailOpen` behavior, or credential rotation. |
 
 ## Core Principles Across All Guides
 

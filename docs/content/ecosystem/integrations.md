@@ -27,11 +27,11 @@ OSCAR is the **live, read-only single source of truth** for per-service `[min_sc
 
 ## KServe (`LLMInferenceService`)
 
-`cmd/epp/main.go` always wires `k8s.NewKServeWorkloadScaler(settings)` into `AutoscalerOrchestrator`:
+`epp` always connects directly to KServe `LLMInferenceService` resources:
 
 - Probes `serving.kserve.io/v1alpha2` first and falls back transparently to `v1alpha1`.
 - Executes a surgical JSON Merge Patch (`{"spec":{"replicas":N}}`) using `Content-Type: application/merge-patch+json`.
-- Works in-cluster via the mounted ServiceAccount token and CA bundle (`RootCAs`, TLS 1.2+), or out-of-cluster via `kubectl` (used by `--self-check` or local CLI testing).
+- Works in-cluster via the mounted ServiceAccount token and CA bundle (`RootCAs`, TLS 1.2+), or out-of-cluster via `kubectl` for diagnostics.
 - Leaves unrelated fields (`baseRefs`, `router.scheduler`, `template`, labels, annotations) untouched.
 
 ## Envoy Gateway (`v1.9.3`) & Envoy AI Gateway (`v1.2.0`)

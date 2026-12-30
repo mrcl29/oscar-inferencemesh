@@ -79,7 +79,7 @@ flowchart LR
     Eval -->|"scale_up / scale_down"| Patch["KServeWorkloadScaler:<br/>merge-patch spec.replicas"]
 ```
 
-When deployed with `--replicas 2` or higher, `k8s/lease_elector.go` runs a zero-`client-go` HTTP leader election loop on `coordination.k8s.io/v1` `Lease` (`oscar-inferencemesh-epp-leader`, `LeaseDuration=15s`, `RenewInterval=5s`, `RetryInterval=2s`, `409 Conflict` step-down, local expiry safety net, and `2s` best-effort release on shutdown).
+When deployed with `--replicas 2` or higher, EPP runs a lightweight Kubernetes `Lease` leader election loop on `coordination.k8s.io/v1` (`oscar-inferencemesh-epp-leader`, `LeaseDuration=15s`, `RenewInterval=5s`, `RetryInterval=2s`, `409 Conflict` step-down, local expiry safety net, and `2s` best-effort release on shutdown).
 
 ## Next Step
 

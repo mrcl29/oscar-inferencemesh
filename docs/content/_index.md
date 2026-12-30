@@ -38,16 +38,18 @@ flowchart TD
 ## Quick Path
 
 ```bash
-# 1. Install or build the CLI (Go >= 1.26.0)
-./scripts/development/install-oscar-im.sh
+# 1. Build or install the oscar-im CLI (Go >= 1.26.0)
+go build -C src -o oscar-im ./cmd/oscar-im
 
 # 2. Provision Envoy Gateway, Envoy AI Gateway, and the hardened EPP pod
-oscar-im init
+oscar-im init --no-build --epp-image <registry>/oscar-inferencemesh-epp:v0.1.0
 
 # 3. Connect a deployed OSCAR / KServe model and verify health
 oscar-im model add qwen2-5-05b-instruct
 oscar-im status
 ```
+
+Need every command, flag, and environment variable? Go straight to **[CLI & Configuration]({{< relref "/cli/_index.md" >}})**.
 
 {{< callout type="important" title="Single Source of Truth for Scale Bounds" >}}
 OSCAR is the live, read-only single source of truth for `[min_scale, max_scale]`. `min_replicas` and `max_replicas` are intentionally absent from `oscar-im`, `config.yaml`, and `epp-deployment.yaml`, and `oscar-im config set min_replicas|max_replicas` errors by design.

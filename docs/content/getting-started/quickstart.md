@@ -11,10 +11,7 @@ Deploy OSCAR InferenceMesh onto an existing Kubernetes `>= v1.31` cluster with O
 `oscar-im init` installs Envoy Gateway (`v1.9.3`) and Envoy AI Gateway (`v1.2.0`), then deploys the hardened EPP pod, Service, RBAC, and Secret manifests natively via Go `DefaultKubeDeployer.DeployEPP`.
 
 ```bash
-# Local development (builds deploy/Dockerfile.epp; auto-loads into Kind when context is kind-<cluster>)
-oscar-im init
-
-# Remote / production cluster (skip local Docker build, use a pinned registry image)
+# Standard production cluster (skip local Docker build, use a pinned registry image)
 oscar-im init --no-build --epp-image <registry>/oscar-inferencemesh-epp:v0.1.0
 
 # High availability (2 EPP replicas + PodDisruptionBudget + Lease leader election)
@@ -22,7 +19,7 @@ oscar-im init --replicas 2 --no-build --epp-image <registry>/oscar-inferencemesh
 ```
 
 {{< callout type="tip" title="Dynamic Gateway Ports" >}}
-`--gateway-node-port` defaults to `0`, letting Kubernetes auto-assign an available port. `oscar-im` resolves the live `LoadBalancer`, `NodePort` (including Kind host mappings), or `ClusterIP` endpoint automatically. Pass `--gateway-service-type NodePort --gateway-node-port 30880` only if your firewall requires a fixed port.
+`--gateway-node-port` defaults to `0`, letting Kubernetes auto-assign an available port. `oscar-im` resolves the live `LoadBalancer`, `NodePort`, or `ClusterIP` endpoint automatically. Pass `--gateway-service-type NodePort --gateway-node-port 30880` only if your firewall requires a fixed port.
 {{< /callout >}}
 
 ## 2. Connect a Model
@@ -55,7 +52,7 @@ oscar-im status --json
 Use the repository helper script, which resolves the live Gateway endpoint printed by `oscar-im`:
 
 ```bash
-./examples/requests/curl-inference.sh "Explain hexagonal architecture in two sentences."
+./examples/requests/curl-inference.sh "Explain Kubernetes in two sentences."
 ```
 
 Or invoke the OpenAI-compatible endpoint directly with `curl -i` to inspect the `x-oscar-epp-*` telemetry headers returned by EPP:
@@ -95,6 +92,6 @@ When executed inside a repository checkout, `oscar-im init` delegates Gateway co
 
 ## Next Steps
 
-- Setting up a sandbox? See **[Local Development]({{< relref "/getting-started/local-development.md" >}})**.
-- Tuning routing weights or cooldowns? See **[Configuration Guide]({{< relref "/guides/configuration-guide.md" >}})**.
-- Inspecting every CLI flag? See **[oscar-im CLI Reference]({{< relref "/reference/cli-oscar-im.md" >}})**.
+- Inspecting every CLI command and flag? See **[`oscar-im` CLI Reference]({{< relref "/cli/oscar-im.md" >}})**.
+- Tuning routing weights or cooldowns? See **[Configuration Guide]({{< relref "/cli/configuration.md" >}})**.
+- Reviewing production topologies? See **[Deployment Topologies]({{< relref "/ecosystem/deployment-topologies.md" >}})**.

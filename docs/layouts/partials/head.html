@@ -2,19 +2,17 @@
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>{{ if .IsHome }}{{ site.Title }} — Intelligent AI Gateway &amp; Endpoint Picker{{ else }}{{ .Title }} | {{ site.Title }}{{ end }}</title>
 <meta name="description" content="{{ .Description | default site.Params.description }}" />
-<link rel="icon" type="image/svg+xml" href="{{ "images/logo.svg" | relURL }}" />
-<link rel="stylesheet" href="{{ "css/main.css" | relURL }}" />
+<link rel="icon" type="image/svg+xml" href="{{ "images/logo.svg" | relURL }}?v=2" />
+<link rel="stylesheet" href="{{ "css/main.css" | relURL }}?v=2" />
 {{ hugo.Generator }}
 <script>
   (function () {
     try {
       var stored = localStorage.getItem("oscar-im-theme");
-      var theme = stored === "dark" || stored === "light"
-        ? stored
-        : (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+      var theme = stored === "dark" || stored === "light" ? stored : "dark";
       document.documentElement.setAttribute("data-theme", theme);
     } catch (e) {
-      document.documentElement.setAttribute("data-theme", "light");
+      document.documentElement.setAttribute("data-theme", "dark");
     }
   })();
 </script>

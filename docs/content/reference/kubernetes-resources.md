@@ -1,10 +1,10 @@
 ---
 title: Kubernetes Resources Reference
-description: Helm charts, versions, values, every Kubernetes resource managed by OSCAR InferenceMesh, exact RBAC rules, Secrets + SHA-256 annotations, PDB, Lease, and embedded manifests.
+description: Helm charts, versions, values, every Kubernetes resource managed by OSCAR InferenceMesh, exact RBAC rules, Secrets + SHA-256 annotations, PDB, and Lease.
 weight: 50
 ---
 
-Exhaustive inventory of Helm releases, Kubernetes resources, RBAC rules, Secrets, and embedded Go templates managed by `src/internal/infrastructure/k8s/deployer.go` and `src/internal/infrastructure/k8s/manifests/`.
+Inventory of Helm releases, Kubernetes resources, RBAC rules, Secrets, and manifests managed by `oscar-im`.
 
 ## Helm Charts & Versions
 
@@ -69,15 +69,13 @@ Updating either Secret automatically changes the Pod template hash and triggers 
 | `coordination.k8s.io`         | `leases`                        | _(all)_                          | `create`               |
 | `coordination.k8s.io`         | `leases`                        | `oscar-inferencemesh-epp-leader` | `get`, `update`        |
 
-Note: `llminferenceservices` grants only `get` and `patch` (no `update`/`delete`/`create`), matching `KServeWorkloadScaler`'s surgical JSON Merge Patch on `spec.replicas`. `leases` restricts `get`/`update` strictly to `oscar-inferencemesh-epp-leader`.
+Note: `llminferenceservices` grants only `get` and `patch` (no `update`/`delete`/`create`), matching surgical JSON Merge Patch updates on `spec.replicas`. `leases` restricts `get`/`update` strictly to `oscar-inferencemesh-epp-leader`.
 
-## Embedded Manifest Templating (`embed.go`)
+## Embedded Manifest Templates
 
-`src/internal/infrastructure/k8s/manifests/embed.go` embeds all `*.yaml` files via `//go:embed *.yaml` (`ManifestsFS`):
+`oscar-im` embeds all default manifests directly in the binary:
 
-- `epp-deployment.yaml` (`GetEPPDeploymentManifest`)
-- `envoy-ai-gateway.yaml` (`GetEnvoyGatewayManifest`)
-- `aigateway-route.yaml` (`GetAIGatewayRouteManifest`)
-- `envoy-extension-policy.yaml` (`GetEnvoyExtensionPolicyManifest`)
-
-`GetManifest(filename, diskOverridePath)` reads from `diskOverridePath` if provided and readable, otherwise falls back to `ManifestsFS`. `RenderManifest(content, vars)` uses `os.Expand` to substitute `${VAR}`/`$VAR` from `vars`, falling back to `os.Getenv(key)` when absent.
+- `epp-deployment.yaml`
+- `envoy-ai-gateway.yaml`
+- `aigateway-route.yaml`
+- `envoy-extension-policy.yaml`
