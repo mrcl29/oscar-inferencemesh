@@ -8,3 +8,9 @@ __pycache__
 *.jpg
 *.jpeg
 *.svg
+
+# Hugo templates & generated output
+docs/layouts/
+docs/public/
+docs/resources/
+docs/.hugo_build.lock

@@ -188,3 +188,8 @@ Desktop.ini
 .vscode/
 *.sublime-project
 *.sublime-workspace
+
+# Hugo documentation build output
+docs/public/
+docs/resources/
+docs/.hugo_build.lock
