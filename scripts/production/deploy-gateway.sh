@@ -61,7 +61,7 @@ fi
 HELM_EXTRA_ARGS=()
 HELM_VERSION_RAW=$(helm version --short 2> /dev/null || true)
 if [[ "$HELM_VERSION_RAW" =~ ^v([0-9]+)\. ]] && ((BASH_REMATCH[1] >= 4)); then
-    HELM_EXTRA_ARGS+=(--force-conflicts)
+    HELM_EXTRA_ARGS+=(--server-side=true --force-conflicts)
 fi
 
 REQUIRED_AIGW_CRDS=(
@@ -76,7 +76,10 @@ wait_if_crd_terminating() {
     del_ts=$(kubectl get crd "$crd" -o jsonpath='{.metadata.deletionTimestamp}' 2> /dev/null || true)
     if [ -n "$del_ts" ]; then
         log_warn "CRD '$crd' is still terminating from a previous uninstall; waiting for deletion to finish..."
-        kubectl wait --for=delete "crd/${crd}" --timeout=60s || true
+        if ! kubectl wait --for=delete "crd/${crd}" --timeout=60s; then
+            log_err "Timed out waiting for terminating CRD '$crd' to finish deleting."
+            exit 1
+        fi
     fi
 }
 
@@ -94,10 +97,7 @@ if [ "$UNINSTALL" = true ]; then
     fi
 
     for crd in "${REQUIRED_AIGW_CRDS[@]}"; do
-        if kubectl get crd "$crd" &> /dev/null; then
-            log_info "Waiting for CRD '$crd' deletion to finalize..."
-            kubectl wait --for=delete "crd/${crd}" --timeout=60s || true
-        fi
+        wait_if_crd_terminating "$crd"
     done
 
     if helm status eg -n envoy-gateway-system &> /dev/null; then

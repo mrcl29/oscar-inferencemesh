@@ -24,10 +24,7 @@ def disable_optional_non_interactive_components(content: str) -> str:
 
 
 def wrap_kind_create_cluster(content: str) -> str:
-    """Ensure kind create cluster exits immediately on failure instead of polling."""
-    if re.search(r"^\s*if ! kind create cluster\b", content, re.MULTILINE):
-        return content
-
+    """Ensure every kind create cluster invocation exits immediately on failure instead of polling."""
     pattern = re.compile(r"^([ \t]*)(kind create cluster[^\n]*)$", re.MULTILINE)
 
     def _replace(match: re.Match[str]) -> str:
@@ -40,18 +37,22 @@ def wrap_kind_create_cluster(content: str) -> str:
             f"{indent}fi"
         )
 
-    return pattern.sub(_replace, content, count=1)
+    return pattern.sub(_replace, content)
 
 
-def _ensure_listen_address_on_item(item_lines: list[str]) -> list[str]:
+def _ensure_listen_address_on_item(
+    item_lines: list[str], item_indent: str = "  "
+) -> list[str]:
     """Insert listenAddress: "127.0.0.1" into an extraPortMappings item if missing."""
     if any(re.match(r"^\s*listenAddress:", line) for line in item_lines):
         return item_lines
 
-    listen_line = '    listenAddress: "127.0.0.1"\n'
+    listen_line = f'{item_indent}  listenAddress: "127.0.0.1"\n'
     for idx, line in enumerate(item_lines):
         if re.match(r"^\s*protocol:", line):
             return item_lines[:idx] + [listen_line] + item_lines[idx:]
+    if item_lines and not item_lines[-1].endswith("\n"):
+        item_lines = item_lines[:-1] + [item_lines[-1] + "\n"]
     return item_lines + [listen_line]
 
 
@@ -63,14 +64,18 @@ def patch_extra_port_mappings(content: str) -> str:
 
     while i < len(lines):
         line = lines[i]
-        if line == "  extraPortMappings:\n":
+        m = re.match(r"^([ \t]*)extraPortMappings:\s*$", line)
+        if m:
+            indent = m.group(1)
+            item_prefix = f"{indent}- "
+            cont_prefix = f"{indent}  "
             result.append(line)
             i += 1
 
             block_lines: list[str] = []
             while i < len(lines):
                 curr = lines[i]
-                if curr.startswith("  - ") or curr.startswith("    "):
+                if curr.startswith(item_prefix) or curr.startswith(cont_prefix):
                     block_lines.append(curr)
                     i += 1
                 else:
@@ -80,7 +85,7 @@ def patch_extra_port_mappings(content: str) -> str:
             items: list[list[str]] = []
             current_item: list[str] = []
             for bl in block_lines:
-                if bl.startswith("  - "):
+                if bl.startswith(item_prefix):
                     if current_item:
                         items.append(current_item)
                     current_item = [bl]
@@ -90,21 +95,23 @@ def patch_extra_port_mappings(content: str) -> str:
                 items.append(current_item)
 
             has_30880 = any(
-                "containerPort: 30880" in bl for item in items for bl in item
+                re.search(r"\bcontainerPort:\s*30880\b", bl)
+                for item in items
+                for bl in item
             )
             if not has_30880:
                 items.insert(
                     0,
                     [
-                        "  - containerPort: 30880\n",
-                        "    hostPort: 8080\n",
-                        '    listenAddress: "127.0.0.1"\n',
-                        "    protocol: TCP\n",
+                        f"{item_prefix}containerPort: 30880\n",
+                        f"{cont_prefix}hostPort: 8080\n",
+                        f'{cont_prefix}listenAddress: "127.0.0.1"\n',
+                        f"{cont_prefix}protocol: TCP\n",
                     ],
                 )
 
             for item in items:
-                result.extend(_ensure_listen_address_on_item(item))
+                result.extend(_ensure_listen_address_on_item(item, item_indent=indent))
             continue
 
         result.append(line)
@@ -125,14 +132,16 @@ def patch_kind_deploy(filepath: str) -> None:
     content = wrap_kind_create_cluster(content)
 
     # 2. Inject DNS fix and retry loop in createKindCluster
-    target1 = """    if ! kubectl cluster-info --context "$KIND_CONTEXT" &> /dev/null; then
-        echo -e "$RED[*]$END_COLOR Kind cluster not found."
-        echo "Stopping execution ...."
-        if [ -f $CONFIG_FILEPATH ]; then 
-            rm $CONFIG_FILEPATH
-        fi
-        exit
-    fi"""
+    target1_pattern = re.compile(
+        r'    if ! kubectl cluster-info --context "\$KIND_CONTEXT" &> /dev/null; then[ \t]*\n'
+        r'        echo -e "\$RED\[\*\]\$END_COLOR Kind cluster not found\."[ \t]*\n'
+        r'        echo "Stopping execution \.\.\.\."[ \t]*\n'
+        r"        if \[ -f \$CONFIG_FILEPATH \]; then[ \t]*\n"
+        r"            rm \$CONFIG_FILEPATH[ \t]*\n"
+        r"        fi[ \t]*\n"
+        r"        exit[ \t]*\n"
+        r"    fi"
+    )
 
     replacement1 = """    echo "[*] Ensuring DNS resolver inside Kind node..."
     docker exec "$CLUSTER_NAME-control-plane" bash -c "echo -e \\\"nameserver 1.1.1.1\\nnameserver 8.8.8.8\\\" > /etc/resolv.conf" 2>/dev/null || true
@@ -151,8 +160,7 @@ def patch_kind_deploy(filepath: str) -> None:
         exit 1
     fi"""
 
-    if target1 in content:
-        content = content.replace(target1, replacement1)
+    content = target1_pattern.sub(lambda _m: replacement1, content)
 
     # 3. Ensure Traefik status timeout fails with exit 1 instead of continuing
     content = re.sub(

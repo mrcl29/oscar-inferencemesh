@@ -24,6 +24,9 @@ case "$ARCH" in
 esac
 
 # 2. Check or install oscar-cli binary
+TARGET_DIR="$HOME/.local/bin"
+export PATH="$TARGET_DIR:$PATH"
+
 if command -v oscar-cli &> /dev/null && oscar-cli version &> /dev/null; then
     log_info "oscar-cli is already functioning: $(oscar-cli version 2> /dev/null | tr '\n' ' ')"
 else
@@ -31,14 +34,13 @@ else
     DOWNLOAD_URL="https://github.com/grycap/oscar-cli/releases/latest/download/${CLI_BIN}"
 
     # Target directory: ~/.local/bin (user space, does not require sudo)
-    TARGET_DIR="$HOME/.local/bin"
     mkdir -p "$TARGET_DIR"
 
-    curl -fsSL -o "$TARGET_DIR/oscar-cli" "$DOWNLOAD_URL"
-    chmod +x "$TARGET_DIR/oscar-cli"
-
-    # Ensure target directory is in current session PATH
-    export PATH="$TARGET_DIR:$PATH"
+    TMP_CLI=$(mktemp "$TARGET_DIR/.oscar-cli.XXXXXX")
+    trap 'rm -f "$TMP_CLI"' EXIT
+    curl -fsSL -o "$TMP_CLI" "$DOWNLOAD_URL"
+    chmod +x "$TMP_CLI"
+    mv -f "$TMP_CLI" "$TARGET_DIR/oscar-cli"
     log_info "oscar-cli installed successfully in $TARGET_DIR/oscar-cli."
 fi
 
@@ -49,7 +51,8 @@ if ! command -v kubectl &> /dev/null; then
     exit 1
 fi
 
-OSCAR_USER=$(kubectl -n oscar get deployment oscar -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OSCAR_USERNAME")].value}' 2> /dev/null || echo "oscar")
+OSCAR_USER=$(kubectl -n oscar get deployment oscar -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OSCAR_USERNAME")].value}' 2> /dev/null || true)
+OSCAR_USER="${OSCAR_USER:-oscar}"
 OSCAR_PASS=$(kubectl -n oscar get deployment oscar -o jsonpath='{.spec.template.spec.containers[0].env[?(@.name=="OSCAR_PASSWORD")].value}' 2> /dev/null || true)
 
 if [ -z "$OSCAR_PASS" ]; then

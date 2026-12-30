@@ -29,6 +29,10 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --replicas | -r)
+            if [[ $# -lt 2 ]]; then
+                log_err "Option $1 requires a numeric value."
+                exit 1
+            fi
             REPLICAS="$2"
             shift 2
             ;;
@@ -44,12 +48,21 @@ while [[ $# -gt 0 ]]; do
             echo "  --help, -h         Show this help message"
             exit 0
             ;;
+        -*)
+            log_err "Unknown option: $1"
+            exit 1
+            ;;
         *)
             POSITIONAL_ARGS+=("$1")
             shift
             ;;
     esac
 done
+
+if [[ ! "$REPLICAS" =~ ^[0-9]+$ ]]; then
+    log_err "REPLICAS must be a non-negative integer, got '$REPLICAS'."
+    exit 1
+fi
 
 if [[ ${#POSITIONAL_ARGS[@]} -gt 0 ]]; then
     set -- "${POSITIONAL_ARGS[@]}"
@@ -135,7 +148,7 @@ log_info "Host MemAvailable: ${MEM_AVAIL_MIB} MiB"
 OSCAR_NEWLY_APPLIED=false
 log_step "Registering model '${MODEL_NAME}' in local OSCAR"
 if command -v oscar-cli &> /dev/null; then
-    if oscar-cli service list 2> /dev/null | grep -q "$MODEL_NAME"; then
+    if oscar-cli service list 2> /dev/null | awk -v name="$MODEL_NAME" '$1 == name { found=1; exit } END { exit !found }'; then
         log_info "OSCAR service '$MODEL_NAME' already registered."
     else
         log_info "Registering '$MODEL_NAME' with oscar-cli..."
@@ -177,7 +190,7 @@ if [ "$OSCAR_NEWLY_APPLIED" = true ]; then
         OBS_GEN=$(kubectl -n "$NAMESPACE" get llminferenceservice "$SERVICE_NAME" -o jsonpath='{.status.observedGeneration}' 2> /dev/null || echo "0")
         DEPLOY_SPEC_REPLICAS=$(kubectl -n "$NAMESPACE" get deployment "${SERVICE_NAME}-kserve" -o jsonpath='{.spec.replicas}' 2> /dev/null || echo "")
         DEPLOY_STATUS_REPLICAS=$(kubectl -n "$NAMESPACE" get deployment "${SERVICE_NAME}-kserve" -o jsonpath='{.status.replicas}' 2> /dev/null || echo "0")
-        POD_COUNT=$(kubectl -n "$NAMESPACE" get pods -l "app.kubernetes.io/name=${MODEL_NAME},app.kubernetes.io/component=llminferenceservice-workload" --no-headers 2> /dev/null | wc -l | tr -d ' ')
+        POD_COUNT=$(kubectl -n "$NAMESPACE" get pods -l "app.kubernetes.io/name=${SERVICE_NAME},app.kubernetes.io/component=llminferenceservice-workload" --no-headers 2> /dev/null | wc -l | tr -d ' ')
         if [ -n "$TARGET_GEN" ] && [ "${OBS_GEN:-0}" -ge "$TARGET_GEN" ] 2> /dev/null &&
             [ "${DEPLOY_SPEC_REPLICAS:-0}" -eq 0 ] 2> /dev/null &&
             [ "${DEPLOY_STATUS_REPLICAS:-0}" -eq 0 ] 2> /dev/null &&
@@ -192,13 +205,23 @@ log_step "Applying LLMInferenceService (${SERVICE_YAML}) with initial replicas=$
 REPLICAS="$INITIAL_REPLICAS" envsubst < "$SERVICE_YAML" | kubectl apply -f -
 
 log_info "Waiting for router scheduler rollout..."
+deadline=$((SECONDS + 120))
 while ! kubectl -n "$NAMESPACE" get deployment "${SERVICE_NAME}-kserve-router-scheduler" &> /dev/null; do
+    if ((SECONDS >= deadline)); then
+        log_err "Timed out waiting for deployment '${SERVICE_NAME}-kserve-router-scheduler' to be created."
+        exit 1
+    fi
     sleep 2
 done
 kubectl -n "$NAMESPACE" rollout status "deployment/${SERVICE_NAME}-kserve-router-scheduler" --timeout=300s
 
 log_info "Waiting for vLLM worker pod readiness..."
+deadline=$((SECONDS + 120))
 while ! kubectl -n "$NAMESPACE" get deployment "${SERVICE_NAME}-kserve" &> /dev/null; do
+    if ((SECONDS >= deadline)); then
+        log_err "Timed out waiting for deployment '${SERVICE_NAME}-kserve' to be created."
+        exit 1
+    fi
     sleep 2
 done
 kubectl -n "$NAMESPACE" rollout status "deployment/${SERVICE_NAME}-kserve" --timeout=600s
@@ -210,7 +233,7 @@ if [ "$REPLICAS" -gt 1 ]; then
 fi
 
 log_step "Worker Pool Status & Memory Usage"
-kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/name=${MODEL_NAME}" -o wide
-kubectl top pods -n "$NAMESPACE" -l "app.kubernetes.io/name=${MODEL_NAME}" 2> /dev/null || true
+kubectl get pods -n "$NAMESPACE" -l "app.kubernetes.io/name=${SERVICE_NAME}" -o wide
+kubectl top pods -n "$NAMESPACE" -l "app.kubernetes.io/name=${SERVICE_NAME}" 2> /dev/null || true
 free -h
 log_info "Model '${MODEL_NAME}' is Ready with ${REPLICAS} pod(s)."

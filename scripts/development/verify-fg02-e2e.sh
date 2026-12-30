@@ -71,18 +71,38 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --namespace)
+            [[ $# -ge 2 ]] || {
+                log_err "Option $1 requires a value."
+                usage
+                exit 1
+            }
             NAMESPACE="$2"
             shift 2
             ;;
         --gateway-url)
+            [[ $# -ge 2 ]] || {
+                log_err "Option $1 requires a value."
+                usage
+                exit 1
+            }
             GATEWAY_URL="$2"
             shift 2
             ;;
         --gateway-name)
+            [[ $# -ge 2 ]] || {
+                log_err "Option $1 requires a value."
+                usage
+                exit 1
+            }
             GATEWAY_NAME="$2"
             shift 2
             ;;
         --live-model)
+            [[ $# -ge 2 ]] || {
+                log_err "Option $1 requires a value."
+                usage
+                exit 1
+            }
             LIVE_MODEL="$2"
             shift 2
             ;;
@@ -91,10 +111,20 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --fail-open-mode)
+            [[ $# -ge 2 ]] || {
+                log_err "Option $1 requires a value."
+                usage
+                exit 1
+            }
             FAIL_OPEN_MODE="$2"
             shift 2
             ;;
         --mock-image)
+            [[ $# -ge 2 ]] || {
+                log_err "Option $1 requires a value."
+                usage
+                exit 1
+            }
             MOCK_IMAGE="$2"
             shift 2
             ;;
@@ -137,6 +167,8 @@ cleanup() {
     exit "$exit_code"
 }
 trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # Log an error message and exit with status 1.
 fail() {
@@ -218,13 +250,14 @@ mock_set_metrics() {
     local running="$4"
     kubectl -n "$NAMESPACE" exec "$pod" -- python3 -c "
 import json, urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 req = urllib.request.Request(
     'http://127.0.0.1:8000/_control/metrics',
     data=json.dumps({'kv_cache': ${kv}, 'waiting': ${waiting}, 'running': ${running}}).encode(),
     headers={'Content-Type': 'application/json'},
     method='POST',
 )
-with urllib.request.urlopen(req, timeout=5) as resp:
+with opener.open(req, timeout=5) as resp:
     assert resp.status == 200
 "
 }
@@ -234,8 +267,9 @@ mock_reset_stats() {
     local pod="$1"
     kubectl -n "$NAMESPACE" exec "$pod" -- python3 -c "
 import urllib.request
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 req = urllib.request.Request('http://127.0.0.1:8000/_control/reset', data=b'{}', method='POST')
-with urllib.request.urlopen(req, timeout=5) as resp:
+with opener.open(req, timeout=5) as resp:
     assert resp.status == 200
 "
 }
@@ -245,7 +279,8 @@ mock_get_stats() {
     local pod="$1"
     kubectl -n "$NAMESPACE" exec "$pod" -- python3 -c "
 import urllib.request
-with urllib.request.urlopen('http://127.0.0.1:8000/_control/stats', timeout=5) as resp:
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+with opener.open('http://127.0.0.1:8000/_control/stats', timeout=5) as resp:
     print(resp.read().decode())
 "
 }
@@ -546,7 +581,7 @@ for idx in "${!phase_a_ids[@]}"; do
     fi
     body_f="$TMP_DIR/${req_id}.body"
     hdr_f="$TMP_DIR/${req_id}.hdr"
-    code=$(send_chat_request "$MOCK_MODEL" "$req_id" "$extra" 30 "$body_f" "$hdr_f")
+    code=$(send_chat_request "$MOCK_MODEL" "$req_id" "$extra" 30 "$body_f" "$hdr_f" || echo "000")
     [[ "$code" == "200" ]] || fail "Phase A request $req_id returned HTTP $code: $(cat "$body_f")"
     grep -q "served-by:${MOCK_POD_B}:${POD_B_IP}" "$body_f" || fail "Phase A request $req_id hit wrong pod: $(cat "$body_f")"
     assert_header_value "$hdr_f" "x-oscar-epp-selected-worker" "$MOCK_POD_B"
@@ -570,7 +605,7 @@ print(f"OK EPP /verify last_decision.selected_endpoint={got}")
 ' "$verify_a" "${POD_B_IP}:8000"
 
 [[ -n "$last_epp_req_id" ]] || fail "Missing x-oscar-epp-request-id response header for fg02-a-3-spoof"
-kubectl -n "$NAMESPACE" logs "deployment/$EPP_DEPLOYMENT" --tail=30 | grep -q "Routed request_id=${last_epp_req_id} .* -> endpoint=${POD_B_IP}:8000" ||
+kubectl -n "$NAMESPACE" logs -l "app.kubernetes.io/name=${EPP_DEPLOYMENT}" --tail=30 | grep -q "Routed request_id=${last_epp_req_id} .* -> endpoint=${POD_B_IP}:8000" ||
     fail "EPP logs did not record expected routing decision for request_id=${last_epp_req_id}"
 log_info "Phase A PASSED: all 3 requests (including spoofed header) delivered exclusively to $MOCK_POD_B"
 
@@ -588,7 +623,7 @@ phase_b_ids=("fg02-b-1" "fg02-b-2" "fg02-b-3")
 for req_id in "${phase_b_ids[@]}"; do
     body_f="$TMP_DIR/${req_id}.body"
     hdr_f="$TMP_DIR/${req_id}.hdr"
-    code=$(send_chat_request "$MOCK_MODEL" "$req_id" "" 30 "$body_f" "$hdr_f")
+    code=$(send_chat_request "$MOCK_MODEL" "$req_id" "" 30 "$body_f" "$hdr_f" || echo "000")
     [[ "$code" == "200" ]] || fail "Phase B request $req_id returned HTTP $code: $(cat "$body_f")"
     grep -q "served-by:${MOCK_POD_A}:${POD_A_IP}" "$body_f" || fail "Phase B request $req_id hit wrong pod: $(cat "$body_f")"
     assert_header_value "$hdr_f" "x-oscar-epp-selected-worker" "$MOCK_POD_A"
@@ -626,7 +661,7 @@ for i in 1 2; do
     req_id="fg02-c-failopen-${i}"
     body_f="$TMP_DIR/${req_id}.body"
     hdr_f="$TMP_DIR/${req_id}.hdr"
-    code=$(send_chat_request "$MOCK_MODEL" "$req_id" "" 30 "$body_f" "$hdr_f")
+    code=$(send_chat_request "$MOCK_MODEL" "$req_id" "" 30 "$body_f" "$hdr_f" || echo "000")
     if [[ "$code" == "200" ]] && grep -q "served-by:" "$body_f"; then
         outage_200_count=$((outage_200_count + 1))
         log_info "Outage request $req_id -> HTTP 200 ($(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["choices"][0]["message"]["content"])' "$body_f"))"
@@ -664,7 +699,7 @@ rec_body="$TMP_DIR/fg02-c-recovered.body"
 rec_hdr="$TMP_DIR/fg02-c-recovered.hdr"
 rec_code="000"
 for attempt in $(seq 1 10); do
-    rec_code=$(send_chat_request "$MOCK_MODEL" "fg02-c-recovered-${attempt}" "" 30 "$rec_body" "$rec_hdr")
+    rec_code=$(send_chat_request "$MOCK_MODEL" "fg02-c-recovered-${attempt}" "" 30 "$rec_body" "$rec_hdr" || echo "000")
     if [[ "$rec_code" == "200" ]]; then
         break
     fi
@@ -684,14 +719,14 @@ wait_for_pod_count "app.kubernetes.io/name=${MOCK_MODEL}" 0 60
 body_d="$TMP_DIR/fg02-d-zero.body"
 hdr_d="$TMP_DIR/fg02-d-zero.hdr"
 start_ts=$(date +%s)
-code_d=$(send_chat_request "$MOCK_MODEL" "fg02-d-zero-workers" "" 45 "$body_d" "$hdr_d")
+code_d=$(send_chat_request "$MOCK_MODEL" "fg02-d-zero-workers" "" 45 "$body_d" "$hdr_d" || echo "000")
 elapsed_d=$(($(date +%s) - start_ts))
 body_d_text=$(cat "$body_d")
 log_info "Phase D response: HTTP ${code_d} in ${elapsed_d}s, body='${body_d_text}'"
 [[ "$code_d" == "503" ]] || fail "Phase D expected HTTP 503 with 0 workers, got $code_d (body='$body_d_text')"
 grep -q "no ready inference workers available" "$body_d" ||
     fail "Phase D expected EPP 503 body 'no ready inference workers available', got '$body_d_text'"
-kubectl -n "$NAMESPACE" logs "deployment/$EPP_DEPLOYMENT" --tail=20 | grep -qE "Returning 503 for model '${MOCK_MODEL}'.*no_ready_workers" ||
+kubectl -n "$NAMESPACE" logs -l "app.kubernetes.io/name=${EPP_DEPLOYMENT}" --tail=20 | grep -qE "Returning 503 for model '${MOCK_MODEL}'.*no_ready_workers" ||
     fail "Phase D: EPP logs did not record Returning 503 / no_ready_workers for '$MOCK_MODEL'"
 log_info "Phase D PASSED: EPP returned HTTP 503 ('no ready inference workers available') with 0 ready workers"
 
@@ -710,7 +745,7 @@ else
 
         body_e="$TMP_DIR/fg02-e-live.body"
         hdr_e="$TMP_DIR/fg02-e-live.hdr"
-        code_e=$(send_chat_request "$LIVE_MODEL" "fg02-e-live-1" "" 60 "$body_e" "$hdr_e")
+        code_e=$(send_chat_request "$LIVE_MODEL" "fg02-e-live-1" "" 60 "$body_e" "$hdr_e" || echo "000")
         [[ "$code_e" == "200" ]] || fail "Phase E live vLLM request returned HTTP $code_e: $(cat "$body_e")"
 
         tokens_after=$(get_live_prompt_tokens "$live_ip")
@@ -736,7 +771,7 @@ print(f"OK EPP /verify last_decision.selected_endpoint={got}")
 ' "$verify_e" "${live_ip}:8000"
 
         new_logs=$(kubectl -n "$NAMESPACE" logs "$live_pod" -c main | tail -n +"$((logs_before + 1))")
-        echo "$new_logs" | grep -q 'POST /v1/chat/completions HTTP/1.1" 200 OK' ||
+        grep -q 'POST /v1/chat/completions HTTP/1.1" 200 OK' <<< "$new_logs" ||
             fail "Phase E: expected vLLM access log line for /v1/chat/completions 200 OK"
         log_info "Phase E PASSED: live vLLM pod '$live_pod' ($live_ip) served request matched by EPP"
     fi

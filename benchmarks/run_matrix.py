@@ -13,10 +13,37 @@ import argparse
 from datetime import datetime, timezone
 import json
 import os
+import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence
 
 import streaming_ttft
+
+WORKLOAD_DEFAULTS: Dict[str, Any] = {
+    "prompt_tokens": 64,
+    "max_tokens": 64,
+    "concurrency": 1,
+    "repetitions": 3,
+    "warmup": 0,
+    "seed": 42,
+    "timeout": 30.0,
+    "include_usage": False,
+}
+
+_SCENARIO_NAME_RE = re.compile(r"[A-Za-z0-9._-]+")
+
+
+def validate_scenario_name(scenario: str) -> str:
+    """Validate a scenario name so it is safe as a filename stem."""
+    if (
+        not scenario
+        or scenario in (".", "..")
+        or not _SCENARIO_NAME_RE.fullmatch(scenario)
+    ):
+        raise ValueError(
+            f"invalid scenario name {scenario!r}: must match [A-Za-z0-9._-]+ and not be '.' or '..'"
+        )
+    return scenario
 
 
 def parse_target_spec(raw: str) -> Dict[str, str]:
@@ -37,6 +64,7 @@ def parse_target_spec(raw: str) -> Dict[str, str]:
     routing_mode = routing_mode.strip() or scenario
     if not scenario:
         raise ValueError(f"invalid --target {raw!r}: empty scenario name")
+    validate_scenario_name(scenario)
     return {
         "scenario": scenario,
         "routing_mode": routing_mode,
@@ -61,6 +89,8 @@ def compute_overhead_deltas(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]
         return {}
     b_ttft = baseline["summary"]["ttft_ms"]
     b_e2e = baseline["summary"]["e2e_latency_ms"]
+    if not b_ttft.get("count") and not b_e2e.get("count"):
+        return {}
     deltas: Dict[str, Any] = {}
     for r in results:
         scenario = r["metadata"]["scenario"]
@@ -75,7 +105,8 @@ def compute_overhead_deltas(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]
         if b_e2e.get("count") and r_e2e.get("count"):
             entry["e2e_p50_delta_ms"] = round(r_e2e["p50"] - b_e2e["p50"], 3)
             entry["e2e_p95_delta_ms"] = round(r_e2e["p95"] - b_e2e["p95"], 3)
-        deltas[scenario] = entry
+        if entry:
+            deltas[scenario] = entry
     return deltas
 
 
@@ -124,10 +155,10 @@ def render_markdown_table(matrix: Dict[str, Any]) -> str:
         )
         for scenario, d in deltas.items():
             lines.append(
-                f"| `{scenario}` | {d.get('ttft_p50_delta_ms', 'n/a')} | "
-                f"{d.get('ttft_p95_delta_ms', 'n/a')} | "
-                f"{d.get('e2e_p50_delta_ms', 'n/a')} | "
-                f"{d.get('e2e_p95_delta_ms', 'n/a')} |"
+                f"| `{scenario}` | {_stat_or_na(d, 'ttft_p50_delta_ms')} | "
+                f"{_stat_or_na(d, 'ttft_p95_delta_ms')} | "
+                f"{_stat_or_na(d, 'e2e_p50_delta_ms')} | "
+                f"{_stat_or_na(d, 'e2e_p95_delta_ms')} |"
             )
 
     lines.append("")
@@ -155,17 +186,35 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Directory for JSON, CSV, and Markdown artifacts",
     )
     parser.add_argument("--phase", choices=["warm", "cold_start"], default="warm")
-    parser.add_argument("--prompt-tokens", type=int, default=64)
-    parser.add_argument("--max-tokens", type=int, default=64)
-    parser.add_argument("--concurrency", type=int, default=1)
-    parser.add_argument("--repetitions", type=int, default=3)
-    parser.add_argument("--warmup", type=int, default=0)
-    parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--timeout", type=float, default=30.0)
-    parser.add_argument("--include-usage", action="store_true")
+    parser.add_argument("--prompt-tokens", type=int, default=None)
+    parser.add_argument("--max-tokens", type=int, default=None)
+    parser.add_argument("--concurrency", type=int, default=None)
+    parser.add_argument("--repetitions", type=int, default=None)
+    parser.add_argument("--warmup", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=None)
+    parser.add_argument("--timeout", type=float, default=None)
+    parser.add_argument("--include-usage", action="store_true", default=None)
     parser.add_argument("--header", action="append", default=[])
     parser.add_argument("--insecure", action="store_true")
+    parser.add_argument(
+        "--fail-on-error",
+        action="store_true",
+        help="Exit non-zero if any scenario records failed requests",
+    )
     return parser
+
+
+def _resolve_workload_value(
+    workload_cfg: Dict[str, Any], key: str, cli_val: Any, caster: Any
+) -> Any:
+    """Resolve workload setting with CLI > config > default precedence."""
+    if cli_val is not None:
+        raw = cli_val
+    else:
+        raw = workload_cfg.get(key, WORKLOAD_DEFAULTS[key])
+        if raw is None:
+            raw = WORKLOAD_DEFAULTS[key]
+    return caster(raw)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -173,42 +222,70 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
-    cfg: Dict[str, Any] = {}
-    if args.config:
-        with open(args.config, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-
-    model = args.model or cfg.get("model")
-    if not model:
-        print("error: --model (or config.model) is required", file=sys.stderr)
-        return 2
-
-    workload_cfg = cfg.get("workload", {})
-    workload = {
-        "prompt_tokens": int(workload_cfg.get("prompt_tokens", args.prompt_tokens)),
-        "max_tokens": int(workload_cfg.get("max_tokens", args.max_tokens)),
-        "concurrency": int(workload_cfg.get("concurrency", args.concurrency)),
-        "repetitions": int(workload_cfg.get("repetitions", args.repetitions)),
-        "warmup": int(workload_cfg.get("warmup", args.warmup)),
-        "seed": int(workload_cfg.get("seed", args.seed)),
-        "timeout": float(workload_cfg.get("timeout", args.timeout)),
-        "include_usage": bool(workload_cfg.get("include_usage", args.include_usage)),
-    }
-
-    targets: List[Dict[str, str]] = list(cfg.get("targets", []))
     try:
+        cfg: Dict[str, Any] = {}
+        if args.config:
+            with open(args.config, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if not isinstance(loaded, dict):
+                raise ValueError("config file must contain a JSON object")
+            cfg = loaded
+
+        model = args.model or cfg.get("model")
+        if not model:
+            raise ValueError("--model (or config.model) is required")
+
+        workload_cfg = cfg.get("workload", {})
+        if not isinstance(workload_cfg, dict):
+            raise ValueError("config.workload must be a JSON object")
+        workload = {
+            "prompt_tokens": _resolve_workload_value(
+                workload_cfg, "prompt_tokens", args.prompt_tokens, int
+            ),
+            "max_tokens": _resolve_workload_value(
+                workload_cfg, "max_tokens", args.max_tokens, int
+            ),
+            "concurrency": _resolve_workload_value(
+                workload_cfg, "concurrency", args.concurrency, int
+            ),
+            "repetitions": _resolve_workload_value(
+                workload_cfg, "repetitions", args.repetitions, int
+            ),
+            "warmup": _resolve_workload_value(workload_cfg, "warmup", args.warmup, int),
+            "seed": _resolve_workload_value(workload_cfg, "seed", args.seed, int),
+            "timeout": _resolve_workload_value(
+                workload_cfg, "timeout", args.timeout, float
+            ),
+            "include_usage": _resolve_workload_value(
+                workload_cfg, "include_usage", args.include_usage, bool
+            ),
+        }
+
+        cfg_targets = cfg.get("targets", [])
+        if not isinstance(cfg_targets, list):
+            raise ValueError("config.targets must be a list")
+        targets: List[Dict[str, str]] = list(cfg_targets)
         for raw_target in args.target:
             targets.append(parse_target_spec(raw_target))
         extra_headers = streaming_ttft.parse_extra_headers(args.header)
-    except ValueError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 2
 
-    if not targets:
-        print(
-            "error: at least one --target or config.targets entry is required",
-            file=sys.stderr,
-        )
+        if not targets:
+            raise ValueError(
+                "at least one --target or config.targets entry is required"
+            )
+
+        seen_scenarios = set()
+        for target in targets:
+            if not isinstance(target, dict):
+                raise TypeError("each target must be a JSON object")
+            scenario = validate_scenario_name(str(target["scenario"]).strip())
+            target["scenario"] = scenario
+            if scenario in seen_scenarios:
+                raise ValueError(f"duplicate scenario name {scenario!r}")
+            seen_scenarios.add(scenario)
+            _ = target["url"]
+    except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 2
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -221,23 +298,27 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         phase = target.get("phase", args.phase)
         url = target["url"]
 
-        report = streaming_ttft.run_benchmark(
-            url=url,
-            model=model,
-            scenario=scenario,
-            routing_mode=routing_mode,
-            phase=phase,
-            prompt_tokens=workload["prompt_tokens"],
-            max_tokens=workload["max_tokens"],
-            concurrency=workload["concurrency"],
-            repetitions=workload["repetitions"],
-            warmup=workload["warmup"],
-            seed=workload["seed"],
-            timeout=workload["timeout"],
-            include_usage=workload["include_usage"],
-            extra_headers=extra_headers,
-            insecure=args.insecure,
-        )
+        try:
+            report = streaming_ttft.run_benchmark(
+                url=url,
+                model=model,
+                scenario=scenario,
+                routing_mode=routing_mode,
+                phase=phase,
+                prompt_tokens=workload["prompt_tokens"],
+                max_tokens=workload["max_tokens"],
+                concurrency=workload["concurrency"],
+                repetitions=workload["repetitions"],
+                warmup=workload["warmup"],
+                seed=workload["seed"],
+                timeout=workload["timeout"],
+                include_usage=workload["include_usage"],
+                extra_headers=extra_headers,
+                insecure=args.insecure,
+            )
+        except (OSError, KeyError, TypeError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 2
         digests.add(report["metadata"]["workload"]["prompt_sha256"])
         streaming_ttft.export_json(
             report, os.path.join(args.output_dir, f"{scenario}.json")
@@ -280,6 +361,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     with open(md_path, "w", encoding="utf-8") as f:
         f.write(render_markdown_table(matrix_summary))
 
+    if args.fail_on_error and any(r["summary"]["failed_requests"] > 0 for r in reports):
+        return 1
     return 0
 
 

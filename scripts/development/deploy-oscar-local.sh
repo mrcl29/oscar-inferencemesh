@@ -3,7 +3,7 @@
 #
 # Usage: ./deploy-oscar-local.sh
 # Reuses an existing healthy oscar-test-* Kind cluster when present; otherwise clones
-# grycap/oscar into /tmp/oscar, patches kind-deploy.sh via patch_kind_deploy.py, and runs it.
+# grycap/oscar into a temporary directory, patches kind-deploy.sh via patch_kind_deploy.py, and runs it.
 # Leaves Envoy AI Gateway and EPP deployment to 'oscar-im init'.
 set -euo pipefail
 
@@ -11,6 +11,13 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 
 # shellcheck source=utils/logger.sh
 source "$SCRIPT_DIR/utils/logger.sh"
+
+for bin in kind kubectl docker git python3; do
+    if ! command -v "$bin" &> /dev/null; then
+        log_err "Required tool '$bin' not found in PATH."
+        exit 1
+    fi
+done
 
 # 1. Idempotency Check: Is an OSCAR cluster already running and healthy?
 existing_cluster=$(kind get clusters 2> /dev/null | grep -E '^oscar-test-' | head -n 1 || echo "")
@@ -30,27 +37,19 @@ if [ -n "$existing_cluster" ]; then
     fi
     log_warn "Cluster '$existing_cluster' is not fully ready or broken. Cleaning it up before redeploying..."
     kind delete cluster --name "$existing_cluster" || true
+
+    # Clean up any leftover stopped/orphaned containers scoped to this cluster
+    for c in $(docker ps -a --filter "name=^/${existing_cluster}-" -q 2> /dev/null); do
+        docker rm -f "$c" &> /dev/null || true
+    done
 fi
 
-# Clean up any leftover stopped/orphaned containers to avoid port collisions
-for c in $(docker ps -a --filter "name=oscar-test-" -q 2> /dev/null); do
-    docker rm -f "$c" &> /dev/null || true
-done
+# 2. Clone OSCAR repository into a temporary directory
+OSCAR_DIR=$(mktemp -d "${TMPDIR:-/tmp}/oscar.XXXXXX")
+trap 'rm -rf "$OSCAR_DIR"' EXIT INT TERM
 
-# 2. Clone or update OSCAR repository in /tmp
-OSCAR_DIR="/tmp/oscar"
-trap 'rm -rf "$OSCAR_DIR"' EXIT
-
-if [ -d "$OSCAR_DIR/.git" ]; then
-    log_info "Reusing existing OSCAR repository in $OSCAR_DIR..."
-    git -C "$OSCAR_DIR" pull --ff-only 2> /dev/null || true
-elif [ -d "$OSCAR_DIR" ]; then
-    rm -rf "$OSCAR_DIR"
-    git clone --depth 1 https://github.com/grycap/oscar.git "$OSCAR_DIR"
-else
-    log_info "Cloning OSCAR repository into $OSCAR_DIR..."
-    git clone --depth 1 https://github.com/grycap/oscar.git "$OSCAR_DIR"
-fi
+log_info "Cloning OSCAR repository into $OSCAR_DIR..."
+git clone --depth 1 https://github.com/grycap/oscar.git "$OSCAR_DIR"
 
 # 3. Patch kind-deploy.sh for non-interactive execution, resilient apiserver check, and DNS fix
 sed -i 's/SKIP_PROMPTS="false"/SKIP_PROMPTS="true"/' "$OSCAR_DIR/deploy/kind-deploy.sh"

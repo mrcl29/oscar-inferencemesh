@@ -38,6 +38,10 @@ while [[ $# -gt 0 ]]; do
             echo "  --help, -h       Show this help message"
             exit 0
             ;;
+        -*)
+            log_err "Unknown option: $1"
+            exit 1
+            ;;
         *)
             POSITIONAL_ARGS+=("$1")
             shift
@@ -72,14 +76,12 @@ for f in "$MODEL_YAML" "$SERVICE_YAML" "$GATEWAY_YAML" "$ROUTE_YAML"; do
 done
 
 # Check required CLI tools
-if ! command -v envsubst &> /dev/null; then
-    log_err "envsubst not found. Please install gettext-base / gettext."
-    exit 1
-fi
-if ! command -v kubectl &> /dev/null; then
-    log_err "kubectl not found in PATH."
-    exit 1
-fi
+for bin in envsubst kubectl python3 curl; do
+    if ! command -v "$bin" &> /dev/null; then
+        log_err "Required tool '$bin' not found in PATH."
+        exit 1
+    fi
+done
 
 # 1. Dynamically parse model metadata from the Model Manifest
 log_step "1. Dynamically extracting model metadata from $MODEL_YAML"
@@ -107,6 +109,22 @@ export GATEWAY_NAME="${GATEWAY_NAME:-envoy-ai-gateway}"
 export GATEWAY_NAMESPACE="${GATEWAY_NAMESPACE:-oscar-svc}"
 export GATEWAY_PORT="${GATEWAY_PORT:-8080}"
 export GATEWAY_SERVICE_TYPE="${GATEWAY_SERVICE_TYPE:-NodePort}"
+export GATEWAY_NODE_PORT="${GATEWAY_NODE_PORT:-30880}"
+if [[ "$GATEWAY_SERVICE_TYPE" == "NodePort" && "$GATEWAY_NODE_PORT" =~ ^[0-9]+$ ]] && ((GATEWAY_NODE_PORT > 0)); then
+    export GATEWAY_SERVICE_PATCH="
+        patch:
+          type: StrategicMerge
+          value:
+            spec:
+              ports:
+                - name: http-${GATEWAY_PORT}
+                  port: ${GATEWAY_PORT}
+                  targetPort: ${GATEWAY_PORT}
+                  nodePort: ${GATEWAY_NODE_PORT}
+                  protocol: TCP"
+else
+    export GATEWAY_SERVICE_PATCH=""
+fi
 
 export TARGET_BACKEND_HOST="${SERVICE_NAME}-kserve-workload-svc.${NAMESPACE}.svc.cluster.local"
 export TARGET_BACKEND_PORT="${TARGET_BACKEND_PORT:-8000}"
@@ -179,7 +197,8 @@ if [ -z "$GATEWAY_SVC" ]; then
 fi
 
 CONTROL_PLANE_NODE=$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
-NODE_IP=$(docker inspect "$CONTROL_PLANE_NODE" -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' 2> /dev/null || echo "127.0.0.1")
+NODE_IP=$(kubectl get node "$CONTROL_PLANE_NODE" -o jsonpath='{.status.addresses[?(@.type=="InternalIP")].address}' 2> /dev/null || echo "")
+NODE_IP="${NODE_IP:-127.0.0.1}"
 GATEWAY_IP=$(kubectl get svc -n envoy-gateway-system "$GATEWAY_SVC" -o jsonpath='{.spec.clusterIP}')
 GATEWAY_NODE_PORT=$(kubectl get svc -n envoy-gateway-system "$GATEWAY_SVC" -o jsonpath='{.spec.ports[0].nodePort}')
 
@@ -229,33 +248,43 @@ log_info "Checking InferencePool and Route status..."
 kubectl -n "$NAMESPACE" get inferencepool "$INFERENCE_POOL_NAME" || true
 kubectl -n "$NAMESPACE" get aigatewayroute "$ROUTE_NAME" || true
 
-# 8. Verify Envoy AI Gateway Endpoint
-log_step "7. Verifying Envoy AI Gateway endpoint"
+# 5. Verify Envoy AI Gateway Endpoint
+log_step "5. Verifying Envoy AI Gateway endpoint"
 log_info "Envoy AI Gateway is active at $GATEWAY_LOCAL_URL (Node: $GATEWAY_NODE_URL, Cluster: $GATEWAY_CLUSTER_URL)"
 
-# 9. Execute Test Inference Request via curl
-log_step "8. Sending test inference request for model: '$MODEL_NAME'"
-PROMPT_PAYLOAD='{
-  "model": "'"$MODEL_NAME"'",
-  "messages": [
-    {"role": "user", "content": "Write a short poem about clouds"}
-  ],
-  "max_tokens": 50
-}'
+# 6. Execute Test Inference Request via curl
+log_step "6. Sending test inference request for model: '$MODEL_NAME'"
+PROMPT_PAYLOAD=$(MODEL_NAME="$MODEL_NAME" python3 -c '
+import json, os
+print(json.dumps({
+    "model": os.environ["MODEL_NAME"],
+    "messages": [{"role": "user", "content": "Write a short poem about clouds"}],
+    "max_tokens": 50,
+}))
+')
+
+RESPONSE_FILE=$(mktemp)
+trap 'rm -f "$RESPONSE_FILE"' EXIT
 
 log_info "Issuing HTTP POST to ${GATEWAY_LOCAL_URL}/v1/chat/completions..."
-INFERENCE_RESPONSE=$(curl -s -X POST "${GATEWAY_LOCAL_URL}/v1/chat/completions" \
+HTTP_CODE=$(curl -sS -o "$RESPONSE_FILE" -w '%{http_code}' -X POST "${GATEWAY_LOCAL_URL}/v1/chat/completions" \
     -H "Content-Type: application/json" \
     -H "x-ai-eg-model: $MODEL_NAME" \
-    -d "$PROMPT_PAYLOAD" 2> /dev/null || echo "")
+    -d "$PROMPT_PAYLOAD" 2> /dev/null || echo "000")
+INFERENCE_RESPONSE=$(cat "$RESPONSE_FILE")
 
 echo ""
 echo "==================== GATEWAY INFERENCE RESPONSE ===================="
 echo "$INFERENCE_RESPONSE"
 echo "===================================================================="
 
-# 10. Inspect llm-d Endpoint Picker (EPP) Decision Logs
-log_step "9. Inspecting llm-d Endpoint Picker (EPP) router scheduler logs"
+if [[ "$HTTP_CODE" != "200" || -z "$INFERENCE_RESPONSE" ]]; then
+    log_err "Smoke inference request failed (HTTP $HTTP_CODE)."
+    exit 1
+fi
+
+# 7. Inspect llm-d Endpoint Picker (EPP) Decision Logs
+log_step "7. Inspecting llm-d Endpoint Picker (EPP) router scheduler logs"
 echo "--- EPP Router Scheduler Status & Recent Logs ---"
 kubectl logs -n "$NAMESPACE" "deployment/${SERVICE_NAME}-kserve-router-scheduler" -c main --tail=20 || true
 echo "--------------------------------------------------"

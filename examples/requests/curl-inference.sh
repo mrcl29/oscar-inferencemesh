@@ -14,14 +14,17 @@ PROMPT="${1:-"Write a short poem about clouds"}"
 # Execute inference smoke request
 # For reproducible streaming TTFT/TPOT benchmarks, use benchmarks/streaming_ttft.py
 # and benchmarks/run_matrix.py (see benchmarks/README.md).
+PAYLOAD=$(MODEL_NAME="$MODEL_NAME" PROMPT="$PROMPT" python3 -c '
+import json, os
+print(json.dumps({
+    "model": os.environ["MODEL_NAME"],
+    "messages": [{"role": "user", "content": os.environ["PROMPT"]}],
+    "max_tokens": 50,
+}))
+')
+
 curl --connect-timeout 5 -sS -X POST "${GATEWAY_URL}/v1/chat/completions" \
     -H "Content-Type: application/json" \
     -H "x-ai-eg-model: ${MODEL_NAME}" \
-    -d '{
-        "model": "'"${MODEL_NAME}"'",
-        "messages": [
-            {"role": "user", "content": "'"${PROMPT}"'"}
-        ],
-        "max_tokens": 50
-    }'
+    -d "$PAYLOAD"
 echo ""

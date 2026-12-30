@@ -4,10 +4,10 @@ This directory contains declarative manifests for configuring the ingress networ
 
 ## Files
 
-| File | Type | Description |
-| :--- | :--- | :--- |
+| File                                             | Type                | Description                                                                                                                                                                                                                                |
+| :----------------------------------------------- | :------------------ | :----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | [`envoy-ai-gateway.yaml`](envoy-ai-gateway.yaml) | Kubernetes Manifest | Deploys the Envoy Gateway infrastructure (`GatewayClass` `eg`, `EnvoyProxy`, and `Gateway`). Defines the public-facing entry point (HTTP listener on port `${GATEWAY_PORT}`, defaulting to `8080`) and permits routes from all namespaces. |
-| [`aigateway-route.yaml`](aigateway-route.yaml) | Kubernetes Manifest | Configures semantic AI routing (`InferencePool` and `AIGatewayRoute`). Matches OpenAI-compatible requests by header (`x-ai-eg-model`) and routes traffic through the EPP (`endpointPickerRef`) to matching vLLM worker pods. |
+| [`aigateway-route.yaml`](aigateway-route.yaml)   | Kubernetes Manifest | Configures semantic AI routing (`InferencePool` and `AIGatewayRoute`). Matches OpenAI-compatible requests by header (`x-ai-eg-model`) and routes traffic through the EPP (`endpointPickerRef`) to matching vLLM worker pods.               |
 
 ## Usage
 
@@ -19,6 +19,7 @@ export GATEWAY_NAME="envoy-ai-gateway"
 export GATEWAY_NAMESPACE="oscar-svc"
 export GATEWAY_PORT="8080"
 export GATEWAY_SERVICE_TYPE="NodePort"
+export GATEWAY_SERVICE_PATCH="" # Optional StrategicMerge patch (e.g. to pin a NodePort)
 envsubst < envoy-ai-gateway.yaml | kubectl apply -f -
 
 # Render and apply InferencePool and AIGatewayRoute for a model

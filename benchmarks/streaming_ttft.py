@@ -151,6 +151,8 @@ def parse_extra_headers(raw_headers: Sequence[str]) -> Dict[str, str]:
         key = key.strip()
         if not key:
             raise ValueError(f"invalid --header {item!r}: empty header name")
+        for existing in [k for k in headers if k.lower() == key.lower()]:
+            del headers[existing]
         headers[key] = val.strip()
     return headers
 
@@ -203,8 +205,26 @@ def _build_connection(
     else:
         conn = http.client.HTTPConnection(host, port, timeout=timeout)
 
-    host_header = f"{host}:{port}" if parsed.port else host
+    host_for_header = f"[{host}]" if ":" in host else host
+    host_header = f"{host_for_header}:{port}" if parsed.port else host_for_header
     return conn, path, host_header
+
+
+def _set_socket_timeout(
+    conn: http.client.HTTPConnection,
+    resp: Optional[http.client.HTTPResponse],
+    remaining: float,
+) -> None:
+    """Update the active socket timeout to enforce the overall request deadline."""
+    sock = conn.sock
+    if sock is None and resp is not None:
+        raw = getattr(resp.fp, "raw", None)
+        sock = getattr(raw, "_sock", None)
+    if sock is not None:
+        try:
+            sock.settimeout(remaining)
+        except OSError:
+            pass
 
 
 def _get_header(headers: Dict[str, str], name: str) -> str:
@@ -242,9 +262,13 @@ def execute_streaming_request(
         "x-ai-eg-model": model,
         "Connection": "close",
     }
-    headers.update(extra_headers)
+    for key, val in extra_headers.items():
+        for existing in [k for k in headers if k.lower() == key.lower()]:
+            del headers[existing]
+        headers[key] = val
 
     t_start = time.perf_counter()
+    deadline = t_start + timeout
     t_headers: Optional[float] = None
     t_first_token: Optional[float] = None
     t_last_token: Optional[float] = None
@@ -257,63 +281,94 @@ def execute_streaming_request(
     error_type = ""
     error_message = ""
     conn: Optional[http.client.HTTPConnection] = None
+    resp: Optional[http.client.HTTPResponse] = None
+
+    def _remaining_timeout() -> float:
+        remaining = deadline - time.perf_counter()
+        if remaining <= 0:
+            raise TimeoutError("request timed out")
+        return remaining
+
+    def _process_sse_event(data_str: str) -> bool:
+        """Process one assembled SSE data payload; return True to stop reading."""
+        nonlocal saw_done, error_type, error_message
+        nonlocal metadata_chunks_ignored, usage_completion_tokens
+        nonlocal t_first_token, t_last_token, token_chunks
+
+        if data_str == "[DONE]":
+            saw_done = True
+            return True
+        try:
+            payload = json.loads(data_str)
+        except json.JSONDecodeError as exc:
+            error_type = "malformed_sse"
+            error_message = f"invalid SSE JSON: {exc}"
+            return True
+        if not isinstance(payload, dict):
+            metadata_chunks_ignored += 1
+            return False
+
+        usage = payload.get("usage")
+        if isinstance(usage, dict):
+            ct = usage.get("completion_tokens")
+            if isinstance(ct, int) and ct >= 0:
+                usage_completion_tokens = ct
+
+        token_text = extract_generated_token_text(payload)
+        if token_text:
+            now = time.perf_counter()
+            if t_first_token is None:
+                t_first_token = now
+            t_last_token = now
+            token_chunks += 1
+        else:
+            metadata_chunks_ignored += 1
+        return False
 
     try:
         conn, path, host_header = _build_connection(
-            url, timeout=timeout, insecure=insecure
+            url, timeout=_remaining_timeout(), insecure=insecure
         )
-        if "Host" not in headers and "host" not in {k.lower() for k in headers}:
+        if "host" not in {k.lower() for k in headers}:
             headers["Host"] = host_header
+        conn.timeout = _remaining_timeout()
         conn.request("POST", path, body=body_bytes, headers=headers)
+        _set_socket_timeout(conn, None, _remaining_timeout())
         resp = conn.getresponse()
         t_headers = time.perf_counter()
         status_code = resp.status
         resp_headers = {k.lower(): v for k, v in resp.getheaders()}
 
         if status_code != 200:
+            _set_socket_timeout(conn, resp, _remaining_timeout())
             err_body = resp.read(2048).decode("utf-8", errors="replace").strip()
             error_type = "http_error"
             error_message = f"HTTP {status_code}: {err_body[:200]}"
         else:
-            fp = resp.fp
+            data_lines: List[str] = []
             while True:
-                raw_line = fp.readline()
+                _set_socket_timeout(conn, resp, _remaining_timeout())
+                raw_line = resp.readline()
                 if not raw_line:
+                    if data_lines:
+                        _process_sse_event("\n".join(data_lines))
+                        data_lines.clear()
                     break
                 line = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
-                if not line or line.startswith(":"):
+                if not line:
+                    if data_lines:
+                        should_stop = _process_sse_event("\n".join(data_lines))
+                        data_lines.clear()
+                        if should_stop:
+                            break
                     continue
-                if not line.startswith("data:"):
+                if line.startswith(":"):
                     continue
-                data_str = line[5:].lstrip()
-                if data_str == "[DONE]":
-                    saw_done = True
-                    break
-                try:
-                    payload = json.loads(data_str)
-                except json.JSONDecodeError as exc:
-                    error_type = "malformed_sse"
-                    error_message = f"invalid SSE JSON: {exc}"
-                    break
-                if not isinstance(payload, dict):
-                    metadata_chunks_ignored += 1
-                    continue
-
-                usage = payload.get("usage")
-                if isinstance(usage, dict):
-                    ct = usage.get("completion_tokens")
-                    if isinstance(ct, int) and ct >= 0:
-                        usage_completion_tokens = ct
-
-                token_text = extract_generated_token_text(payload)
-                if token_text:
-                    now = time.perf_counter()
-                    if t_first_token is None:
-                        t_first_token = now
-                    t_last_token = now
-                    token_chunks += 1
-                else:
-                    metadata_chunks_ignored += 1
+                if line.startswith("data:"):
+                    field_val = line[5:]
+                    if field_val.startswith(" "):
+                        field_val = field_val[1:]
+                    data_lines.append(field_val)
 
             if not error_type:
                 if not saw_done:
@@ -333,6 +388,11 @@ def execute_streaming_request(
         error_message = str(exc)
     finally:
         t_end = time.perf_counter()
+        if resp is not None:
+            try:
+                resp.close()
+            except OSError:
+                pass
         if conn is not None:
             try:
                 conn.close()
@@ -348,8 +408,6 @@ def execute_streaming_request(
         tpot_ms: Optional[float] = ((t_last_token - t_first_token) * 1000.0) / (
             token_chunks - 1
         )
-    elif token_chunks == 1:
-        tpot_ms = 0.0
     else:
         tpot_ms = None
 
@@ -439,7 +497,12 @@ def summarize_samples(
         error_counts[key] = error_counts.get(key, 0) + 1
 
     total_output_tokens = sum(s.output_tokens for s in ok_samples)
-    safe_wall = wall_time_sec if wall_time_sec > 0 else 1e-9
+    if wall_time_sec > 0:
+        request_throughput_rps = round(len(ok_samples) / wall_time_sec, 4)
+        output_token_throughput_tps = round(total_output_tokens / wall_time_sec, 4)
+    else:
+        request_throughput_rps = 0.0
+        output_token_throughput_tps = 0.0
 
     return {
         "total_requests": total,
@@ -449,8 +512,8 @@ def summarize_samples(
         "error_counts": dict(sorted(error_counts.items())),
         "wall_time_sec": round(wall_time_sec, 4),
         "total_output_tokens": total_output_tokens,
-        "request_throughput_rps": round(len(ok_samples) / safe_wall, 4),
-        "output_token_throughput_tps": round(total_output_tokens / safe_wall, 4),
+        "request_throughput_rps": request_throughput_rps,
+        "output_token_throughput_tps": output_token_throughput_tps,
         "header_latency_ms": compute_stats(
             [s.header_latency_ms for s in ok_samples if s.header_latency_ms is not None]
         ),
@@ -579,6 +642,10 @@ def run_benchmark(
     insecure: bool = False,
 ) -> Dict[str, Any]:
     """Run optional warmup and measured streaming requests and return the full report dict."""
+    if prompt_tokens < 1:
+        raise ValueError("prompt_tokens must be >= 1")
+    if max_tokens < 1:
+        raise ValueError("max_tokens must be >= 1")
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
     if repetitions < 1:

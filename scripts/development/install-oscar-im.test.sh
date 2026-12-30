@@ -49,6 +49,19 @@ export SHELL=/bin/zsh
 "$SCRIPT_DIR/install-oscar-im.sh" > /dev/null
 grep -Fq 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.zshrc"
 
+# Verify unset SHELL succeeds (bash may populate it from passwd) and empty SHELL falls back to ~/.profile.
+env -u SHELL "$SCRIPT_DIR/install-oscar-im.sh" > /dev/null
+SHELL="" "$SCRIPT_DIR/install-oscar-im.sh" > /dev/null
+grep -Fq 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.profile"
+
+# Verify empty --install-dir is rejected and trailing slash is normalized.
+if "$SCRIPT_DIR/install-oscar-im.sh" --install-dir "" > /dev/null 2>&1; then
+    echo "installer accepted empty --install-dir" >&2
+    exit 1
+fi
+"$SCRIPT_DIR/install-oscar-im.sh" --install-dir "$TMP_DIR/custom/" > /dev/null
+[[ -x "$TMP_DIR/custom/oscar-im" ]]
+
 # Verify non-zero exit code from 'go build' propagates without being swallowed.
 export SHELL=/bin/bash FAKE_GO_FAIL=1
 if "$SCRIPT_DIR/install-oscar-im.sh" > /dev/null 2>&1; then

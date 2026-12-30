@@ -9,6 +9,7 @@ endpoints for deterministic load steering and request correlation.
 from __future__ import annotations
 
 import json
+import math
 import os
 import threading
 import time
@@ -17,10 +18,12 @@ from typing import Any
 
 
 def _safe_float(value: Any, default: float = 0.0) -> float:
-    """Parse value as a non-negative float, returning default on invalid input."""
+    """Parse value as a finite non-negative float, returning default on invalid input."""
     try:
         parsed = float(value)
     except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed):
         return default
     if parsed < 0.0:
         return 0.0
@@ -175,14 +178,19 @@ def make_handler(state: WorkerState) -> type[BaseHTTPRequestHandler]:
             )
 
         def _read_json(self) -> dict[str, Any]:
-            """Read and parse the JSON request body, returning {} when empty."""
+            """Read and parse a JSON object request body, returning {} when empty."""
+            if self.headers.get("Transfer-Encoding"):
+                self.close_connection = True
             length = int(self.headers.get("Content-Length", "0") or "0")
             if length <= 0:
                 return {}
             raw = self.rfile.read(length)
             if not raw:
                 return {}
-            return json.loads(raw.decode("utf-8"))
+            parsed = json.loads(raw.decode("utf-8"))
+            if not isinstance(parsed, dict):
+                raise ValueError("JSON body must be an object")
+            return parsed
 
         def do_GET(self) -> None:  # noqa: N802
             """Handle GET requests for /health, /metrics, and /_control/stats."""
@@ -210,7 +218,7 @@ def make_handler(state: WorkerState) -> type[BaseHTTPRequestHandler]:
             if path == "/_control/metrics":
                 try:
                     data = self._read_json()
-                except json.JSONDecodeError as exc:
+                except (ValueError, UnicodeDecodeError) as exc:
                     self._send_json(400, {"error": f"invalid json: {exc}"})
                     return
                 updated = state.set_metrics(
@@ -226,7 +234,7 @@ def make_handler(state: WorkerState) -> type[BaseHTTPRequestHandler]:
             if path == "/v1/chat/completions":
                 try:
                     body = self._read_json()
-                except json.JSONDecodeError:
+                except (ValueError, UnicodeDecodeError):
                     body = {}
                 lower_headers = {k.lower(): v for k, v in self.headers.items()}
                 req_id = lower_headers.get("x-request-id", "")

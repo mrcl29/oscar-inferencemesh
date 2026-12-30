@@ -73,13 +73,9 @@ if [ "$DELETE_MODE" = true ]; then
     exit 0
 fi
 
-# Idempotency check: is the EnvoyExtensionPolicy already accepted?
-if [ "$FORCE" = false ] && kubectl get envoyextensionpolicy "$EXTENSION_POLICY_NAME" -n "$NAMESPACE" &> /dev/null; then
-    status=$(kubectl get envoyextensionpolicy "$EXTENSION_POLICY_NAME" -n "$NAMESPACE" -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2> /dev/null || echo "")
-    if [ "$status" = "True" ]; then
-        log_info "EnvoyExtensionPolicy '$EXTENSION_POLICY_NAME' is already configured and Accepted. Skipping."
-        exit 0
-    fi
+if ! command -v envsubst &> /dev/null; then
+    log_err "envsubst not found in PATH. Please install gettext-base / gettext."
+    exit 1
 fi
 
 log_step "Applying EnvoyExtensionPolicy (ext_proc gRPC on port $EPP_GRPC_PORT)..."

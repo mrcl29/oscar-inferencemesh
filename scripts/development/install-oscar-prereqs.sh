@@ -80,13 +80,15 @@ EOF
             return "$py_rc"
         fi
     else
-        if grep -Eq '"dns"[[:space:]]*:[[:space:]]*\[[^]]*"172\.17\.0\.1"' "$daemon_json" 2> /dev/null; then
+        if grep -Eq '"dns"[[:space:]]*:[[:space:]]*\[[^]]*"172\.17\.0\.1"[^]]*\]' "$daemon_json" 2> /dev/null; then
             local before_hash after_hash
             before_hash=$(sha256sum "$daemon_json" | awk '{print $1}')
-            sed -i 's/"dns":[[:space:]]*\["172\.17\.0\.1"\]/"dns": ["1.1.1.1", "8.8.8.8"]/' "$daemon_json"
+            sed -i -E 's/"dns"[[:space:]]*:[[:space:]]*\[[[:space:]]*"172\.17\.0\.1"[[:space:]]*\]/"dns": ["1.1.1.1", "8.8.8.8"]/' "$daemon_json"
             after_hash=$(sha256sum "$daemon_json" | awk '{print $1}')
             if [ "$before_hash" != "$after_hash" ]; then
                 needs_fix=true
+            else
+                log_warn "Skipping Docker DNS fix: install python3 to rewrite multi-entry dns arrays in $daemon_json."
             fi
         fi
     fi
@@ -97,6 +99,8 @@ EOF
     fi
 }
 
+PREREQ_TMP_DIR=""
+
 # Verify root privileges, install missing tools, fix Docker DNS, and configure /etc/hosts.
 main() {
     # Require root/sudo privileges
@@ -104,6 +108,9 @@ main() {
         log_err "Please run this script with sudo: sudo $0"
         exit 1
     fi
+
+    PREREQ_TMP_DIR=$(mktemp -d)
+    trap 'if [ -n "${PREREQ_TMP_DIR:-}" ]; then rm -rf "$PREREQ_TMP_DIR"; fi' EXIT
 
     # Fallback safely when neither SUDO_USER nor USER is set (e.g. minimal container environments)
     ACTUAL_USER="${SUDO_USER:-${USER:-$(id -un 2> /dev/null || echo '')}}"
@@ -173,9 +180,9 @@ main() {
 
     if [ "$need_kubectl" = true ]; then
         log_info "Installing kubectl $TARGET_KUBECTL_VERSION ($BIN_ARCH)..."
-        curl -fsSL -o /tmp/kubectl "https://dl.k8s.io/release/${TARGET_KUBECTL_VERSION}/bin/linux/${BIN_ARCH}/kubectl"
-        install -o root -g root -m 0755 /tmp/kubectl /usr/local/bin/kubectl
-        rm -f /tmp/kubectl
+        curl -fsSL -o "$PREREQ_TMP_DIR/kubectl" "https://dl.k8s.io/release/${TARGET_KUBECTL_VERSION}/bin/linux/${BIN_ARCH}/kubectl"
+        install -o root -g root -m 0755 "$PREREQ_TMP_DIR/kubectl" /usr/local/bin/kubectl
+        rm -f "$PREREQ_TMP_DIR/kubectl"
         log_info "kubectl installed to /usr/local/bin/kubectl."
     fi
 
@@ -185,9 +192,9 @@ main() {
     else
         log_info "Installing Kind ($BIN_ARCH)..."
         KIND_VERSION="v0.27.0"
-        curl -fsSL -o /tmp/kind "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-${BIN_ARCH}"
-        install -o root -g root -m 0755 /tmp/kind /usr/local/bin/kind
-        rm -f /tmp/kind
+        curl -fsSL -o "$PREREQ_TMP_DIR/kind" "https://kind.sigs.k8s.io/dl/${KIND_VERSION}/kind-linux-${BIN_ARCH}"
+        install -o root -g root -m 0755 "$PREREQ_TMP_DIR/kind" /usr/local/bin/kind
+        rm -f "$PREREQ_TMP_DIR/kind"
         log_info "Kind installed."
     fi
 
@@ -212,10 +219,14 @@ main() {
         elif command -v dnf &> /dev/null; then
             dnf install -y gettext
         fi
+        if ! command -v envsubst &> /dev/null; then
+            log_err "envsubst is required but could not be installed automatically. Please install gettext manually."
+            exit 1
+        fi
     fi
 
     # 7. Ensure localhost.direct resolves locally without relying on external DNS
-    if ! grep -qE '\blocalhost\.direct\b' /etc/hosts; then
+    if ! grep -qE '^[[:space:]]*[^#].*\blocalhost\.direct\b' /etc/hosts; then
         log_info "Adding localhost.direct mapping to /etc/hosts..."
         echo "127.0.0.1 localhost.direct" >> /etc/hosts
     fi

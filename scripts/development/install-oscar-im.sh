@@ -24,11 +24,14 @@ USAGE
 while (($#)); do
     case "$1" in
         --install-dir)
-            [[ $# -ge 2 ]] || {
-                echo "--install-dir requires a directory" >&2
+            [[ $# -ge 2 && -n "$2" ]] || {
+                echo "--install-dir requires a non-empty directory" >&2
                 exit 2
             }
             INSTALL_DIR="$2"
+            while [[ "$INSTALL_DIR" != "/" && "$INSTALL_DIR" == */ ]]; do
+                INSTALL_DIR="${INSTALL_DIR%/}"
+            done
             shift 2
             ;;
         --help | -h)
@@ -44,7 +47,8 @@ while (($#)); do
 done
 
 # Choose the shell profile file to update for default ~/.local/bin installs.
-case "${SHELL##*/}" in
+SHELL_PATH="${SHELL:-}"
+case "${SHELL_PATH##*/}" in
     bash) PROFILE="$HOME/.bashrc" ;;
     zsh) PROFILE="$HOME/.zshrc" ;;
     *) PROFILE="$HOME/.profile" ;;
@@ -55,7 +59,8 @@ mkdir -p "$INSTALL_DIR"
 BUILD_OUTPUT="$(mktemp "$INSTALL_DIR/.oscar-im.XXXXXX")"
 trap 'rm -f "$BUILD_OUTPUT"' EXIT
 (cd "$REPO_ROOT/src" && go build -o "$BUILD_OUTPUT" ./cmd/oscar-im)
-install -m 0755 "$BUILD_OUTPUT" "$INSTALL_DIR/oscar-im"
+chmod 0755 "$BUILD_OUTPUT"
+mv -f "$BUILD_OUTPUT" "$INSTALL_DIR/oscar-im"
 
 # Idempotently add ~/.local/bin to PATH in the detected shell profile.
 PATH_LINE='export PATH="$HOME/.local/bin:$PATH"'

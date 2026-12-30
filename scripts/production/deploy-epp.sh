@@ -2,13 +2,12 @@
 # deploy-epp.sh: Build and deploy (or delete) the OSCAR InferenceMesh EPP in Kubernetes.
 #
 # Usage: ./deploy-epp.sh [--force] [--no-build] [--delete|--clean] [--help]
-# Key env vars: NAMESPACE, MODEL_NAME, EPP_IMAGE, EPP_HTTP_PORT, EPP_GRPC_PORT, EPP_REPLICAS,
+# Key env vars: NAMESPACE, EPP_IMAGE, EPP_HTTP_PORT, EPP_GRPC_PORT, EPP_REPLICAS,
 #               EPP_LEADER_ELECTION, EPP_FEDERATED_CLUSTERS_FILE, EPP_OSCAR_ENDPOINT,
 #               OSCAR_ENDPOINT, OSCAR_CLUSTER_ID, OSCAR_VERIFY_SSL, OSCAR_AUTH_USER,
 #               OSCAR_AUTH_PASSWORD, OSCAR_AUTH_TOKEN, EPP_ROUTING_MODE, EPP_WEIGHT_*,
 #               EPP_METRICS_*, EPP_AUTOSCALER_MODE, EPP_KV_CACHE_*, EPP_QUEUE_*,
-#               EPP_SCALE_*, EPP_RECONCILE_INTERVAL_SEC, EPP_MIN_REPLICAS, EPP_MAX_REPLICAS,
-#               EPP_WORKER_WAIT_TIMEOUT_SEC, FORCE.
+#               EPP_SCALE_*, EPP_RECONCILE_INTERVAL_SEC, EPP_WORKER_WAIT_TIMEOUT_SEC, FORCE.
 set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -28,7 +27,6 @@ log_err() { printf "%b[ERROR]%b %s\n" "$RED" "$NC" "$1" >&2; }
 log_step() { printf "\n%b%b===> %s%b\n" "$CYAN" "$BOLD" "$1" "$NC"; }
 
 export NAMESPACE="${NAMESPACE:-oscar-svc}"
-export MODEL_NAME="${MODEL_NAME:-qwen2-5-05b-instruct}"
 export EPP_IMAGE="${EPP_IMAGE:-oscar-inferencemesh-epp:latest}"
 export EPP_HTTP_PORT="${EPP_HTTP_PORT:-9091}"
 export EPP_GRPC_PORT="${EPP_GRPC_PORT:-9002}"
@@ -46,14 +44,6 @@ OSCAR_AUTH_USER="${OSCAR_AUTH_USER:-}"
 OSCAR_AUTH_PASSWORD="${OSCAR_AUTH_PASSWORD:-}"
 OSCAR_AUTH_TOKEN="${OSCAR_AUTH_TOKEN:-}"
 
-# Map host-local ingress/loopback aliases to in-cluster OSCAR Service DNS for Pod networking.
-if [[ -z "${EPP_OSCAR_ENDPOINT:-}" ]]; then
-    case "$OSCAR_ENDPOINT" in
-        http://localhost* | https://localhost* | http://127.0.0.1* | https://127.0.0.1*)
-            export OSCAR_ENDPOINT="http://oscar.oscar.svc.cluster.local:8080"
-            ;;
-    esac
-fi
 export EPP_ROUTING_MODE="${EPP_ROUTING_MODE:-composite_score}"
 export EPP_WEIGHT_KV="${EPP_WEIGHT_KV:-1}"
 export EPP_WEIGHT_WAITING="${EPP_WEIGHT_WAITING:-0.5}"
@@ -68,8 +58,6 @@ export EPP_QUEUE_DOWNSCALE_THRESHOLD="${EPP_QUEUE_DOWNSCALE_THRESHOLD:-0}"
 export EPP_SCALE_UP_COOLDOWN_SEC="${EPP_SCALE_UP_COOLDOWN_SEC:-30}"
 export EPP_SCALE_DOWN_COOLDOWN_SEC="${EPP_SCALE_DOWN_COOLDOWN_SEC:-120}"
 export EPP_RECONCILE_INTERVAL_SEC="${EPP_RECONCILE_INTERVAL_SEC:-10}"
-export EPP_MIN_REPLICAS="${EPP_MIN_REPLICAS:-1}"
-export EPP_MAX_REPLICAS="${EPP_MAX_REPLICAS:-4}"
 export EPP_WORKER_WAIT_TIMEOUT_SEC="${EPP_WORKER_WAIT_TIMEOUT_SEC:-30}"
 
 EPP_YAML="$REPO_ROOT/src/internal/infrastructure/k8s/manifests/epp-deployment.yaml"
@@ -135,6 +123,40 @@ if [[ ! "$EPP_REPLICAS" =~ ^[1-9][0-9]*$ ]]; then
     exit 1
 fi
 
+for bin in envsubst python3; do
+    if ! command -v "$bin" &> /dev/null; then
+        log_err "Required tool '$bin' not found in PATH."
+        exit 1
+    fi
+done
+
+# Map host-local ingress/loopback aliases to in-cluster OSCAR Service DNS for Pod networking.
+if [[ -z "${EPP_OSCAR_ENDPOINT:-}" ]]; then
+    OSCAR_ENDPOINT=$(OSCAR_ENDPOINT="$OSCAR_ENDPOINT" python3 -c '
+import os
+from urllib.parse import urlsplit
+
+default = "http://oscar.oscar.svc.cluster.local:8080"
+raw = os.environ.get("OSCAR_ENDPOINT", "").strip()
+if not raw:
+    print(default)
+else:
+    parsed = urlsplit(raw)
+    if not parsed.netloc:
+        print(raw)
+    elif (parsed.hostname or "").lower() in ("localhost", "127.0.0.1", "localhost.direct"):
+        print(default)
+    else:
+        print(raw.rstrip("/"))
+')
+    export OSCAR_ENDPOINT
+else
+    while [[ "$OSCAR_ENDPOINT" == */ ]]; do
+        OSCAR_ENDPOINT="${OSCAR_ENDPOINT%/}"
+    done
+    export OSCAR_ENDPOINT
+fi
+
 # 1. Build Docker image if not skipped
 if [[ "$NO_BUILD" == false ]]; then
     if ! command -v docker &> /dev/null; then
@@ -188,23 +210,25 @@ print(h.hexdigest())
         OSCAR_AUTH_PASSWORD="$OSCAR_AUTH_PASSWORD" \
         OSCAR_AUTH_TOKEN="$OSCAR_AUTH_TOKEN" \
         python3 -c '
-import json, os
+import base64, json, os
+
+def b64(val):
+    return base64.b64encode(val.encode("utf-8")).decode("ascii")
+
 lines = [
     "apiVersion: v1",
     "kind: Secret",
     "type: Opaque",
     "metadata:",
-    "  name: " + os.environ["OSCAR_AUTH_SECRET_NAME"],
-    "  namespace: " + os.environ["NAMESPACE"],
+    "  name: " + json.dumps(os.environ["OSCAR_AUTH_SECRET_NAME"]),
+    "  namespace: " + json.dumps(os.environ["NAMESPACE"]),
     "  labels:",
     "    app.kubernetes.io/name: oscar-inferencemesh-epp",
     "    app.kubernetes.io/part-of: oscar-inferencemesh",
-    "stringData:",
+    "data:",
 ]
 for key, env_name in [("auth_user", "OSCAR_AUTH_USER"), ("auth_password", "OSCAR_AUTH_PASSWORD"), ("auth_token", "OSCAR_AUTH_TOKEN")]:
-    val = os.environ.get(env_name, "")
-    if val:
-        lines.append("  " + key + ": " + json.dumps(val))
+    lines.append("  " + key + ": " + json.dumps(b64(os.environ.get(env_name, ""))))
 print("\n".join(lines))
 ' | kubectl apply -f -
 fi
@@ -232,7 +256,8 @@ if [[ ! -f "$EPP_YAML" ]]; then
     exit 1
 fi
 
-envsubst < "$EPP_YAML" | kubectl apply -f -
+EPP_ENVSUBST_VARS='${NAMESPACE} ${EPP_GRPC_PORT} ${EPP_HTTP_PORT} ${EPP_REPLICAS} ${EPP_AUTH_SECRET_SHA256} ${EPP_FEDERATION_SECRET_SHA256} ${EPP_IMAGE} ${EPP_LEADER_ELECTION} ${EPP_FEDERATED_CLUSTERS_FILE} ${EPP_ROUTING_MODE} ${EPP_WEIGHT_KV} ${EPP_WEIGHT_WAITING} ${EPP_WEIGHT_RUNNING} ${EPP_METRICS_TIMEOUT_SEC} ${EPP_METRICS_MAX_AGE_SEC} ${EPP_AUTOSCALER_MODE} ${EPP_KV_CACHE_THRESHOLD} ${EPP_KV_CACHE_DOWNSCALE_THRESHOLD} ${EPP_QUEUE_THRESHOLD} ${EPP_QUEUE_DOWNSCALE_THRESHOLD} ${EPP_SCALE_UP_COOLDOWN_SEC} ${EPP_SCALE_DOWN_COOLDOWN_SEC} ${EPP_RECONCILE_INTERVAL_SEC} ${EPP_WORKER_WAIT_TIMEOUT_SEC} ${OSCAR_ENDPOINT} ${OSCAR_CLUSTER_ID} ${OSCAR_VERIFY_SSL}'
+envsubst "$EPP_ENVSUBST_VARS" < "$EPP_YAML" | kubectl apply -f -
 
 # 4. Conditional PodDisruptionBudget (only when replicas >= 2 to avoid blocking drains)
 if ((EPP_REPLICAS >= 2)); then

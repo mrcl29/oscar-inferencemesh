@@ -163,6 +163,48 @@ class PatchKindDeployTest(unittest.TestCase):
         self.assertIn('    listenAddress: "0.0.0.0"', patched)
         self.assertEqual(patched.count('    listenAddress: "127.0.0.1"'), 1)
 
+    def test_no_trailing_newline_before_listen_address(self) -> None:
+        """Verify listenAddress starts on a new line even when the item lacks a trailing newline."""
+        custom = "  extraPortMappings:   \n  - containerPort: 30080\n    hostPort: 80"
+        patched = self._write_and_patch(custom)
+        self.assertIn('    hostPort: 80\n    listenAddress: "127.0.0.1"\n', patched)
+        self.assertIn("  - containerPort: 30880\n", patched)
+
+    def test_then_without_trailing_space_and_multiple_kind_create(self) -> None:
+        """Verify target1 matches without trailing space after then and all kind create calls wrap."""
+        custom = """createFirst(){
+    kind create cluster --name=a
+    if ! kubectl cluster-info --context "$KIND_CONTEXT" &> /dev/null; then
+        echo -e "$RED[*]$END_COLOR Kind cluster not found."
+        echo "Stopping execution ...."
+        if [ -f $CONFIG_FILEPATH ]; then
+            rm $CONFIG_FILEPATH
+        fi
+        exit
+    fi
+}
+createSecond(){
+    kind create cluster --name=b
+}
+"""
+        patched = self._write_and_patch(custom)
+        self.assertIn("Ensuring DNS resolver inside Kind node...", patched)
+        self.assertEqual(patched.count("if ! kind create cluster"), 2)
+        self.assertIn("if ! kind create cluster --name=a; then", patched)
+        self.assertIn("if ! kind create cluster --name=b; then", patched)
+
+    def test_container_port_308801_does_not_suppress_30880_injection(self) -> None:
+        """Verify containerPort: 308801 is not treated as already exposing port 30880."""
+        custom = """  extraPortMappings:
+  - containerPort: 308801
+    hostPort: 8081
+    protocol: TCP
+"""
+        patched = self._write_and_patch(custom)
+        self.assertRegex(patched, r"containerPort:\s*30880\b")
+        self.assertIn("containerPort: 308801", patched)
+        self.assertEqual(patched.count('    listenAddress: "127.0.0.1"'), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
