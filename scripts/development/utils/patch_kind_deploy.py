@@ -12,7 +12,9 @@ import sys
 
 def disable_optional_non_interactive_components(content: str) -> str:
     """Disable Knative Serving and local Docker registry in non-interactive mode."""
-    content = re.sub(r'^use_knative="y"$', 'use_knative="n"', content, flags=re.MULTILINE)
+    content = re.sub(
+        r'^use_knative="y"$', 'use_knative="n"', content, flags=re.MULTILINE
+    )
     content = re.sub(r'^local_reg="y"$', 'local_reg="n"', content, flags=re.MULTILINE)
     content = content.replace(
         'echo "[*] Running in non-interactive mode: Knative, local registry, OSCAR devel branch, and default storage backend ($STORAGE_BACKEND) enabled."',
@@ -42,6 +44,7 @@ def wrap_kind_create_cluster(content: str) -> str:
 
 
 def _ensure_listen_address_on_item(item_lines: list[str]) -> list[str]:
+    """Insert listenAddress: "127.0.0.1" into an extraPortMappings item if missing."""
     if any(re.match(r"^\s*listenAddress:", line) for line in item_lines):
         return item_lines
 
@@ -111,6 +114,7 @@ def patch_extra_port_mappings(content: str) -> str:
 
 
 def patch_kind_deploy(filepath: str) -> None:
+    """Apply all non-interactive, fail-fast, DNS, and loopback port-mapping patches in place."""
     with open(filepath, "r", encoding="utf-8") as f:
         content = f.read()
 

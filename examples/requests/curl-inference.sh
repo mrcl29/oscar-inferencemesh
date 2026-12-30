@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# curl-inference.sh: Send a single chat completion smoke request to the Envoy AI Gateway.
+#
+# Usage: ./curl-inference.sh [PROMPT]
+# Key env vars: GATEWAY_URL (default: http://localhost:8080),
+#               MODEL_NAME (default: qwen2-5-05b-instruct).
 set -euo pipefail
 
 # Endpoint & model configuration

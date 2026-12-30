@@ -1,3 +1,5 @@
+"""Offline unit tests for patch_kind_deploy.py."""
+
 import os
 import sys
 import tempfile
@@ -80,7 +82,10 @@ EOF
 
 
 class PatchKindDeployTest(unittest.TestCase):
+    """Unit tests verifying kind-deploy.sh patching behavior and idempotency."""
+
     def _write_and_patch(self, content: str) -> str:
+        """Write sample script text to a temp file, run patch_kind_deploy, and return the result."""
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "kind-deploy.sh")
             with open(path, "w", encoding="utf-8") as f:
@@ -90,6 +95,7 @@ class PatchKindDeployTest(unittest.TestCase):
                 return f.read()
 
     def test_patches_all_sections_and_is_idempotent(self) -> None:
+        """Verify all kind-deploy.sh patches apply cleanly and a second run produces no diff."""
         with tempfile.TemporaryDirectory() as tmpdir:
             path = os.path.join(tmpdir, "kind-deploy.sh")
             with open(path, "w", encoding="utf-8") as f:
@@ -133,9 +139,7 @@ class PatchKindDeployTest(unittest.TestCase):
             self.assertEqual(first_pass.count("containerPort: 30880"), 2)
             # 2 blocks: (1 + 5) + (1 + 3) = 10 mappings total
             self.assertEqual(first_pass.count("  - containerPort:"), 10)
-            self.assertEqual(
-                first_pass.count('    listenAddress: "127.0.0.1"'), 10
-            )
+            self.assertEqual(first_pass.count('    listenAddress: "127.0.0.1"'), 10)
 
             # 5. Idempotency
             patch_kind_deploy(path)
@@ -144,6 +148,7 @@ class PatchKindDeployTest(unittest.TestCase):
             self.assertEqual(first_pass, second_pass)
 
     def test_respects_existing_listen_address(self) -> None:
+        """Verify existing listenAddress values are preserved while missing entries get 127.0.0.1."""
         custom = """  extraPortMappings:
   - containerPort: 30880
     hostPort: 8080

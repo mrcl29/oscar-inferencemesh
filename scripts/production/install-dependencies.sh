@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# install-dependencies.sh: Install or verify host dependencies required by oscar-im.
+#
+# Usage: ./install-dependencies.sh [--check-only|--check] [--with-docker] [--with-kind] [--help]
+# Key env vars: KUBECTL_VERSION (default: v1.31.2), KIND_VERSION (default: v0.27.0).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -10,6 +14,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+# Logging helpers for colored terminal output.
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 log_err() { echo -e "${RED}[ERROR]${NC} $1"; }

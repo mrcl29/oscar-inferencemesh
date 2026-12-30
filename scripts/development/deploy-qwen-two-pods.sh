@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# deploy-qwen-two-pods.sh: Deploy or remove a local vLLM model in OSCAR and KServe LLMInferenceService.
+#
+# Usage: ./deploy-qwen-two-pods.sh [--replicas|-r N] [--clean|-c] [--help] [MODEL_YAML] [SERVICE_YAML]
+# Key env vars: REPLICAS (default: 1), NAMESPACE (default: oscar-svc), MODEL_NAME, SERVICE_NAME,
+#               MODEL_STORAGE_URI, RUNTIME_IMAGE, MAX_MODEL_LEN, VLLM_CPU_KVCACHE_SPACE,
+#               WORKER_CPU_LIMIT, WORKER_MEMORY_LIMIT, WORKER_CPU_REQUEST, WORKER_MEMORY_REQUEST,
+#               SYNC_EXISTING_RESOURCES (default: false).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

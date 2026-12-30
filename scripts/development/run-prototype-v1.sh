@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# run-prototype-v1.sh: Deploy Gateway, model, InferencePool, and route, then run a smoke prompt.
+#
+# Usage: ./run-prototype-v1.sh [--clean|-c] [--clean-all] [--help] [MODEL_YAML] [SERVICE_YAML] [GATEWAY_YAML] [ROUTE_YAML]
+# Key env vars: NAMESPACE, MODEL_NAME, SERVICE_NAME, REPLICAS, GATEWAY_NAME, GATEWAY_NAMESPACE,
+#               GATEWAY_PORT, GATEWAY_SERVICE_TYPE, TARGET_BACKEND_PORT, INFERENCE_POOL_NAME,
+#               EPP_SERVICE_NAME, EPP_GRPC_PORT, WORKER_CPU_*, WORKER_MEMORY_*.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

@@ -1,4 +1,11 @@
 #!/usr/bin/env bash
+# verify-fg02-e2e.sh: Run Phase 2.2 (FG-02) E2E data-plane routing tests against a live cluster.
+#
+# Usage: ./verify-fg02-e2e.sh [--namespace NAME] [--gateway-url URL] [--gateway-name NAME]
+#        [--live-model NAME] [--skip-live-model] [--fail-open-mode observe|strict]
+#        [--mock-image IMAGE] [--keep] [--help]
+# Covers telemetry-driven steering, load flips, EPP outage (FailOpen), 0-worker 503 handling,
+# and optional live vLLM correlation using mock_vllm_worker.py pods.
 set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -30,6 +37,7 @@ ORIG_EPP_REPLICAS=""
 EPP_SCALED=false
 TMP_DIR=""
 
+# Print CLI usage instructions and test phase summary.
 usage() {
     cat << EOF
 Usage: $0 [OPTIONS]
@@ -106,6 +114,7 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+# EXIT trap: restore EPP replicas, remove temporary fg02-e2e-* resources unless --keep, and delete TMP_DIR.
 cleanup() {
     local exit_code=$?
     set +e
@@ -129,17 +138,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Log an error message and exit with status 1.
 fail() {
     log_err "$1"
     exit 1
 }
 
+# Fail immediately if the specified executable is missing from PATH.
 require_bin() {
     if ! command -v "$1" &> /dev/null; then
         fail "Required binary '$1' not found in PATH."
     fi
 }
 
+# Wait until a namespaced Kubernetes resource reaches the given status condition.
 wait_for_condition() {
     local kind="$1"
     local name="$2"
@@ -148,6 +160,7 @@ wait_for_condition() {
     kubectl -n "$NAMESPACE" wait --for="condition=$condition" "${kind}/${name}" --timeout="$timeout" > /dev/null
 }
 
+# Poll an InferencePool until both Accepted and ResolvedRefs parent conditions are True.
 wait_for_inferencepool_ready() {
     local pool="$1"
     local deadline=$((SECONDS + 60))
@@ -164,6 +177,7 @@ wait_for_inferencepool_ready() {
     fail "Timed out waiting for InferencePool '$pool' Accepted=True and ResolvedRefs=True"
 }
 
+# Poll an AIGatewayRoute until its Accepted condition is True.
 wait_for_aigatewayroute_accepted() {
     local route="$1"
     local deadline=$((SECONDS + 60))
@@ -179,6 +193,7 @@ wait_for_aigatewayroute_accepted() {
     fail "Timed out waiting for AIGatewayRoute '$route' Accepted=True"
 }
 
+# Poll until the count of pods matching a label selector equals expected.
 wait_for_pod_count() {
     local selector="$1"
     local expected="$2"
@@ -195,6 +210,7 @@ wait_for_pod_count() {
     fail "Timed out waiting for $expected pod(s) matching selector '$selector'"
 }
 
+# Update synthetic kv_cache, waiting, and running gauges on a mock worker pod via /_control/metrics.
 mock_set_metrics() {
     local pod="$1"
     local kv="$2"
@@ -213,6 +229,7 @@ with urllib.request.urlopen(req, timeout=5) as resp:
 "
 }
 
+# Reset request counters and recorded IDs on a mock worker pod via /_control/reset.
 mock_reset_stats() {
     local pod="$1"
     kubectl -n "$NAMESPACE" exec "$pod" -- python3 -c "
@@ -223,6 +240,7 @@ with urllib.request.urlopen(req, timeout=5) as resp:
 "
 }
 
+# Fetch JSON request stats and current gauge values from a mock worker pod via /_control/stats.
 mock_get_stats() {
     local pod="$1"
     kubectl -n "$NAMESPACE" exec "$pod" -- python3 -c "
@@ -232,10 +250,12 @@ with urllib.request.urlopen('http://127.0.0.1:8000/_control/stats', timeout=5) a
 "
 }
 
+# Query the EPP /verify HTTP endpoint from inside the EPP pod.
 epp_get_verify() {
     kubectl -n "$NAMESPACE" exec "deployment/$EPP_DEPLOYMENT" -- wget -qO- "http://127.0.0.1:${EPP_HTTP_PORT}/verify"
 }
 
+# POST a chat completion request to the gateway, saving headers/body and printing the HTTP status code.
 send_chat_request() {
     local model="$1"
     local test_id="$2"
@@ -263,6 +283,7 @@ send_chat_request() {
     curl "${curl_args[@]}"
 }
 
+# Extract the last value of a response header (case-insensitive) from a curl dump file.
 get_header_value() {
     local hdr_file="$1"
     local key="$2"
@@ -281,6 +302,7 @@ print(found)
 ' "$hdr_file" "$key"
 }
 
+# Assert a mock worker pod served expected_count requests and recorded every given test ID.
 assert_stats() {
     local pod="$1"
     local expected_count="$2"
@@ -304,6 +326,7 @@ print(f"OK {pod}: total_requests={actual} test_ids={test_ids}")
 ' "$stats_json" "$pod" "$expected_count" "$@"
 }
 
+# Assert a response header in a curl dump file matches the expected value (case-insensitive key).
 assert_header_value() {
     local hdr_file="$1"
     local key="$2"
@@ -324,6 +347,7 @@ if found != expected:
 ' "$hdr_file" "$key" "$expected"
 }
 
+# Scrape vllm:prompt_tokens_total from a live vLLM worker pod via the EPP pod network.
 get_live_prompt_tokens() {
     local pod_ip="$1"
     kubectl -n "$NAMESPACE" exec "deployment/$EPP_DEPLOYMENT" -- wget -qO- "http://${pod_ip}:8000/metrics" | python3 -c '
@@ -360,6 +384,7 @@ kubectl -n "$NAMESPACE" create configmap "$MOCK_CM" \
 
 kubectl -n "$NAMESPACE" delete pod "$MOCK_POD_A" "$MOCK_POD_B" --ignore-not-found=true > /dev/null 2>&1 || true
 
+# Create or update a synthetic mock vLLM worker Pod backed by the mock_vllm_worker.py ConfigMap.
 apply_mock_pod() {
     local pod_name="$1"
     cat << EOF | kubectl apply -f - > /dev/null

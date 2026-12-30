@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
+# install-oscar-im.test.sh: Offline unit tests for install-oscar-im.sh.
+#
+# Usage: ./install-oscar-im.test.sh
+# Stubs 'go' in an isolated temp HOME/PATH and verifies atomic binary install, PATH profile
+# idempotency for bash and zsh, and propagation of go build failures.
 set -euo pipefail
 
+# Create an isolated workspace and fake 'go' binary that logs invocation arguments.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
@@ -23,6 +29,7 @@ chmod +x "$TMP_DIR/bin/go"
 export PATH="$TMP_DIR/bin:$PATH" HOME="$TMP_DIR/home" GO_LOG="$TMP_DIR/go.log"
 export SHELL=/bin/bash
 
+# Verify default bash install builds from src/, installs executable binary, and updates ~/.bashrc once.
 if "$SCRIPT_DIR/install-oscar-im.sh" > "$TMP_DIR/output"; then
     :
 else
@@ -37,10 +44,12 @@ grep -Fq 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.bashrc"
 "$SCRIPT_DIR/install-oscar-im.sh" > /dev/null
 [[ "$(grep -Fc 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.bashrc")" == 1 ]]
 
+# Verify zsh profile update when SHELL=/bin/zsh.
 export SHELL=/bin/zsh
 "$SCRIPT_DIR/install-oscar-im.sh" > /dev/null
 grep -Fq 'export PATH="$HOME/.local/bin:$PATH"' "$HOME/.zshrc"
 
+# Verify non-zero exit code from 'go build' propagates without being swallowed.
 export SHELL=/bin/bash FAKE_GO_FAIL=1
 if "$SCRIPT_DIR/install-oscar-im.sh" > /dev/null 2>&1; then
     echo "installer swallowed go build failure" >&2

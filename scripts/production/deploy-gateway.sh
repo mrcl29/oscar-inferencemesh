@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# deploy-gateway.sh: Deploy or uninstall Envoy Gateway and Envoy AI Gateway via Helm.
+#
+# Usage: ./deploy-gateway.sh [--uninstall|--clean] [--help]
+# Key env vars: ENVOY_GATEWAY_VERSION (default: 1.9.3), AI_GATEWAY_VERSION (default: 1.2.0),
+#               K8S_MAX_RETRIES (default: 15), K8S_RETRY_DELAY (default: 2), FORCE (default: false).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -10,6 +15,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+# Logging helpers for colored terminal output.
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 log_err() { echo -e "${RED}[ERROR]${NC} $1"; }
@@ -54,7 +60,7 @@ fi
 
 HELM_EXTRA_ARGS=()
 HELM_VERSION_RAW=$(helm version --short 2> /dev/null || true)
-if [[ "$HELM_VERSION_RAW" =~ ^v([0-9]+)\. ]] && (( BASH_REMATCH[1] >= 4 )); then
+if [[ "$HELM_VERSION_RAW" =~ ^v([0-9]+)\. ]] && ((BASH_REMATCH[1] >= 4)); then
     HELM_EXTRA_ARGS+=(--force-conflicts)
 fi
 
@@ -63,6 +69,7 @@ REQUIRED_AIGW_CRDS=(
     "aiservicebackends.aigateway.envoyproxy.io"
 )
 
+# Wait for a CRD with a deletionTimestamp to finish terminating before reinstalling.
 wait_if_crd_terminating() {
     local crd="$1"
     local del_ts

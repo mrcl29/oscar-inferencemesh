@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# setup-oscar-cli.sh: Install oscar-cli (if missing) and configure it for the local Kind cluster.
+#
+# Usage: ./setup-oscar-cli.sh
+# Downloads oscar-cli to ~/.local/bin, reads OSCAR credentials from the active kubectl context,
+# registers the 'local' cluster at http://localhost.direct, and waits for health checks.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

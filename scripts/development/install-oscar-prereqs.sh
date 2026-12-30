@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# install-oscar-prereqs.sh: Install local development prerequisites for OSCAR Kind clusters.
+#
+# Usage: sudo ./install-oscar-prereqs.sh
+# Installs Docker, kubectl (v1.33.1), Kind (v0.27.0), Helm v3, envsubst, repairs unreachable
+# Docker daemon DNS (172.17.0.1), and ensures localhost.direct resolves to 127.0.0.1.
+# Key env vars: SUDO_USER, USER (used to add the non-root caller to the docker group).
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -6,6 +12,7 @@ SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 # shellcheck source=utils/logger.sh
 source "$SCRIPT_DIR/utils/logger.sh"
 
+# Replace unreachable 172.17.0.1 DNS entries in Docker's daemon.json and restart Docker if changed.
 fix_docker_daemon_dns() {
     local daemon_json="${1:-/etc/docker/daemon.json}"
     local needs_fix=false
@@ -90,6 +97,7 @@ EOF
     fi
 }
 
+# Verify root privileges, install missing tools, fix Docker DNS, and configure /etc/hosts.
 main() {
     # Require root/sudo privileges
     if [ "$EUID" -ne 0 ]; then

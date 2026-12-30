@@ -1,4 +1,10 @@
 #!/usr/bin/env bash
+# deploy-oscar-local.sh: Provision a local OSCAR + KServe Kind cluster with Traefik.
+#
+# Usage: ./deploy-oscar-local.sh
+# Reuses an existing healthy oscar-test-* Kind cluster when present; otherwise clones
+# grycap/oscar into /tmp/oscar, patches kind-deploy.sh via patch_kind_deploy.py, and runs it.
+# Leaves Envoy AI Gateway and EPP deployment to 'oscar-im init'.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

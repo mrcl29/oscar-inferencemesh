@@ -33,11 +33,40 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlsplit
 
 VOCABULARY = (
-    "distributed", "inference", "cluster", "latency", "throughput", "cache",
-    "token", "stream", "replica", "gateway", "routing", "queue", "scheduler",
-    "serverless", "elastic", "scaling", "memory", "worker", "metric", "model",
-    "prompt", "context", "batch", "request", "response", "tensor", "kernel",
-    "replica", "endpoint", "federation", "telemetry", "cold", "warm", "start",
+    "distributed",
+    "inference",
+    "cluster",
+    "latency",
+    "throughput",
+    "cache",
+    "token",
+    "stream",
+    "replica",
+    "gateway",
+    "routing",
+    "queue",
+    "scheduler",
+    "serverless",
+    "elastic",
+    "scaling",
+    "memory",
+    "worker",
+    "metric",
+    "model",
+    "prompt",
+    "context",
+    "batch",
+    "request",
+    "response",
+    "tensor",
+    "kernel",
+    "replica",
+    "endpoint",
+    "federation",
+    "telemetry",
+    "cold",
+    "warm",
+    "start",
 )
 
 CSV_FIELDS = (
@@ -66,6 +95,8 @@ CSV_FIELDS = (
 
 @dataclass
 class SampleResult:
+    """Timing, token, routing-header, and error telemetry for one request."""
+
     request_index: int
     is_warmup: bool
     ok: bool
@@ -102,6 +133,7 @@ def generate_prompts(seed: int, prompt_tokens: int, count: int) -> List[str]:
 
 
 def prompts_sha256(prompts: Sequence[str]) -> str:
+    """Compute a SHA-256 hex digest over newline-delimited prompts."""
     h = hashlib.sha256()
     for p in prompts:
         h.update(p.encode("utf-8"))
@@ -110,6 +142,7 @@ def prompts_sha256(prompts: Sequence[str]) -> str:
 
 
 def parse_extra_headers(raw_headers: Sequence[str]) -> Dict[str, str]:
+    """Parse repeatable 'Key: Value' CLI header arguments into a dictionary."""
     headers: Dict[str, str] = {}
     for item in raw_headers:
         if ":" not in item:
@@ -149,6 +182,7 @@ def _build_connection(
     timeout: float,
     insecure: bool,
 ) -> Tuple[http.client.HTTPConnection, str, str]:
+    """Create an HTTP(S) connection and return it with the request path and Host header."""
     parsed = urlsplit(url)
     if parsed.scheme not in ("http", "https") or not parsed.hostname:
         raise ValueError(f"unsupported endpoint URL: {url!r}")
@@ -174,6 +208,7 @@ def _build_connection(
 
 
 def _get_header(headers: Dict[str, str], name: str) -> str:
+    """Look up a response header value case-insensitively from lowercased keys."""
     return headers.get(name.lower(), "")
 
 
@@ -224,7 +259,9 @@ def execute_streaming_request(
     conn: Optional[http.client.HTTPConnection] = None
 
     try:
-        conn, path, host_header = _build_connection(url, timeout=timeout, insecure=insecure)
+        conn, path, host_header = _build_connection(
+            url, timeout=timeout, insecure=insecure
+        )
         if "Host" not in headers and "host" not in {k.lower() for k in headers}:
             headers["Host"] = host_header
         conn.request("POST", path, body=body_bytes, headers=headers)
@@ -284,7 +321,9 @@ def execute_streaming_request(
                     error_message = "SSE stream ended before data: [DONE]"
                 elif token_chunks == 0:
                     error_type = "no_tokens"
-                    error_message = "SSE stream completed without generated token chunks"
+                    error_message = (
+                        "SSE stream completed without generated token chunks"
+                    )
 
     except (TimeoutError, socket.timeout) as exc:
         error_type = "timeout"
@@ -300,17 +339,23 @@ def execute_streaming_request(
             except OSError:
                 pass
 
-    header_latency_ms = (t_headers - t_start) * 1000.0 if t_headers is not None else None
+    header_latency_ms = (
+        (t_headers - t_start) * 1000.0 if t_headers is not None else None
+    )
     ttft_ms = (t_first_token - t_start) * 1000.0 if t_first_token is not None else None
     e2e_latency_ms = (t_end - t_start) * 1000.0
     if token_chunks > 1 and t_first_token is not None and t_last_token is not None:
-        tpot_ms: Optional[float] = ((t_last_token - t_first_token) * 1000.0) / (token_chunks - 1)
+        tpot_ms: Optional[float] = ((t_last_token - t_first_token) * 1000.0) / (
+            token_chunks - 1
+        )
     elif token_chunks == 1:
         tpot_ms = 0.0
     else:
         tpot_ms = None
 
-    output_tokens = usage_completion_tokens if usage_completion_tokens is not None else token_chunks
+    output_tokens = (
+        usage_completion_tokens if usage_completion_tokens is not None else token_chunks
+    )
     return SampleResult(
         request_index=request_index,
         is_warmup=is_warmup,
@@ -318,7 +363,9 @@ def execute_streaming_request(
         status_code=status_code,
         error_type=error_type,
         error_message=error_message,
-        header_latency_ms=round(header_latency_ms, 3) if header_latency_ms is not None else None,
+        header_latency_ms=round(header_latency_ms, 3)
+        if header_latency_ms is not None
+        else None,
         ttft_ms=round(ttft_ms, 3) if ttft_ms is not None else None,
         e2e_latency_ms=round(e2e_latency_ms, 3),
         tpot_ms=round(tpot_ms, 3) if tpot_ms is not None else None,
@@ -336,6 +383,7 @@ def execute_streaming_request(
 
 
 def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
+    """Compute a linearly interpolated percentile from pre-sorted numeric values."""
     if not sorted_vals:
         return 0.0
     if len(sorted_vals) == 1:
@@ -350,6 +398,7 @@ def _percentile(sorted_vals: Sequence[float], pct: float) -> float:
 
 
 def compute_stats(values: Sequence[float]) -> Dict[str, Any]:
+    """Compute count, min, mean, percentile (p50/p90/p95/p99), max, and stdev stats."""
     if not values:
         return {"count": 0}
     ordered = sorted(values)
@@ -367,6 +416,7 @@ def compute_stats(values: Sequence[float]) -> Dict[str, Any]:
 
 
 def _count_values(items: Sequence[str]) -> Dict[str, int]:
+    """Count occurrences of non-empty string values, returned sorted by key."""
     counts: Dict[str, int] = {}
     for item in items:
         if not item:
@@ -375,7 +425,10 @@ def _count_values(items: Sequence[str]) -> Dict[str, int]:
     return dict(sorted(counts.items()))
 
 
-def summarize_samples(samples: Sequence[SampleResult], wall_time_sec: float) -> Dict[str, Any]:
+def summarize_samples(
+    samples: Sequence[SampleResult], wall_time_sec: float
+) -> Dict[str, Any]:
+    """Aggregate per-request samples into error rates, throughput, latency stats, and routing counts."""
     total = len(samples)
     ok_samples = [s for s in samples if s.ok]
     failed_samples = [s for s in samples if not s.ok]
@@ -398,10 +451,16 @@ def summarize_samples(samples: Sequence[SampleResult], wall_time_sec: float) -> 
         "total_output_tokens": total_output_tokens,
         "request_throughput_rps": round(len(ok_samples) / safe_wall, 4),
         "output_token_throughput_tps": round(total_output_tokens / safe_wall, 4),
-        "header_latency_ms": compute_stats([s.header_latency_ms for s in ok_samples if s.header_latency_ms is not None]),
-        "ttft_ms": compute_stats([s.ttft_ms for s in ok_samples if s.ttft_ms is not None]),
+        "header_latency_ms": compute_stats(
+            [s.header_latency_ms for s in ok_samples if s.header_latency_ms is not None]
+        ),
+        "ttft_ms": compute_stats(
+            [s.ttft_ms for s in ok_samples if s.ttft_ms is not None]
+        ),
         "e2e_latency_ms": compute_stats([s.e2e_latency_ms for s in ok_samples]),
-        "tpot_ms": compute_stats([s.tpot_ms for s in ok_samples if s.tpot_ms is not None]),
+        "tpot_ms": compute_stats(
+            [s.tpot_ms for s in ok_samples if s.tpot_ms is not None]
+        ),
         "selected_workers": _count_values([s.selected_worker for s in samples]),
         "selected_clusters": _count_values([s.selected_cluster for s in samples]),
         "epp_modes": _count_values([s.epp_mode for s in samples]),
@@ -410,6 +469,7 @@ def summarize_samples(samples: Sequence[SampleResult], wall_time_sec: float) -> 
 
 
 def _read_total_memory_bytes() -> Optional[int]:
+    """Read total system RAM in bytes from /proc/meminfo, or return None if unavailable."""
     try:
         with open("/proc/meminfo", "r", encoding="utf-8") as f:
             for line in f:
@@ -423,6 +483,7 @@ def _read_total_memory_bytes() -> Optional[int]:
 
 
 def _git_info() -> Tuple[str, Optional[bool]]:
+    """Return the short HEAD commit SHA and whether the working tree is dirty."""
     commit = ""
     dirty: Optional[bool] = None
     try:
@@ -463,6 +524,7 @@ def collect_run_metadata(
     warmup_summary: Dict[str, int],
     custom_header_keys: Sequence[str],
 ) -> Dict[str, Any]:
+    """Build reproducibility metadata for a run without recording custom header values."""
     git_commit, git_dirty = _git_info()
     return {
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
@@ -516,6 +578,7 @@ def run_benchmark(
     extra_headers: Optional[Dict[str, str]] = None,
     insecure: bool = False,
 ) -> Dict[str, Any]:
+    """Run optional warmup and measured streaming requests and return the full report dict."""
     if concurrency < 1:
         raise ValueError("concurrency must be >= 1")
     if repetitions < 1:
@@ -618,6 +681,7 @@ def run_benchmark(
 
 
 def export_json(report: Dict[str, Any], path: str) -> None:
+    """Write the benchmark report as indented JSON, creating parent directories as needed."""
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -627,6 +691,7 @@ def export_json(report: Dict[str, Any], path: str) -> None:
 
 
 def export_csv(samples: Sequence[Dict[str, Any]], path: str) -> None:
+    """Write per-request sample dicts to a flat CSV file using CSV_FIELDS ordering."""
     parent = os.path.dirname(os.path.abspath(path))
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -638,11 +703,14 @@ def export_csv(samples: Sequence[Dict[str, Any]], path: str) -> None:
 
 
 def print_summary(report: Dict[str, Any]) -> None:
+    """Print a concise single-line summary of benchmark outcomes to stdout."""
     meta = report["metadata"]
     summary = report["summary"]
     ttft = summary["ttft_ms"]
     e2e = summary["e2e_latency_ms"]
-    ttft_str = f"p50={ttft['p50']}ms p95={ttft['p95']}ms" if ttft.get("count") else "n/a"
+    ttft_str = (
+        f"p50={ttft['p50']}ms p95={ttft['p95']}ms" if ttft.get("count") else "n/a"
+    )
     e2e_str = f"p50={e2e['p50']}ms p95={e2e['p95']}ms" if e2e.get("count") else "n/a"
     print(
         f"[{meta['scenario']}] mode={meta['routing_mode']} phase={meta['phase']} "
@@ -655,6 +723,7 @@ def print_summary(report: Dict[str, Any]) -> None:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for the streaming TTFT harness."""
     parser = argparse.ArgumentParser(
         description="Measure OpenAI-compatible SSE streaming TTFT, TPOT, latency, and errors."
     )
@@ -662,24 +731,62 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--model", required=True, help="Target model name")
     parser.add_argument("--scenario", default="custom", help="Scenario label")
     parser.add_argument("--routing-mode", default="unknown", help="Routing mode label")
-    parser.add_argument("--phase", choices=["warm", "cold_start"], default="warm", help="Measurement phase")
-    parser.add_argument("--prompt-tokens", type=int, default=64, help="Approximate prompt token count")
-    parser.add_argument("--max-tokens", type=int, default=64, help="max_tokens per request")
+    parser.add_argument(
+        "--phase",
+        choices=["warm", "cold_start"],
+        default="warm",
+        help="Measurement phase",
+    )
+    parser.add_argument(
+        "--prompt-tokens", type=int, default=64, help="Approximate prompt token count"
+    )
+    parser.add_argument(
+        "--max-tokens", type=int, default=64, help="max_tokens per request"
+    )
     parser.add_argument("--concurrency", type=int, default=1, help="Concurrent workers")
-    parser.add_argument("--repetitions", type=int, default=3, help="Measured requests (excluding warmup)")
-    parser.add_argument("--warmup", type=int, default=0, help="Warmup requests before measurement")
-    parser.add_argument("--seed", type=int, default=42, help="Deterministic prompt generation seed")
-    parser.add_argument("--timeout", type=float, default=30.0, help="Per-request timeout in seconds")
-    parser.add_argument("--include-usage", action="store_true", help="Send stream_options.include_usage=true")
-    parser.add_argument("--header", action="append", default=[], help="Extra header 'Key: Value' (repeatable)")
-    parser.add_argument("--insecure", action="store_true", help="Disable TLS certificate verification")
+    parser.add_argument(
+        "--repetitions",
+        type=int,
+        default=3,
+        help="Measured requests (excluding warmup)",
+    )
+    parser.add_argument(
+        "--warmup", type=int, default=0, help="Warmup requests before measurement"
+    )
+    parser.add_argument(
+        "--seed", type=int, default=42, help="Deterministic prompt generation seed"
+    )
+    parser.add_argument(
+        "--timeout", type=float, default=30.0, help="Per-request timeout in seconds"
+    )
+    parser.add_argument(
+        "--include-usage",
+        action="store_true",
+        help="Send stream_options.include_usage=true",
+    )
+    parser.add_argument(
+        "--header",
+        action="append",
+        default=[],
+        help="Extra header 'Key: Value' (repeatable)",
+    )
+    parser.add_argument(
+        "--insecure", action="store_true", help="Disable TLS certificate verification"
+    )
     parser.add_argument("--output", help="Write raw JSON report to this path")
-    parser.add_argument("--csv-output", help="Write flat per-request CSV samples to this path")
-    parser.add_argument("--fail-on-error", action="store_true", help="Exit non-zero if any request failed")
+    parser.add_argument(
+        "--csv-output", help="Write flat per-request CSV samples to this path"
+    )
+    parser.add_argument(
+        "--fail-on-error",
+        action="store_true",
+        help="Exit non-zero if any request failed",
+    )
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """CLI entrypoint; returns 0 on success, 1 with --fail-on-error on failures, or 2 on bad args."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
     try:

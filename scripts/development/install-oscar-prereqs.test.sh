@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# install-oscar-prereqs.test.sh: Offline unit tests for fix_docker_daemon_dns in install-oscar-prereqs.sh.
+#
+# Usage: ./install-oscar-prereqs.test.sh
+# Stubs systemctl in a temporary directory and verifies DNS repair and restart behavior.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,10 +22,12 @@ export SYSTEMCTL_LOG="$TMP_DIR/systemctl.log"
 # shellcheck source=install-oscar-prereqs.sh
 source "$SCRIPT_DIR/install-oscar-prereqs.sh"
 
+# Truncate the fake systemctl invocation log before a test case.
 reset_log() {
     : > "$SYSTEMCTL_LOG"
 }
 
+# Fail the test case if the fake systemctl stub recorded any call.
 assert_no_systemctl_calls() {
     local label="$1"
     if [ -s "$SYSTEMCTL_LOG" ]; then
@@ -30,6 +36,7 @@ assert_no_systemctl_calls() {
     fi
 }
 
+# Fail the test case unless systemctl was invoked exactly once with "restart docker".
 assert_single_restart() {
     local label="$1"
     local count
@@ -53,7 +60,10 @@ EOF
 cp "$case1" "$case1.orig"
 reset_log
 fix_docker_daemon_dns "$case1"
-cmp -s "$case1" "$case1.orig" || { echo "FAIL [bip-only]: file was unexpectedly modified" >&2; exit 1; }
+cmp -s "$case1" "$case1.orig" || {
+    echo "FAIL [bip-only]: file was unexpectedly modified" >&2
+    exit 1
+}
 assert_no_systemctl_calls "bip-only"
 
 # Case 2: dns is ["172.17.0.1"] and bip is "172.17.0.1/16" -> fix dns, keep bip, restart once
@@ -106,7 +116,10 @@ printf '{ invalid json\n' > "$case5"
 cp "$case5" "$case5.orig"
 reset_log
 fix_docker_daemon_dns "$case5"
-cmp -s "$case5" "$case5.orig" || { echo "FAIL [invalid-json]: file was unexpectedly modified" >&2; exit 1; }
+cmp -s "$case5" "$case5.orig" || {
+    echo "FAIL [invalid-json]: file was unexpectedly modified" >&2
+    exit 1
+}
 assert_no_systemctl_calls "invalid-json"
 
 echo "install-oscar-prereqs tests passed"

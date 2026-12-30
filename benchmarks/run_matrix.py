@@ -22,7 +22,9 @@ import streaming_ttft
 def parse_target_spec(raw: str) -> Dict[str, str]:
     """Parse '<scenario>=<url>' or '<scenario>:<routing_mode>=<url>'."""
     if "=" not in raw:
-        raise ValueError(f"invalid --target {raw!r}: expected '<scenario>[:<mode>]=<url>'")
+        raise ValueError(
+            f"invalid --target {raw!r}: expected '<scenario>[:<mode>]=<url>'"
+        )
     lhs, url = raw.split("=", 1)
     url = url.strip()
     if not url:
@@ -43,6 +45,7 @@ def parse_target_spec(raw: str) -> Dict[str, str]:
 
 
 def _stat_or_na(stats: Dict[str, Any], key: str) -> str:
+    """Format a numeric statistic to two decimal places, or return 'n/a' if absent."""
     val = stats.get(key)
     if val is None:
         return "n/a"
@@ -50,7 +53,10 @@ def _stat_or_na(stats: Dict[str, Any], key: str) -> str:
 
 
 def compute_overhead_deltas(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
-    baseline = next((r for r in results if r["metadata"]["scenario"] == "direct_vllm"), None)
+    """Compute TTFT and E2E p50/p95 millisecond deltas relative to the direct_vllm baseline."""
+    baseline = next(
+        (r for r in results if r["metadata"]["scenario"] == "direct_vllm"), None
+    )
     if baseline is None:
         return {}
     b_ttft = baseline["summary"]["ttft_ms"]
@@ -74,6 +80,7 @@ def compute_overhead_deltas(results: Sequence[Dict[str, Any]]) -> Dict[str, Any]
 
 
 def render_markdown_table(matrix: Dict[str, Any]) -> str:
+    """Render the matrix summary and optional direct_vllm overhead deltas as Markdown."""
     lines = [
         "# Benchmark Comparison Matrix Summary",
         "",
@@ -92,7 +99,9 @@ def render_markdown_table(matrix: Dict[str, Any]) -> str:
     ]
     for item in matrix["scenarios"]:
         s = item["summary"]
-        ttft = f"{_stat_or_na(s['ttft_ms'], 'p50')} / {_stat_or_na(s['ttft_ms'], 'p95')}"
+        ttft = (
+            f"{_stat_or_na(s['ttft_ms'], 'p50')} / {_stat_or_na(s['ttft_ms'], 'p95')}"
+        )
         tpot = _stat_or_na(s["tpot_ms"], "p50")
         e2e = f"{_stat_or_na(s['e2e_latency_ms'], 'p50')} / {_stat_or_na(s['e2e_latency_ms'], 'p95')}"
         workers = ", ".join(f"{k}:{v}" for k, v in s["selected_workers"].items()) or "—"
@@ -104,13 +113,15 @@ def render_markdown_table(matrix: Dict[str, Any]) -> str:
 
     deltas = matrix.get("overhead_vs_direct_vllm") or {}
     if deltas:
-        lines.extend([
-            "",
-            "## Overhead vs `direct_vllm`",
-            "",
-            "| Scenario | TTFT p50 delta (ms) | TTFT p95 delta (ms) | E2E p50 delta (ms) | E2E p95 delta (ms) |",
-            "| :--- | :--- | :--- | :--- | :--- |",
-        ])
+        lines.extend(
+            [
+                "",
+                "## Overhead vs `direct_vllm`",
+                "",
+                "| Scenario | TTFT p50 delta (ms) | TTFT p95 delta (ms) | E2E p50 delta (ms) | E2E p95 delta (ms) |",
+                "| :--- | :--- | :--- | :--- | :--- |",
+            ]
+        )
         for scenario, d in deltas.items():
             lines.append(
                 f"| `{scenario}` | {d.get('ttft_p50_delta_ms', 'n/a')} | "
@@ -124,10 +135,13 @@ def render_markdown_table(matrix: Dict[str, Any]) -> str:
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
+    """Construct the CLI argument parser for the matrix runner."""
     parser = argparse.ArgumentParser(
         description="Execute a reproducible comparison matrix across inference endpoints."
     )
-    parser.add_argument("--config", help="Optional JSON config file with model, workload, and targets")
+    parser.add_argument(
+        "--config", help="Optional JSON config file with model, workload, and targets"
+    )
     parser.add_argument("--model", help="Target model name (overrides config)")
     parser.add_argument(
         "--target",
@@ -135,7 +149,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Target endpoint '<scenario>[:<routing_mode>]=<url>' (repeatable)",
     )
-    parser.add_argument("--output-dir", required=True, help="Directory for JSON, CSV, and Markdown artifacts")
+    parser.add_argument(
+        "--output-dir",
+        required=True,
+        help="Directory for JSON, CSV, and Markdown artifacts",
+    )
     parser.add_argument("--phase", choices=["warm", "cold_start"], default="warm")
     parser.add_argument("--prompt-tokens", type=int, default=64)
     parser.add_argument("--max-tokens", type=int, default=64)
@@ -151,6 +169,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    """Execute the matrix benchmark across all targets and write JSON, CSV, and Markdown outputs."""
     parser = build_arg_parser()
     args = parser.parse_args(argv)
 
@@ -186,7 +205,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 2
 
     if not targets:
-        print("error: at least one --target or config.targets entry is required", file=sys.stderr)
+        print(
+            "error: at least one --target or config.targets entry is required",
+            file=sys.stderr,
+        )
         return 2
 
     os.makedirs(args.output_dir, exist_ok=True)
@@ -217,13 +239,20 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             insecure=args.insecure,
         )
         digests.add(report["metadata"]["workload"]["prompt_sha256"])
-        streaming_ttft.export_json(report, os.path.join(args.output_dir, f"{scenario}.json"))
-        streaming_ttft.export_csv(report["samples"], os.path.join(args.output_dir, f"{scenario}.csv"))
+        streaming_ttft.export_json(
+            report, os.path.join(args.output_dir, f"{scenario}.json")
+        )
+        streaming_ttft.export_csv(
+            report["samples"], os.path.join(args.output_dir, f"{scenario}.csv")
+        )
         streaming_ttft.print_summary(report)
         reports.append(report)
 
     if len(digests) != 1:
-        print(f"error: workload prompt_sha256 mismatch across scenarios: {sorted(digests)}", file=sys.stderr)
+        print(
+            f"error: workload prompt_sha256 mismatch across scenarios: {sorted(digests)}",
+            file=sys.stderr,
+        )
         return 1
 
     matrix_summary: Dict[str, Any] = {

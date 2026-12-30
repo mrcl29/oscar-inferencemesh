@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# init-oscar-local-development.sh: Bootstrap a local OSCAR development environment end-to-end.
+#
+# Usage: ./init-oscar-local-development.sh
+# Runs install-oscar-prereqs.sh (with sudo if non-root), deploy-oscar-local.sh, and setup-oscar-cli.sh.
+# Key env vars: GODEBUG (set to tlsmlkem=0 to disable post-quantum key agreement in Go).
 set -euo pipefail
 
 # Disable post-quantum key agreement in Go

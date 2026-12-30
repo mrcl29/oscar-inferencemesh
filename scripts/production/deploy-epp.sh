@@ -1,4 +1,14 @@
 #!/usr/bin/env bash
+# deploy-epp.sh: Build and deploy (or delete) the OSCAR InferenceMesh EPP in Kubernetes.
+#
+# Usage: ./deploy-epp.sh [--force] [--no-build] [--delete|--clean] [--help]
+# Key env vars: NAMESPACE, MODEL_NAME, EPP_IMAGE, EPP_HTTP_PORT, EPP_GRPC_PORT, EPP_REPLICAS,
+#               EPP_LEADER_ELECTION, EPP_FEDERATED_CLUSTERS_FILE, EPP_OSCAR_ENDPOINT,
+#               OSCAR_ENDPOINT, OSCAR_CLUSTER_ID, OSCAR_VERIFY_SSL, OSCAR_AUTH_USER,
+#               OSCAR_AUTH_PASSWORD, OSCAR_AUTH_TOKEN, EPP_ROUTING_MODE, EPP_WEIGHT_*,
+#               EPP_METRICS_*, EPP_AUTOSCALER_MODE, EPP_KV_CACHE_*, EPP_QUEUE_*,
+#               EPP_SCALE_*, EPP_RECONCILE_INTERVAL_SEC, EPP_MIN_REPLICAS, EPP_MAX_REPLICAS,
+#               EPP_WORKER_WAIT_TIMEOUT_SEC, FORCE.
 set -Eeuo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -11,6 +21,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+# Logging helpers for colored terminal output (errors go to stderr).
 log_info() { printf "%b[INFO]%b %s\n" "$GREEN" "$NC" "$1"; }
 log_warn() { printf "%b[WARN]%b %s\n" "$YELLOW" "$NC" "$1"; }
 log_err() { printf "%b[ERROR]%b %s\n" "$RED" "$NC" "$1" >&2; }
@@ -224,9 +235,9 @@ fi
 envsubst < "$EPP_YAML" | kubectl apply -f -
 
 # 4. Conditional PodDisruptionBudget (only when replicas >= 2 to avoid blocking drains)
-if (( EPP_REPLICAS >= 2 )); then
+if ((EPP_REPLICAS >= 2)); then
     log_info "Applying PodDisruptionBudget '$EPP_PDB_NAME' (minAvailable: 1, replicas=$EPP_REPLICAS)..."
-    kubectl apply -f - <<EOF
+    kubectl apply -f - << EOF
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:

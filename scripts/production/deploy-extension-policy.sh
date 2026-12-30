@@ -1,4 +1,9 @@
 #!/usr/bin/env bash
+# deploy-extension-policy.sh: Apply or remove the EnvoyExtensionPolicy (ext_proc gRPC filter).
+#
+# Usage: ./deploy-extension-policy.sh [--force] [--delete|--clean] [--help]
+# Key env vars: NAMESPACE, GATEWAY_NAME, EPP_SERVICE_NAME, EPP_GRPC_PORT,
+#               EXTENSION_POLICY_NAME, FORCE.
 set -euo pipefail
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -11,6 +16,7 @@ CYAN='\033[0;36m'
 BOLD='\033[1m'
 NC='\033[0m'
 
+# Logging helpers for colored terminal output.
 log_info() { echo -e "${GREEN}[INFO]${NC} $1"; }
 log_warn() { echo -e "${YELLOW}[WARN]${NC} $1"; }
 log_err() { echo -e "${RED}[ERROR]${NC} $1"; }

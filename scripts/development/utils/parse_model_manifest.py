@@ -9,6 +9,7 @@ import yaml
 
 
 def main():
+    """Parse an OSCAR FDL YAML file and print PARSED_* shell variable assignments."""
     if len(sys.argv) < 2:
         print("Usage: parse_model_manifest.py <path_to_model_yaml>", file=sys.stderr)
         sys.exit(1)
