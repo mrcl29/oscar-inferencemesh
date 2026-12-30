@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"sync"
 	"time"
@@ -28,16 +29,25 @@ func (p *NoOpAutoscalerPolicy) Evaluate(
 	metrics map[string]domain.EndpointMetrics,
 	_ domain.ScaleBounds,
 ) domain.ScalingDecision {
+	ready := filterReadyEndpoints(endpoints)
 	var sumKV float64
 	var reachableCount int
 	var totalWaiting int
 
-	for _, m := range metrics {
-		if m.Reachable {
-			sumKV += m.KVCacheUsagePerc
-			totalWaiting += m.WaitingRequests
-			reachableCount++
+	for _, ep := range ready {
+		m, ok := lookupEndpointMetrics(metrics, ep)
+		if !ok || !m.Reachable {
+			continue
 		}
+		if math.IsNaN(m.KVCacheUsagePerc) || math.IsInf(m.KVCacheUsagePerc, 0) || m.KVCacheUsagePerc < 0 {
+			continue
+		}
+		if m.WaitingRequests < 0 {
+			continue
+		}
+		sumKV += m.KVCacheUsagePerc
+		totalWaiting += m.WaitingRequests
+		reachableCount++
 	}
 
 	avgKV := 0.0
@@ -45,7 +55,7 @@ func (p *NoOpAutoscalerPolicy) Evaluate(
 		avgKV = sumKV / float64(reachableCount)
 	}
 
-	currentReplicas := len(endpoints)
+	currentReplicas := len(ready)
 	return domain.ScalingDecision{
 		ServiceName:          serviceName,
 		Action:               domain.ScalingActionNoOp,
@@ -113,12 +123,37 @@ func (p *ActiveAutoscalerPolicy) RecordApplied(action domain.ScalingAction, at t
 	p.RecordServiceApplied(serviceName, action, at)
 }
 
+// SetClock overrides the time source used by Evaluate and RecordService* helpers.
+func (p *ActiveAutoscalerPolicy) SetClock(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	p.mu.Lock()
+	p.now = fn
+	p.mu.Unlock()
+}
+
+// currentTime returns the current UTC timestamp from the policy clock.
+func (p *ActiveAutoscalerPolicy) currentTime() time.Time {
+	p.mu.Lock()
+	nowFn := p.now
+	p.mu.Unlock()
+	if nowFn == nil {
+		return time.Now().UTC()
+	}
+	return nowFn().UTC()
+}
+
 // RecordServiceApplied records a successfully applied scaling mutation for serviceName's cooldown tracking.
 func (p *ActiveAutoscalerPolicy) RecordServiceApplied(serviceName string, action domain.ScalingAction, at time.Time) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if at.IsZero() {
-		at = p.now().UTC()
+		if p.now != nil {
+			at = p.now().UTC()
+		} else {
+			at = time.Now().UTC()
+		}
 	}
 	if p.cooldowns == nil {
 		p.cooldowns = make(map[string]serviceCooldownState)
@@ -139,7 +174,11 @@ func (p *ActiveAutoscalerPolicy) RecordServiceActivity(serviceName string, at ti
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if at.IsZero() {
-		at = p.now().UTC()
+		if p.now != nil {
+			at = p.now().UTC()
+		} else {
+			at = time.Now().UTC()
+		}
 	}
 	if p.cooldowns == nil {
 		p.cooldowns = make(map[string]serviceCooldownState)
@@ -178,7 +217,7 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 		maxReplicas = minReplicas
 	}
 
-	now := p.now().UTC()
+	now := p.currentTime()
 	ready := filterReadyEndpoints(endpoints)
 	current := len(ready)
 
@@ -249,7 +288,9 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 
 	// 3. Saturation-driven scale-up.
 	if current < maxReplicas && freshCount > 0 {
-		if avgKV >= p.cfg.KVCacheUpscaleThreshold || totalWaiting >= p.cfg.WaitingQueueUpscaleThresh {
+		kvSaturated := p.cfg.KVCacheUpscaleThreshold > 0 && avgKV >= p.cfg.KVCacheUpscaleThreshold
+		queueSaturated := p.cfg.WaitingQueueUpscaleThresh > 0 && totalWaiting >= p.cfg.WaitingQueueUpscaleThresh
+		if kvSaturated || queueSaturated {
 			if !lastUp.IsZero() && p.cfg.ScaleUpCooldown > 0 && now.Sub(lastUp) < p.cfg.ScaleUpCooldown {
 				base.Reason = fmt.Sprintf("scale_up suppressed by cooldown (%s remaining)", (p.cfg.ScaleUpCooldown - now.Sub(lastUp)).Round(time.Second))
 				return base
@@ -373,6 +414,7 @@ type AutoscalerOrchestrator struct {
 	workloadScaler domain.WorkloadScalerPort
 	coldStart      *ColdStartCoordinator
 	maxHistory     int
+	now            func() time.Time
 
 	mu                    sync.RWMutex
 	controllerRunning     bool
@@ -406,6 +448,7 @@ func NewAutoscalerOrchestrator(
 		coldStart:   NewColdStartCoordinator(defaultColdStartCooldown, defaultColdStartMaxRetries),
 		isLeader:    true,
 		maxHistory:  50,
+		now:         func() time.Time { return time.Now().UTC() },
 		history:     make([]domain.ScalingDecision, 0, 50),
 		models:      make(map[string]*managedModelState),
 	}
@@ -566,6 +609,27 @@ func (o *AutoscalerOrchestrator) recordActivity(serviceName string, at time.Time
 	}
 }
 
+// SetClock overrides the time source used by reconciliation and activity timestamps.
+func (o *AutoscalerOrchestrator) SetClock(fn func() time.Time) {
+	if fn == nil {
+		return
+	}
+	o.mu.Lock()
+	o.now = fn
+	o.mu.Unlock()
+}
+
+// currentTime returns the current UTC timestamp from the orchestrator clock.
+func (o *AutoscalerOrchestrator) currentTime() time.Time {
+	o.mu.RLock()
+	nowFn := o.now
+	o.mu.RUnlock()
+	if nowFn == nil {
+		return time.Now().UTC()
+	}
+	return nowFn().UTC()
+}
+
 // RecordRequestActivity records that a request was routed to modelName so scale_down
 // waits a full ScaleDownCooldown idle grace period after traffic subsides.
 func (o *AutoscalerOrchestrator) RecordRequestActivity(modelName string) {
@@ -576,7 +640,7 @@ func (o *AutoscalerOrchestrator) RecordRequestActivity(modelName string) {
 	if target == "" {
 		return
 	}
-	o.recordActivity(target, time.Now().UTC())
+	o.recordActivity(target, o.currentTime())
 }
 
 // ReconcileOnce runs a single autoscaling evaluation and OSCAR synchronization cycle,
@@ -584,7 +648,7 @@ func (o *AutoscalerOrchestrator) RecordRequestActivity(modelName string) {
 // When dynamic connected-model discovery is configured, all connected Gateway models
 // are reconciled independently with isolated cooldowns, cold-starts, and errors.
 func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.ScalingDecision {
-	now := time.Now().UTC()
+	now := o.currentTime()
 
 	o.mu.RLock()
 	modelDisc := o.modelDiscovery
@@ -751,7 +815,7 @@ func (o *AutoscalerOrchestrator) reconcileServiceOnce(
 	readyCount := len(readyEndpoints)
 	if readyCount > 0 {
 		coord.MarkReady()
-		if wasPendingColdStart || (hasPrevReady && readyCount > prevReady) {
+		if wasPendingColdStart || !hasPrevReady || readyCount > prevReady {
 			o.recordActivity(serviceName, now)
 		}
 	}
@@ -760,9 +824,13 @@ func (o *AutoscalerOrchestrator) reconcileServiceOnce(
 	modelState.hasReadyObservation = true
 	o.mu.Unlock()
 
+	maxAge := defaultMaxMetricsAge
+	if activePolicy, ok := o.policy.(*ActiveAutoscalerPolicy); ok && activePolicy.cfg.MetricsMaxAge > 0 {
+		maxAge = activePolicy.cfg.MetricsMaxAge
+	}
 	metricsMap := o.metrics.CollectAll(ctx, endpoints)
 	for _, ep := range readyEndpoints {
-		if m, ok := lookupEndpointMetrics(metricsMap, ep); ok && m.Reachable && (m.RunningRequests > 0 || m.WaitingRequests > 0) {
+		if m, ok := lookupEndpointMetrics(metricsMap, ep); ok && isMetricValidAndFresh(m, now, maxAge) && (m.RunningRequests > 0 || m.WaitingRequests > 0) {
 			o.recordActivity(serviceName, now)
 			break
 		}
@@ -865,6 +933,9 @@ func (o *AutoscalerOrchestrator) recordDecision(decision domain.ScalingDecision,
 // RequestColdStart coalesces concurrent cold-start demand at 0 ready workers into a single
 // scale_up mutation bounded by live OSCAR [min_scale, max_scale], isolated per target model.
 func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName string) error {
+	if _, isNoOp := o.policy.(*NoOpAutoscalerPolicy); isNoOp {
+		return nil
+	}
 	targetService := strings.TrimSpace(modelName)
 	if targetService == "" {
 		targetService = strings.TrimSpace(o.serviceName)
@@ -915,7 +986,7 @@ func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName
 		}
 	}
 
-	triggered, err := coord.Trigger(ctx, targetService, desired, lifecycle, func(callCtx context.Context, dec domain.ScalingDecision) error {
+	_, err := coord.Trigger(ctx, targetService, desired, lifecycle, func(callCtx context.Context, dec domain.ScalingDecision) error {
 		applyErr := o.applyScalingMutation(callCtx, dec, bounds)
 		if applyErr != nil {
 			dec.Error = applyErr.Error()
@@ -931,9 +1002,6 @@ func (o *AutoscalerOrchestrator) RequestColdStart(ctx context.Context, modelName
 		o.recordDecision(dec, "")
 		return nil
 	})
-	if err != nil && triggered {
-		return err
-	}
 	return err
 }
 

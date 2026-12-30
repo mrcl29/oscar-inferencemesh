@@ -131,7 +131,11 @@ func printUsage() {
 func handleStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 
-	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	fileCfg, err := config.LoadOrCreateFileConfig("")
+	if err != nil {
+		logErr(fmt.Sprintf("failed to load configuration: %v", err))
+		os.Exit(1)
+	}
 	defaultEndpoint := "https://localhost.direct"
 	defaultCluster := "local"
 	defaultModel := "qwen2-5-05b-instruct"
@@ -176,7 +180,7 @@ func handleStatus(args []string) {
 		}
 	})
 
-	settings := buildCLISettings(fileCfg, opts.OscarEndpoint, opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
+	settings := buildCLISettings(fileCfg, resolveCLIEndpointArg(fs, opts.OscarEndpoint, opts.OscarClusterID, fileCfg), opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
 	discovery := k8s.NewEndpointDiscoveryAdapter(settings)
 	inspector := k8s.NewDefaultMeshInspector(oscarClient, discovery)
@@ -398,7 +402,7 @@ func registerInitFlags(fs *flag.FlagSet, opts *initOptions, d initFlagDefaults) 
 	fs.IntVar(&opts.httpPort, "http-port", envIntOrDefault("EPP_HTTP_PORT", d.httpPort), "EPP HTTP verification server port")
 	fs.IntVar(&opts.grpcPort, "grpc-port", envIntOrDefault("EPP_GRPC_PORT", d.grpcPort), "EPP gRPC ext_proc server port")
 	fs.IntVar(&opts.replicas, "replicas", envIntOrDefault("EPP_REPLICAS", 1), "Number of EPP replicas (>= 2 enables PodDisruptionBudget and HA Lease failover)")
-	fs.IntVar(&opts.workerWaitTimeout, "worker-wait-timeout", d.workerWaitTimeout, "Maximum seconds to wait for a ready worker (default: 30)")
+	fs.IntVar(&opts.workerWaitTimeout, "worker-wait-timeout", envIntOrDefault("EPP_WORKER_WAIT_TIMEOUT_SEC", d.workerWaitTimeout), "Maximum seconds to wait for a ready worker (default: 30)")
 }
 
 // handleInit validates prerequisites, deploys Envoy AI Gateway (unless skipped),
@@ -406,7 +410,11 @@ func registerInitFlags(fs *flag.FlagSet, opts *initOptions, d initFlagDefaults) 
 func handleInit(args []string, isRestart bool) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 
-	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	fileCfg, err := config.LoadOrCreateFileConfig("")
+	if err != nil {
+		logErr(fmt.Sprintf("failed to load configuration: %v", err))
+		os.Exit(1)
+	}
 	defaults := initFlagDefaults{
 		oscarEndpoint:     "https://localhost.direct",
 		oscarCluster:      "local",
@@ -463,7 +471,8 @@ func handleInit(args []string, isRestart bool) {
 		logErr(err.Error())
 		os.Exit(1)
 	}
-	effectiveSettings := buildCLISettings(fileCfg, opts.oscarEndpoint, opts.oscarCluster, opts.modelName, opts.namespace, 0)
+	effectiveSettings := buildCLISettings(fileCfg, resolveCLIEndpointArg(fs, opts.oscarEndpoint, opts.oscarCluster, fileCfg), opts.oscarCluster, opts.modelName, opts.namespace, 0)
+	opts.oscarEndpoint = effectiveSettings.OscarEndpoint
 	effectiveSettings.HTTPPort = opts.httpPort
 	effectiveSettings.GRPCExtProcPort = opts.grpcPort
 	effectiveSettings.WorkerWaitTimeout = time.Duration(opts.workerWaitTimeout) * time.Second
@@ -823,7 +832,11 @@ func handleRestart(args []string) {
 func handleRemove(args []string, isRestart bool) {
 	fs := flag.NewFlagSet("remove", flag.ExitOnError)
 
-	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	fileCfg, err := config.LoadOrCreateFileConfig("")
+	if err != nil {
+		logErr(fmt.Sprintf("failed to load configuration: %v", err))
+		os.Exit(1)
+	}
 	defaultNamespace := "oscar-svc"
 	defaultModel := "qwen2-5-05b-instruct"
 
@@ -1105,8 +1118,32 @@ func printModelUsage() {
 	fmt.Println("  list     List connected models and unconnected OSCAR/KServe models (alias: ls)")
 }
 
+// resolveCLIEndpointArg returns an empty endpoint when switching to a non-active cluster
+// without an explicit --oscar-endpoint flag or OSCAR_ENDPOINT environment variable, so
+// buildCLISettings adopts the target cluster's stored endpoint instead of the active default.
+func resolveCLIEndpointArg(fs *flag.FlagSet, flagEndpoint, clusterID string, fileCfg *config.FileConfig) string {
+	explicit := false
+	if fs != nil {
+		fs.Visit(func(f *flag.Flag) {
+			if f.Name == "oscar-endpoint" {
+				explicit = true
+			}
+		})
+	}
+	if explicit || os.Getenv("OSCAR_ENDPOINT") != "" {
+		return flagEndpoint
+	}
+	if fileCfg != nil && clusterID != "" {
+		activeName, _, _ := fileCfg.GetActiveCluster()
+		if clusterID != activeName {
+			return ""
+		}
+	}
+	return flagEndpoint
+}
+
 // buildCLISettings starts from config.FromEnv and applies explicit CLI overrides,
-// loading credentials from the selected cluster profile when oscarClusterID differs from current_cluster.
+// loading endpoint/auth/TLS from the selected cluster profile when oscarClusterID differs from the active cluster.
 func buildCLISettings(
 	fileCfg *config.FileConfig,
 	oscarEndpoint string,
@@ -1116,19 +1153,25 @@ func buildCLISettings(
 	defaultBackendPort int,
 ) config.Settings {
 	settings := config.FromEnv()
-	if fileCfg != nil && oscarClusterID != "" && oscarClusterID != fileCfg.CurrentCluster {
-		if cl, ok := fileCfg.Clusters[oscarClusterID]; ok {
-			if os.Getenv("OSCAR_VERIFY_SSL") == "" {
-				settings.OscarVerifySSL = cl.SSLVerify
-			}
-			if os.Getenv("OSCAR_AUTH_USER") == "" {
-				settings.OscarAuthUser = cl.AuthUser
-			}
-			if os.Getenv("OSCAR_AUTH_PASSWORD") == "" {
-				settings.OscarAuthPassword = cl.AuthPassword
-			}
-			if os.Getenv("OSCAR_AUTH_TOKEN") == "" {
-				settings.OscarAuthToken = cl.AuthToken
+	if fileCfg != nil && oscarClusterID != "" {
+		activeName, _, _ := fileCfg.GetActiveCluster()
+		if oscarClusterID != activeName {
+			if cl, ok := fileCfg.Clusters[oscarClusterID]; ok {
+				if oscarEndpoint == "" && os.Getenv("OSCAR_ENDPOINT") == "" && cl.Endpoint != "" {
+					settings.OscarEndpoint = cl.Endpoint
+				}
+				if os.Getenv("OSCAR_VERIFY_SSL") == "" {
+					settings.OscarVerifySSL = cl.SSLVerify
+				}
+				if os.Getenv("OSCAR_AUTH_USER") == "" {
+					settings.OscarAuthUser = cl.AuthUser
+				}
+				if os.Getenv("OSCAR_AUTH_PASSWORD") == "" {
+					settings.OscarAuthPassword = cl.AuthPassword
+				}
+				if os.Getenv("OSCAR_AUTH_TOKEN") == "" {
+					settings.OscarAuthToken = cl.AuthToken
+				}
 			}
 		}
 	}
@@ -1150,13 +1193,17 @@ func buildCLISettings(
 	return settings
 }
 
-// loadModelDefaults returns default namespace, model, OSCAR endpoint, and cluster ID from file config.
-func loadModelDefaults() (namespace, model, endpoint, cluster string) {
+// loadModelDefaults returns default namespace, model, OSCAR endpoint, cluster ID, and loaded file config.
+func loadModelDefaults() (namespace, model, endpoint, cluster string, fileCfg *config.FileConfig, err error) {
 	namespace = "oscar-svc"
 	model = "qwen2-5-05b-instruct"
 	endpoint = "https://localhost.direct"
 	cluster = "local"
-	if fileCfg, _ := config.LoadOrCreateFileConfig(""); fileCfg != nil {
+	fileCfg, err = config.LoadOrCreateFileConfig("")
+	if err != nil {
+		return namespace, model, endpoint, cluster, nil, err
+	}
+	if fileCfg != nil {
 		if fileCfg.Defaults.Namespace != "" {
 			namespace = fileCfg.Defaults.Namespace
 		}
@@ -1170,19 +1217,35 @@ func loadModelDefaults() (namespace, model, endpoint, cluster string) {
 			}
 		}
 	}
-	return namespace, model, endpoint, cluster
+	return namespace, model, endpoint, cluster, fileCfg, nil
 }
 
 // reorderFlagArgs separates flags (and their values) from positional arguments so Go's
-// flag package accepts options placed after the positional model name.
-func reorderFlagArgs(args []string) ([]string, []string) {
+// flag package accepts options placed after the positional model name, honoring "--"
+// and consulting fs to avoid consuming positional arguments after bool flags.
+func reorderFlagArgs(fs *flag.FlagSet, args []string) ([]string, []string) {
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if strings.HasPrefix(arg, "-") {
+		if arg == "--" {
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
 			flags = append(flags, arg)
-			if !strings.Contains(arg, "=") && arg != "--force" && arg != "-force" && arg != "--help" && arg != "-h" {
-				if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+			if !strings.Contains(arg, "=") {
+				name := strings.TrimLeft(arg, "-")
+				isBool := false
+				if fs != nil {
+					if f := fs.Lookup(name); f != nil {
+						if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+							isBool = true
+						}
+					}
+				} else if arg == "--force" || arg == "-force" || arg == "--help" || arg == "-h" {
+					isBool = true
+				}
+				if !isBool && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
 					flags = append(flags, args[i+1])
 					i++
 				}
@@ -1197,9 +1260,12 @@ func reorderFlagArgs(args []string) ([]string, []string) {
 // handleModelConnect connects an existing OSCAR/KServe model to Envoy Gateway via InferencePool routes
 // and removes any legacy gateway-wide EnvoyExtensionPolicy.
 func handleModelConnect(args []string) {
-	defaultNS, defaultModel, defaultEndpoint, defaultCluster := loadModelDefaults()
+	defaultNS, defaultModel, defaultEndpoint, defaultCluster, fileCfg, err := loadModelDefaults()
+	if err != nil {
+		logErr(fmt.Sprintf("failed to load configuration: %v", err))
+		os.Exit(1)
+	}
 	fs := flag.NewFlagSet("model add", flag.ExitOnError)
-	fileCfg, _ := config.LoadOrCreateFileConfig("")
 	defaultGRPCPort := 9002
 	if fileCfg != nil && fileCfg.Defaults.GRPCPort > 0 {
 		defaultGRPCPort = fileCfg.Defaults.GRPCPort
@@ -1217,8 +1283,11 @@ func handleModelConnect(args []string) {
 	fs.StringVar(&oscarCluster, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", defaultCluster), "OSCAR cluster ID")
 	fs.BoolVar(&opts.Force, "force", false, "Force reapply route manifests")
 
-	flagArgs, posArgs := reorderFlagArgs(args)
+	flagArgs, posArgs := reorderFlagArgs(fs, args)
 	_ = fs.Parse(flagArgs)
+	if len(posArgs) == 0 {
+		posArgs = fs.Args()
+	}
 	if opts.ModelName == "" && len(posArgs) > 0 {
 		opts.ModelName = posArgs[0]
 	}
@@ -1235,7 +1304,7 @@ func handleModelConnect(args []string) {
 
 	logStep(fmt.Sprintf("Connecting model '%s' to Gateway '%s/%s'", opts.ModelName, opts.GatewayNamespace, opts.GatewayName))
 
-	settings := buildCLISettings(fileCfg, oscarEndpoint, oscarCluster, opts.ModelName, opts.Namespace, opts.TargetBackendPort)
+	settings := buildCLISettings(fileCfg, resolveCLIEndpointArg(fs, oscarEndpoint, oscarCluster, fileCfg), oscarCluster, opts.ModelName, opts.Namespace, opts.TargetBackendPort)
 	oscarClient := oscar.NewControlPlaneAdapter(settings)
 	if info := oscarClient.GetClusterInfo(ctx); info.Connected {
 		if svc, _ := oscarClient.GetService(ctx, opts.ModelName); svc != nil {
@@ -1284,14 +1353,21 @@ func handleModelConnect(args []string) {
 
 // handleModelDisconnect removes a model's Envoy Gateway route and backend resources.
 func handleModelDisconnect(args []string) {
-	defaultNS, defaultModel, _, _ := loadModelDefaults()
+	defaultNS, defaultModel, _, _, _, err := loadModelDefaults()
+	if err != nil {
+		logErr(fmt.Sprintf("failed to load configuration: %v", err))
+		os.Exit(1)
+	}
 	fs := flag.NewFlagSet("model remove", flag.ExitOnError)
 	opts := k8s.ModelRouteOptions{}
 	fs.StringVar(&opts.Namespace, "namespace", envOrDefault("EPP_NAMESPACE", defaultNS), "Target Kubernetes namespace")
 	fs.StringVar(&opts.ModelName, "model", "", "Model name to disconnect")
 
-	flagArgs, posArgs := reorderFlagArgs(args)
+	flagArgs, posArgs := reorderFlagArgs(fs, args)
 	_ = fs.Parse(flagArgs)
+	if len(posArgs) == 0 {
+		posArgs = fs.Args()
+	}
 	if opts.ModelName == "" && len(posArgs) > 0 {
 		opts.ModelName = posArgs[0]
 	}
@@ -1312,8 +1388,11 @@ func handleModelDisconnect(args []string) {
 
 // handleModelList inspects and prints connected models alongside unconnected OSCAR/KServe models.
 func handleModelList(args []string) {
-	defaultNS, defaultModel, defaultEndpoint, defaultCluster := loadModelDefaults()
-	fileCfg, _ := config.LoadOrCreateFileConfig("")
+	defaultNS, defaultModel, defaultEndpoint, defaultCluster, fileCfg, err := loadModelDefaults()
+	if err != nil {
+		logErr(fmt.Sprintf("failed to load configuration: %v", err))
+		os.Exit(1)
+	}
 	defaultHTTPPort := 9091
 	if fileCfg != nil && fileCfg.Defaults.HTTPPort > 0 {
 		defaultHTTPPort = fileCfg.Defaults.HTTPPort
@@ -1332,7 +1411,7 @@ func handleModelList(args []string) {
 	fs.StringVar(&opts.OscarClusterID, "oscar-cluster", envOrDefault("OSCAR_CLUSTER_ID", defaultCluster), "OSCAR cluster ID")
 	_ = fs.Parse(args)
 
-	settings := buildCLISettings(fileCfg, opts.OscarEndpoint, opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
+	settings := buildCLISettings(fileCfg, resolveCLIEndpointArg(fs, opts.OscarEndpoint, opts.OscarClusterID, fileCfg), opts.OscarClusterID, opts.ModelName, opts.Namespace, 8000)
 	inspector := k8s.NewDefaultMeshInspector(oscar.NewControlPlaneAdapter(settings), k8s.NewEndpointDiscoveryAdapter(settings))
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()

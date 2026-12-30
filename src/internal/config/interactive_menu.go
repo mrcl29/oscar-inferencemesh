@@ -164,25 +164,33 @@ func PrintConfig(cfg *FileConfig, out io.Writer) error {
 func setConfigKey(cfg *FileConfig, path, key, val string, out io.Writer) error {
 	switch strings.ToLower(key) {
 	case "model":
-		if strings.TrimSpace(val) == "" {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
 			return fmt.Errorf("invalid model: must not be empty")
 		}
-		cfg.Defaults.Model = val
+		cfg.Defaults.Model = trimmed
 	case "namespace":
-		if strings.TrimSpace(val) == "" {
+		trimmed := strings.TrimSpace(val)
+		if trimmed == "" {
 			return fmt.Errorf("invalid namespace: must not be empty")
 		}
-		cfg.Defaults.Namespace = val
+		cfg.Defaults.Namespace = trimmed
 	case "http_port":
-		p, err := strconv.Atoi(val)
+		p, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil || p < 1 || p > 65535 {
 			return fmt.Errorf("invalid port: %s (must be in 1..65535)", val)
+		}
+		if p == cfg.Defaults.GRPCPort {
+			return fmt.Errorf("invalid http_port: %d must differ from grpc_port (%d)", p, cfg.Defaults.GRPCPort)
 		}
 		cfg.Defaults.HTTPPort = p
 	case "grpc_port":
-		p, err := strconv.Atoi(val)
+		p, err := strconv.Atoi(strings.TrimSpace(val))
 		if err != nil || p < 1 || p > 65535 {
 			return fmt.Errorf("invalid port: %s (must be in 1..65535)", val)
+		}
+		if p == cfg.Defaults.HTTPPort {
+			return fmt.Errorf("invalid grpc_port: %d must differ from http_port (%d)", p, cfg.Defaults.HTTPPort)
 		}
 		cfg.Defaults.GRPCPort = p
 	case "worker_wait_timeout_sec":
@@ -213,11 +221,29 @@ func setConfigKey(cfg *FileConfig, path, key, val string, out io.Writer) error {
 		if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 || v > 1.0 {
 			return fmt.Errorf("invalid kv_cache_upscale_threshold: %s (must be finite in (0, 1])", val)
 		}
+		effectiveDown := 0.30
+		if cfg.Defaults.KVCacheDownscaleThreshold != nil {
+			effectiveDown = *cfg.Defaults.KVCacheDownscaleThreshold
+		}
+		if v <= effectiveDown {
+			return fmt.Errorf("invalid kv_cache_upscale_threshold: %v must be greater than kv_cache_downscale_threshold (%v)", v, effectiveDown)
+		}
 		cfg.Defaults.KVCacheUpscaleThreshold = v
 	case "waiting_queue_upscale_threshold":
 		v, err := strconv.Atoi(val)
 		if err != nil || v < 0 {
 			return fmt.Errorf("invalid waiting_queue_upscale_threshold: %s (must be >= 0)", val)
+		}
+		effectiveDown := 0
+		if cfg.Defaults.WaitingQueueDownscaleThresh != nil {
+			effectiveDown = *cfg.Defaults.WaitingQueueDownscaleThresh
+		}
+		if v == 0 {
+			if effectiveDown != 0 {
+				return fmt.Errorf("invalid waiting_queue_upscale_threshold: cannot set to 0 while waiting_queue_downscale_threshold is %d", effectiveDown)
+			}
+		} else if v <= effectiveDown {
+			return fmt.Errorf("invalid waiting_queue_upscale_threshold: %d must be greater than waiting_queue_downscale_threshold (%d)", v, effectiveDown)
 		}
 		cfg.Defaults.WaitingQueueUpscaleThresh = intPtr(v)
 	case "min_replicas", "max_replicas":
@@ -234,10 +260,10 @@ func setConfigKey(cfg *FileConfig, path, key, val string, out io.Writer) error {
 }
 
 // RunConfigInteractive runs the interactive Bubble Tea menu.
-// If input is non-interactive (pipe/headless), falls back gracefully.
+// If input is non-interactive (pipe/headless or non-file reader), falls back gracefully.
 func RunConfigInteractive(cfg *FileConfig, path string, in io.Reader, out io.Writer) error {
 	// Detect if running in a real interactive terminal
-	if f, ok := in.(*os.File); ok && !isatty.IsTerminal(f.Fd()) && !isatty.IsCygwinTerminal(f.Fd()) {
+	if f, ok := in.(*os.File); !ok || (!isatty.IsTerminal(f.Fd()) && !isatty.IsCygwinTerminal(f.Fd())) {
 		return runHeadlessFallback(cfg, path, in, out)
 	}
 
@@ -261,14 +287,18 @@ func runHeadlessFallback(cfg *FileConfig, path string, in io.Reader, out io.Writ
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "view" {
-			_ = PrintConfig(cfg, out)
+			if err := PrintConfig(cfg, out); err != nil {
+				return err
+			}
 		} else if line == "save" {
-			_ = SaveFileConfig(path, cfg)
+			if err := SaveFileConfig(path, cfg); err != nil {
+				return err
+			}
 		} else if line == "exit" || line == "quit" {
 			break
 		}
 	}
-	return nil
+	return scanner.Err()
 }
 
 // --- Bubble Tea State Machine ---
@@ -683,18 +713,36 @@ func (m *menuModel) saveClusterForm() (tea.Model, tea.Cmd) {
 		endpoint = "https://localhost.direct"
 	}
 
-	cl := ClusterConfig{
-		Endpoint:     endpoint,
-		AuthUser:     strings.TrimSpace(m.formInputs[2].Value()),
-		AuthPassword: strings.TrimSpace(m.formInputs[3].Value()),
-		SSLVerify:    m.formSSLVerify,
+	isRename := m.targetClusterName != "" && m.targetClusterName != name
+	if isRename {
+		if _, exists := m.cfg.Clusters[name]; exists {
+			m.notice = fmt.Sprintf("Cluster '%s' already exists", name)
+			m.noticeType = "error"
+			return m, nil
+		}
 	}
 
-	// If renamed, remove old
-	if m.targetClusterName != "" && m.targetClusterName != name {
+	// Start from the existing profile on edit so untouched fields (AuthToken, Kube*,
+	// Namespace, Routable*) are preserved.
+	var cl ClusterConfig
+	if m.targetClusterName != "" {
+		cl = m.cfg.Clusters[m.targetClusterName]
+	}
+	cl.Endpoint = endpoint
+	cl.AuthUser = strings.TrimSpace(m.formInputs[2].Value())
+	cl.AuthPassword = strings.TrimSpace(m.formInputs[3].Value())
+	cl.SSLVerify = m.formSSLVerify
+
+	// If renamed, remove old and update references.
+	if isRename {
 		delete(m.cfg.Clusters, m.targetClusterName)
 		if m.cfg.CurrentCluster == m.targetClusterName {
 			m.cfg.CurrentCluster = name
+		}
+		for i, fc := range m.cfg.Defaults.FederatedClusters {
+			if strings.TrimSpace(fc) == m.targetClusterName {
+				m.cfg.Defaults.FederatedClusters[i] = name
+			}
 		}
 	}
 
@@ -746,10 +794,19 @@ func (m *menuModel) updateConfirmDeleteCluster(msg tea.KeyMsg) (tea.Model, tea.C
 		delete(m.cfg.Clusters, m.targetClusterName)
 		if m.cfg.CurrentCluster == m.targetClusterName {
 			m.cfg.CurrentCluster = ""
-			for k := range m.cfg.Clusters {
-				m.cfg.CurrentCluster = k
-				break
+			names := m.getSortedClusterNames()
+			if len(names) > 0 {
+				m.cfg.CurrentCluster = names[0]
 			}
+		}
+		if len(m.cfg.Defaults.FederatedClusters) > 0 {
+			var remaining []string
+			for _, fc := range m.cfg.Defaults.FederatedClusters {
+				if strings.TrimSpace(fc) != m.targetClusterName {
+					remaining = append(remaining, fc)
+				}
+			}
+			m.cfg.Defaults.FederatedClusters = remaining
 		}
 		m.dirty = true
 		m.notice = fmt.Sprintf("Cluster '%s' deleted", m.targetClusterName)
@@ -837,22 +894,44 @@ func (m *menuModel) updateEditDefaultField(msg tea.KeyMsg) (tea.Model, tea.Cmd) 
 			if val != "" {
 				m.cfg.Defaults.Model = val
 				m.dirty = true
+				m.notice = ""
 			}
 		case fieldNamespace:
 			if val != "" {
 				m.cfg.Defaults.Namespace = val
 				m.dirty = true
+				m.notice = ""
 			}
 		case fieldHTTPPort:
-			if p, err := strconv.Atoi(val); err == nil && p > 0 {
-				m.cfg.Defaults.HTTPPort = p
-				m.dirty = true
+			p, err := strconv.Atoi(val)
+			if err != nil || p < 1 || p > 65535 {
+				m.notice = fmt.Sprintf("Invalid HTTP port %q: must be in 1..65535", val)
+				m.noticeType = "error"
+				return m, nil
 			}
+			if p == m.cfg.Defaults.GRPCPort {
+				m.notice = fmt.Sprintf("Invalid HTTP port %d: must differ from gRPC port (%d)", p, m.cfg.Defaults.GRPCPort)
+				m.noticeType = "error"
+				return m, nil
+			}
+			m.cfg.Defaults.HTTPPort = p
+			m.dirty = true
+			m.notice = ""
 		case fieldGRPCPort:
-			if p, err := strconv.Atoi(val); err == nil && p > 0 {
-				m.cfg.Defaults.GRPCPort = p
-				m.dirty = true
+			p, err := strconv.Atoi(val)
+			if err != nil || p < 1 || p > 65535 {
+				m.notice = fmt.Sprintf("Invalid gRPC port %q: must be in 1..65535", val)
+				m.noticeType = "error"
+				return m, nil
 			}
+			if p == m.cfg.Defaults.HTTPPort {
+				m.notice = fmt.Sprintf("Invalid gRPC port %d: must differ from HTTP port (%d)", p, m.cfg.Defaults.HTTPPort)
+				m.noticeType = "error"
+				return m, nil
+			}
+			m.cfg.Defaults.GRPCPort = p
+			m.dirty = true
+			m.notice = ""
 		}
 		m.refreshDefaultsItems()
 		m.state = stateEditDefaults
@@ -895,7 +974,12 @@ func (m *menuModel) updateConfirmExit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		switch m.confirmExitIdx {
 		case 0: // Save and exit
-			_ = SaveFileConfig(m.path, m.cfg)
+			if err := SaveFileConfig(m.path, m.cfg); err != nil {
+				m.notice = fmt.Sprintf("Failed to save: %v", err)
+				m.noticeType = "error"
+				return m, nil
+			}
+			m.dirty = false
 			return m, tea.Quit
 		case 1: // Discard and exit
 			return m, tea.Quit

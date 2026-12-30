@@ -70,6 +70,7 @@ func TestRegisterInitFlags(t *testing.T) {
 		t.Setenv("EPP_HTTP_PORT", "9191")
 		t.Setenv("EPP_GRPC_PORT", "9102")
 		t.Setenv("EPP_REPLICAS", "2")
+		t.Setenv("EPP_WORKER_WAIT_TIMEOUT_SEC", "45")
 		fs := flag.NewFlagSet("init", flag.ContinueOnError)
 		fs.SetOutput(io.Discard)
 		var opts initOptions
@@ -78,8 +79,8 @@ func TestRegisterInitFlags(t *testing.T) {
 		if err := fs.Parse(nil); err != nil {
 			t.Fatalf("unexpected parse error: %v", err)
 		}
-		if opts.httpPort != 9191 || opts.grpcPort != 9102 || opts.replicas != 2 {
-			t.Fatalf("got http=%d grpc=%d replicas=%d, want 9191/9102/2", opts.httpPort, opts.grpcPort, opts.replicas)
+		if opts.httpPort != 9191 || opts.grpcPort != 9102 || opts.replicas != 2 || opts.workerWaitTimeout != 45 {
+			t.Fatalf("got http=%d grpc=%d replicas=%d wait=%d, want 9191/9102/2/45", opts.httpPort, opts.grpcPort, opts.replicas, opts.workerWaitTimeout)
 		}
 	})
 
@@ -313,6 +314,55 @@ func TestResolveModelTestInferenceURL(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := resolveModelTestInferenceURL(tt.ep, tt.fallbackPort); got != tt.want {
 				t.Fatalf("resolveModelTestInferenceURL() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestReorderFlagArgs(t *testing.T) {
+	newFS := func() *flag.FlagSet {
+		fs := flag.NewFlagSet("model add", flag.ContinueOnError)
+		fs.SetOutput(io.Discard)
+		fs.Bool("force", false, "")
+		fs.Bool("verbose", false, "")
+		fs.String("namespace", "oscar-svc", "")
+		return fs
+	}
+
+	tests := []struct {
+		name      string
+		args      []string
+		wantFlags []string
+		wantPos   []string
+	}{
+		{
+			name:      "value_flag_after_positional",
+			args:      []string{"qwen2-5", "--namespace", "custom-ns"},
+			wantFlags: []string{"--namespace", "custom-ns"},
+			wantPos:   []string{"qwen2-5"},
+		},
+		{
+			name:      "bool_flag_does_not_consume_positional",
+			args:      []string{"--verbose", "qwen2-5", "--force"},
+			wantFlags: []string{"--verbose", "--force"},
+			wantPos:   []string{"qwen2-5"},
+		},
+		{
+			name:      "double_dash_stops_flag_parsing",
+			args:      []string{"--namespace", "custom-ns", "--", "--literal-model", "-other"},
+			wantFlags: []string{"--namespace", "custom-ns"},
+			wantPos:   []string{"--literal-model", "-other"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			gotFlags, gotPos := reorderFlagArgs(newFS(), tt.args)
+			if strings.Join(gotFlags, "|") != strings.Join(tt.wantFlags, "|") {
+				t.Fatalf("flags = %v, want %v", gotFlags, tt.wantFlags)
+			}
+			if strings.Join(gotPos, "|") != strings.Join(tt.wantPos, "|") {
+				t.Fatalf("positional = %v, want %v", gotPos, tt.wantPos)
 			}
 		})
 	}

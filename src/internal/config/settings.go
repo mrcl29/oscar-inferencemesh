@@ -78,6 +78,8 @@ type Settings struct {
 	FederatedClusters           []FederatedClusterConfig `json:"federated_clusters,omitempty"`
 	// federatedConfigErr defers federated config parse errors until Validate is called.
 	federatedConfigErr error
+	// fileConfigErr defers config file parse errors until Validate is called.
+	fileConfigErr error
 }
 
 // NormalizeInClusterOscarEndpoint maps host-local loopback or Kind ingress aliases
@@ -155,8 +157,12 @@ func (s Settings) Validate() error {
 	if s.WaitingQueueUpscaleThresh < 0 {
 		return fmt.Errorf("waiting_queue_upscale_threshold must be non-negative, got %d", s.WaitingQueueUpscaleThresh)
 	}
-	if s.WaitingQueueDownscaleThresh < 0 || s.WaitingQueueDownscaleThresh > s.WaitingQueueUpscaleThresh {
-		return fmt.Errorf("waiting_queue_downscale_threshold must be in [0, %d], got %d", s.WaitingQueueUpscaleThresh, s.WaitingQueueDownscaleThresh)
+	if s.WaitingQueueUpscaleThresh == 0 {
+		if s.WaitingQueueDownscaleThresh != 0 {
+			return fmt.Errorf("waiting_queue_downscale_threshold must be 0 when waiting_queue_upscale_threshold is 0 (disabled), got %d", s.WaitingQueueDownscaleThresh)
+		}
+	} else if s.WaitingQueueDownscaleThresh < 0 || s.WaitingQueueDownscaleThresh >= s.WaitingQueueUpscaleThresh {
+		return fmt.Errorf("waiting_queue_downscale_threshold must be in [0, %d), got %d", s.WaitingQueueUpscaleThresh, s.WaitingQueueDownscaleThresh)
 	}
 	if s.ScaleUpCooldown < 0 {
 		return fmt.Errorf("scale_up_cooldown must be non-negative, got %v", s.ScaleUpCooldown)
@@ -169,6 +175,9 @@ func (s Settings) Validate() error {
 	}
 	if s.LeaderElectionEnabled && strings.TrimSpace(s.LeaderElectionLeaseName) == "" {
 		return fmt.Errorf("leader_election_lease_name must not be empty when leader_election_enabled is true")
+	}
+	if s.fileConfigErr != nil {
+		return s.fileConfigErr
 	}
 	if s.federatedConfigErr != nil {
 		return s.federatedConfigErr
@@ -281,9 +290,13 @@ func FromEnv() Settings {
 	oscarAuthToken := ""
 	var federatedClusters []FederatedClusterConfig
 	var federatedConfigErr error
+	var fileConfigErr error
 
 	// 2. Overlay persistent file config if present (read-only so EPP works with readOnlyRootFilesystem)
-	if fileCfg, err := LoadFileConfigIfExists(""); err == nil && fileCfg != nil {
+	fileCfg, fileErr := LoadFileConfigIfExists("")
+	if fileErr != nil {
+		fileConfigErr = fileErr
+	} else if fileCfg != nil {
 		if fileCfg.Defaults.Model != "" {
 			model = fileCfg.Defaults.Model
 		}
@@ -351,6 +364,7 @@ func FromEnv() Settings {
 			oscarAuthPassword = cluster.AuthPassword
 			oscarAuthToken = cluster.AuthToken
 		}
+		effectiveClusterID := envOrDefault("OSCAR_CLUSTER_ID", oscarClusterID)
 		if len(fileCfg.Defaults.FederatedClusters) > 0 {
 			for _, rawName := range fileCfg.Defaults.FederatedClusters {
 				name := strings.TrimSpace(rawName)
@@ -359,7 +373,7 @@ func FromEnv() Settings {
 					federatedConfigErr = fmt.Errorf("federated_clusters references unknown cluster %q in config file", name)
 					break
 				}
-				isLocal := name == fileCfg.CurrentCluster &&
+				isLocal := name == effectiveClusterID &&
 					strings.TrimSpace(cl.KubeAPIServer) == "" &&
 					strings.TrimSpace(cl.KubeContext) == "" &&
 					strings.TrimSpace(cl.KubeconfigPath) == ""
@@ -457,6 +471,7 @@ func FromEnv() Settings {
 		PodName:                     podName,
 		FederatedClusters:           federatedClusters,
 		federatedConfigErr:          federatedConfigErr,
+		fileConfigErr:               fileConfigErr,
 	}
 }
 
@@ -477,14 +492,22 @@ func secondsToDuration(sec float64) time.Duration {
 	return time.Duration(sec * float64(time.Second))
 }
 
-// envBoolOrDefault reads key as a boolean ("true" or "1" evaluates to true),
-// returning fallback when unset or empty.
+// envBoolOrDefault parses environment variable key with strconv.ParseBool after
+// trimming whitespace, returning fallback when unset, empty, or malformed.
 func envBoolOrDefault(key string, fallback bool) bool {
 	val, ok := os.LookupEnv(key)
-	if !ok || val == "" {
+	if !ok {
 		return fallback
 	}
-	return val == "true" || val == "1"
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return fallback
+	}
+	parsed, err := strconv.ParseBool(trimmed)
+	if err != nil {
+		return fallback
+	}
+	return parsed
 }
 
 // envOrDefault returns the value of environment variable key, or fallback when unset or empty.

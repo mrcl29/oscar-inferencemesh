@@ -160,7 +160,11 @@ func (r FederatedDiscoveryResult) FailedClusterSummary() string {
 
 // SocketAddress returns the host:port target expected by Envoy routing headers.
 func (w WorkerEndpoint) SocketAddress() string {
-	return w.Address + ":" + itoa(w.Port)
+	addr := w.Address
+	if strings.Contains(addr, ":") && !(strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]")) {
+		addr = "[" + addr + "]"
+	}
+	return addr + ":" + itoa(w.Port)
 }
 
 // EndpointMetrics holds real-time saturation and queue telemetry scraped from a vLLM worker.
@@ -269,17 +273,20 @@ func itoa(v int) string {
 	if v == 0 {
 		return "0"
 	}
-	neg := false
-	if v < 0 {
-		neg = true
-		v = -v
+	neg := v < 0
+	var u uint64
+	if neg {
+		// Compute magnitude via -(v+1)+1 to avoid signed overflow at math.MinInt.
+		u = uint64(-(v + 1)) + 1
+	} else {
+		u = uint64(v)
 	}
 	var buf [20]byte
 	i := len(buf)
-	for v > 0 {
+	for u > 0 {
 		i--
-		buf[i] = byte('0' + v%10)
-		v /= 10
+		buf[i] = byte('0' + u%10)
+		u /= 10
 	}
 	if neg {
 		i--

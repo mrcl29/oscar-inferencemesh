@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 
 	"gopkg.in/yaml.v3"
 )
@@ -13,8 +14,8 @@ import (
 type ClusterConfig struct {
 	Endpoint       string `yaml:"endpoint" json:"endpoint"`
 	AuthUser       string `yaml:"auth_user,omitempty" json:"auth_user,omitempty"`
-	AuthPassword   string `yaml:"auth_password,omitempty" json:"auth_password,omitempty"`
-	AuthToken      string `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
+	AuthPassword   string `yaml:"auth_password,omitempty" json:"-"`
+	AuthToken      string `yaml:"auth_token,omitempty" json:"-"`
 	SSLVerify      bool   `yaml:"ssl_verify" json:"ssl_verify"`
 	KubeAPIServer  string `yaml:"kube_api_server,omitempty" json:"kube_api_server,omitempty"`
 	KubeContext    string `yaml:"kube_context,omitempty" json:"kube_context,omitempty"`
@@ -262,12 +263,19 @@ func (c *FileConfig) ImportFromOscarCLI(path string) error {
 }
 
 // GetActiveCluster returns the currently active ClusterConfig.
+// When CurrentCluster is empty, it deterministically selects the alphabetically first cluster.
 func (c *FileConfig) GetActiveCluster() (string, ClusterConfig, bool) {
 	if c.CurrentCluster == "" {
-		for name, cl := range c.Clusters {
-			return name, cl, true
+		if len(c.Clusters) == 0 {
+			return "", ClusterConfig{}, false
 		}
-		return "", ClusterConfig{}, false
+		names := make([]string, 0, len(c.Clusters))
+		for name := range c.Clusters {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		first := names[0]
+		return first, c.Clusters[first], true
 	}
 	cl, ok := c.Clusters[c.CurrentCluster]
 	return c.CurrentCluster, cl, ok

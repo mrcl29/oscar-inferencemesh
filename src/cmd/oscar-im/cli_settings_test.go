@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"flag"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -55,22 +56,22 @@ func TestBuildCLISettings(t *testing.T) {
 	}
 
 	tests := []struct {
-		name           string
-		env            map[string]string
-		endpoint       string
-		clusterID      string
-		modelName      string
-		namespace      string
-		backendPort    int
-		wantEndpoint   string
-		wantClusterID  string
-		wantModel      string
-		wantNamespace  string
-		wantPort       int
-		wantUser       string
-		wantPassword   string
-		wantToken      string
-		wantVerifySSL  bool
+		name          string
+		env           map[string]string
+		endpoint      string
+		clusterID     string
+		modelName     string
+		namespace     string
+		backendPort   int
+		wantEndpoint  string
+		wantClusterID string
+		wantModel     string
+		wantNamespace string
+		wantPort      int
+		wantUser      string
+		wantPassword  string
+		wantToken     string
+		wantVerifySSL bool
 	}{
 		{
 			name:          "preserves active cluster auth and tls when cli overrides routing fields",
@@ -111,7 +112,7 @@ func TestBuildCLISettings(t *testing.T) {
 		{
 			name:          "non-active cluster loads its own auth and tls settings",
 			clusterID:     "remote",
-			wantEndpoint:  "http://localhost.direct",
+			wantEndpoint:  "https://remote.example",
 			wantClusterID: "remote",
 			wantModel:     "qwen2-5-05b-instruct",
 			wantNamespace: "oscar-svc",
@@ -227,4 +228,52 @@ func TestBuildCLISettingsAuthenticatesControlPlane(t *testing.T) {
 	if status.Error != "" {
 		t.Fatalf("expected empty Error, got %q", status.Error)
 	}
+}
+
+func TestResolveCLIEndpointArg(t *testing.T) {
+	cfg := config.DefaultFileConfig()
+	cfg.CurrentCluster = "local"
+	cfg.Clusters = map[string]config.ClusterConfig{
+		"local":  {Endpoint: "http://localhost.direct"},
+		"remote": {Endpoint: "https://remote.example"},
+	}
+
+	t.Run("clears default endpoint when switching to non-active cluster implicitly", func(t *testing.T) {
+		t.Setenv("OSCAR_ENDPOINT", "")
+		fs := flag.NewFlagSet("status", flag.ContinueOnError)
+		var ep string
+		fs.StringVar(&ep, "oscar-endpoint", "http://localhost.direct", "")
+		if err := fs.Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveCLIEndpointArg(fs, ep, "remote", cfg); got != "" {
+			t.Fatalf("resolveCLIEndpointArg() = %q, want empty string", got)
+		}
+	})
+
+	t.Run("preserves explicit --oscar-endpoint flag for non-active cluster", func(t *testing.T) {
+		t.Setenv("OSCAR_ENDPOINT", "")
+		fs := flag.NewFlagSet("status", flag.ContinueOnError)
+		var ep string
+		fs.StringVar(&ep, "oscar-endpoint", "http://localhost.direct", "")
+		if err := fs.Parse([]string{"--oscar-endpoint", "https://custom.example"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveCLIEndpointArg(fs, ep, "remote", cfg); got != "https://custom.example" {
+			t.Fatalf("resolveCLIEndpointArg() = %q, want https://custom.example", got)
+		}
+	})
+
+	t.Run("preserves OSCAR_ENDPOINT env var for non-active cluster", func(t *testing.T) {
+		t.Setenv("OSCAR_ENDPOINT", "https://env.example")
+		fs := flag.NewFlagSet("status", flag.ContinueOnError)
+		var ep string
+		fs.StringVar(&ep, "oscar-endpoint", "https://env.example", "")
+		if err := fs.Parse(nil); err != nil {
+			t.Fatal(err)
+		}
+		if got := resolveCLIEndpointArg(fs, ep, "remote", cfg); got != "https://env.example" {
+			t.Fatalf("resolveCLIEndpointArg() = %q, want https://env.example", got)
+		}
+	})
 }

@@ -80,18 +80,12 @@ func (c *ColdStartCoordinator) Trigger(
 	}
 	if !c.lastAttemptAt.IsZero() && c.cooldown > 0 && now.Sub(c.lastAttemptAt) < c.cooldown {
 		lastErr := c.lastErr
+		failures := c.consecutiveFailures
 		c.mu.Unlock()
-		// Note: c.consecutiveFailures is read outside c.mu here; preserved as-is to avoid logic changes.
-		if lastErr != "" && c.consecutiveFailures >= c.maxRetries {
+		if lastErr != "" && failures >= c.maxRetries {
 			return false, errString(lastErr)
 		}
 		return false, nil
-	}
-	// Note: unreachable duplicate guard retained as-is for comment-only scope.
-	if c.consecutiveFailures >= c.maxRetries && !c.lastAttemptAt.IsZero() && c.cooldown > 0 && now.Sub(c.lastAttemptAt) < c.cooldown {
-		lastErr := c.lastErr
-		c.mu.Unlock()
-		return false, errString(lastErr)
 	}
 
 	c.inFlight = true

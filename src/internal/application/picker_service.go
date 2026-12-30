@@ -10,6 +10,7 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,6 +27,9 @@ var (
 
 // WaitForReadyEndpoints polls discovery until at least one ready endpoint appears or the wait expires.
 func WaitForReadyEndpoints(ctx context.Context, timeout, interval time.Duration, discover func(context.Context) ([]domain.WorkerEndpoint, error)) ([]domain.WorkerEndpoint, error) {
+	if interval <= 0 {
+		interval = 50 * time.Millisecond
+	}
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -55,7 +59,7 @@ func WaitForReadyEndpoints(ctx context.Context, timeout, interval time.Duration,
 		if err == nil {
 			sawSuccess = true
 			lastErr = nil
-		} else if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		} else if !errors.Is(err, context.Canceled) && (!errors.Is(err, context.DeadlineExceeded) || waitCtx.Err() == nil) {
 			lastErr = err
 		}
 		if waitCtx.Err() != nil {
@@ -267,10 +271,14 @@ func (s *ActiveSelector) SelectEndpoint(
 		if !ok || !isMetricValidAndFresh(m, now, s.maxMetricsAge) {
 			continue
 		}
+		score := scoreEndpoint(s.mode, m, s.weights)
+		if math.IsNaN(score) || math.IsInf(score, 0) {
+			continue
+		}
 		scored = append(scored, scoredEndpoint{
 			endpoint: ep,
 			metrics:  m,
-			score:    scoreEndpoint(s.mode, m, s.weights),
+			score:    score,
 		})
 	}
 
@@ -278,6 +286,8 @@ func (s *ActiveSelector) SelectEndpoint(
 	var reason string
 	telemetryState := "fresh"
 
+	var chosen scoredEndpoint
+	var hasChosen bool
 	if len(scored) > 0 {
 		bestScore := scored[0].score
 		for _, item := range scored[1:] {
@@ -293,8 +303,14 @@ func (s *ActiveSelector) SelectEndpoint(
 				tied = append(tied, item)
 			}
 		}
-		idx := int(atomic.AddUint64(&s.rrCounter, 1)-1) % len(tied)
-		chosen := tied[idx]
+		if len(tied) > 0 {
+			idx := int((atomic.AddUint64(&s.rrCounter, 1) - 1) % uint64(len(tied)))
+			chosen = tied[idx]
+			hasChosen = true
+		}
+	}
+
+	if hasChosen {
 		selected = chosen.endpoint
 		clusterLabel := ""
 		if selected.ClusterID != "" {
@@ -315,7 +331,7 @@ func (s *ActiveSelector) SelectEndpoint(
 		)
 	} else {
 		telemetryState = "fallback_rr"
-		idx := int(atomic.AddUint64(&s.rrCounter, 1)-1) % len(ready)
+		idx := int((atomic.AddUint64(&s.rrCounter, 1) - 1) % uint64(len(ready)))
 		selected = ready[idx]
 		clusterLabel := ""
 		if selected.ClusterID != "" {
@@ -475,6 +491,18 @@ func (s *EndpointPickerService) ProcessRequest(
 	ctx context.Context,
 	reqCtx domain.InferenceRequestContext,
 ) domain.RoutingDecision {
+	if strings.TrimSpace(reqCtx.Model) == "" {
+		return domain.RoutingDecision{
+			RequestID: reqCtx.RequestID,
+			Model:     reqCtx.Model,
+			Reason:    "invalid_model: model name must not be empty",
+			ResponseHeaders: map[string]string{
+				"x-oscar-epp-verified":   "false",
+				"x-oscar-epp-request-id": reqCtx.RequestID,
+			},
+			DecidedAt: time.Now().UTC(),
+		}
+	}
 	var endpoints []domain.WorkerEndpoint
 	if s.waitTimeout > 0 {
 		var err error
@@ -571,6 +599,13 @@ func (s *EndpointPickerService) GetVerificationState() PickerVerificationState {
 	var last *domain.RoutingDecision
 	if len(s.history) > 0 {
 		copyLast := s.history[len(s.history)-1]
+		if copyLast.ResponseHeaders != nil {
+			headersCopy := make(map[string]string, len(copyLast.ResponseHeaders))
+			for k, v := range copyLast.ResponseHeaders {
+				headersCopy[k] = v
+			}
+			copyLast.ResponseHeaders = headersCopy
+		}
 		last = &copyLast
 	}
 

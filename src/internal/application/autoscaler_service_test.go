@@ -2,7 +2,9 @@ package application_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -898,6 +900,20 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 	ep1 := domain.WorkerEndpoint{Name: "w1", Address: "10.0.0.1", Port: 8000, ModelName: "qwen2-5-05b-instruct", Ready: true}
 
 	t.Run("slow_cold_start_warmup_gets_full_grace_period_after_ready", func(t *testing.T) {
+		// Start near wall clock so ColdStartCoordinator's timestamp stays consistent with the fake clock.
+		var clockMu sync.Mutex
+		now := time.Now().UTC()
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
 		osc := &perModelOscar{
 			services: map[string]*domain.OscarServiceSummary{
 				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
@@ -911,10 +927,12 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 			KVCacheDownscaleThreshold: 0.30,
 			WaitingQueueUpscaleThresh: 5,
 			ScaleUpCooldown:           0,
-			ScaleDownCooldown:         150 * time.Millisecond,
+			ScaleDownCooldown:         120 * time.Second,
 			MetricsMaxAge:             30 * time.Second,
 		})
+		policy.SetClock(clock)
 		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetClock(clock)
 		orch.SetWorkloadScaler(scaler)
 		orch.SetColdStartCoordinator(application.NewColdStartCoordinator(30*time.Second, 3))
 
@@ -923,14 +941,14 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 			t.Fatalf("RequestColdStart failed: %v", err)
 		}
 		// Simulate slow warmup exceeding ScaleDownCooldown while still at 0 ready workers.
-		time.Sleep(180 * time.Millisecond)
+		advance(180 * time.Second)
 
 		// Worker finally becomes Ready with idle metrics -> MUST get full grace period (no immediate scale-down).
 		disc.mu.Lock()
 		disc.endpoints["qwen2-5-05b-instruct"] = []domain.WorkerEndpoint{ep1}
 		disc.mu.Unlock()
 		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
-			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock(),
 		}
 
 		dec := orch.ReconcileOnce(context.Background())
@@ -942,9 +960,9 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 		}
 
 		// After grace period elapses with worker still idle -> scales down 1 -> 0.
-		time.Sleep(170 * time.Millisecond)
+		advance(121 * time.Second)
 		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
-			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock(),
 		}
 		dec = orch.ReconcileOnce(context.Background())
 		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
@@ -953,6 +971,20 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 	})
 
 	t.Run("request_activity_resets_idle_grace_period", func(t *testing.T) {
+		// Start near wall clock so ColdStartCoordinator's timestamp stays consistent with the fake clock.
+		var clockMu sync.Mutex
+		now := time.Now().UTC()
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
 		osc := &perModelOscar{
 			services: map[string]*domain.OscarServiceSummary{
 				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
@@ -962,17 +994,19 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{"qwen2-5-05b-instruct": {ep1}}}
 		metricsMap := &stubMetrics{
 			metrics: map[string]domain.EndpointMetrics{
-				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC()},
+				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock()},
 			},
 		}
 		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
 			KVCacheUpscaleThreshold:   0.80,
 			KVCacheDownscaleThreshold: 0.30,
 			WaitingQueueUpscaleThresh: 5,
-			ScaleDownCooldown:         150 * time.Millisecond,
+			ScaleDownCooldown:         120 * time.Second,
 			MetricsMaxAge:             30 * time.Second,
 		})
+		policy.SetClock(clock)
 		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetClock(clock)
 		orch.SetWorkloadScaler(scaler)
 
 		orch.RecordRequestActivity("qwen2-5-05b-instruct")
@@ -981,9 +1015,9 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 			t.Fatalf("expected scale_down suppressed by idle grace period after request activity, got %+v", dec)
 		}
 
-		time.Sleep(170 * time.Millisecond)
+		advance(121 * time.Second)
 		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
-			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock(),
 		}
 		dec = orch.ReconcileOnce(context.Background())
 		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
@@ -992,6 +1026,20 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 	})
 
 	t.Run("active_metrics_running_or_waiting_reset_idle_grace_period", func(t *testing.T) {
+		// Start near wall clock so ColdStartCoordinator's timestamp stays consistent with the fake clock.
+		var clockMu sync.Mutex
+		now := time.Now().UTC()
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
 		osc := &perModelOscar{
 			services: map[string]*domain.OscarServiceSummary{
 				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
@@ -1001,17 +1049,19 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{"qwen2-5-05b-instruct": {ep1}}}
 		metricsMap := &stubMetrics{
 			metrics: map[string]domain.EndpointMetrics{
-				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.05, WaitingRequests: 0, RunningRequests: 1, Reachable: true, ScrapedAt: time.Now().UTC()},
+				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.05, WaitingRequests: 0, RunningRequests: 1, Reachable: true, ScrapedAt: clock()},
 			},
 		}
 		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
 			KVCacheUpscaleThreshold:   0.80,
 			KVCacheDownscaleThreshold: 0.30,
 			WaitingQueueUpscaleThresh: 5,
-			ScaleDownCooldown:         150 * time.Millisecond,
+			ScaleDownCooldown:         120 * time.Second,
 			MetricsMaxAge:             30 * time.Second,
 		})
+		policy.SetClock(clock)
 		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetClock(clock)
 		orch.SetWorkloadScaler(scaler)
 
 		// Active request in metrics records activity.
@@ -1019,20 +1069,186 @@ func TestAutoscalerOrchestrator_ScaleDownGracePeriodAfterReadinessAndActivity(t 
 
 		// Immediately idle -> must still be suppressed by grace period.
 		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
-			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock(),
 		}
 		dec := orch.ReconcileOnce(context.Background())
 		if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "idle grace period") {
 			t.Fatalf("expected scale_down suppressed by idle grace period after active metrics, got %+v", dec)
 		}
 
-		time.Sleep(170 * time.Millisecond)
+		advance(121 * time.Second)
 		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
-			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: time.Now().UTC(),
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock(),
 		}
 		dec = orch.ReconcileOnce(context.Background())
 		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
 			t.Fatalf("expected scale_down 1->0 after active metrics grace period elapsed, got %+v", dec)
 		}
 	})
+
+	t.Run("first_tick_seeds_grace_period_and_stale_active_metrics_ignored", func(t *testing.T) {
+		// Start near wall clock so ColdStartCoordinator's timestamp stays consistent with the fake clock.
+		var clockMu sync.Mutex
+		now := time.Now().UTC()
+		clock := func() time.Time {
+			clockMu.Lock()
+			defer clockMu.Unlock()
+			return now
+		}
+		advance := func(d time.Duration) {
+			clockMu.Lock()
+			now = now.Add(d)
+			clockMu.Unlock()
+		}
+
+		osc := &perModelOscar{
+			services: map[string]*domain.OscarServiceSummary{
+				"qwen2-5-05b-instruct": {Name: "qwen2-5-05b-instruct", MinReplicas: 0, MaxReplicas: 2, ScaleBoundsConfigured: true, ScaleSource: "model_serving.llm_inference"},
+			},
+		}
+		scaler := &recordingWorkloadScaler{}
+		disc := &perModelDiscovery{endpoints: map[string][]domain.WorkerEndpoint{"qwen2-5-05b-instruct": {ep1}}}
+		metricsMap := &stubMetrics{
+			metrics: map[string]domain.EndpointMetrics{
+				ep1.Key(): {EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock()},
+			},
+		}
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   0.80,
+			KVCacheDownscaleThreshold: 0.30,
+			WaitingQueueUpscaleThresh: 5,
+			ScaleDownCooldown:         120 * time.Second,
+			MetricsMaxAge:             30 * time.Second,
+		})
+		policy.SetClock(clock)
+		orch := application.NewAutoscalerOrchestrator("qwen2-5-05b-instruct", disc, metricsMap, policy, osc)
+		orch.SetClock(clock)
+		orch.SetWorkloadScaler(scaler)
+
+		// First tick sees readyCount=1 with idle metrics -> must seed grace period and NOT scale down.
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionNoOp || !strings.Contains(dec.Reason, "idle grace period") {
+			t.Fatalf("expected first tick to respect idle grace period, got %+v", dec)
+		}
+
+		// Advance past grace period; send stale active metric -> must NOT refresh lastActiveAt.
+		advance(121 * time.Second)
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 5, RunningRequests: 2, Reachable: true, ScrapedAt: clock().Add(-60 * time.Second),
+		}
+		dec = orch.ReconcileOnce(context.Background())
+		if strings.Contains(dec.Reason, "idle grace period") {
+			t.Fatalf("stale active metric must not refresh grace period, got %+v", dec)
+		}
+		// Now present fresh idle metric -> must scale down immediately without another cooldown window.
+		metricsMap.metrics[ep1.Key()] = domain.EndpointMetrics{
+			EndpointName: ep1.Name, KVCacheUsagePerc: 0.01, WaitingRequests: 0, RunningRequests: 0, Reachable: true, ScrapedAt: clock(),
+		}
+		dec = orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionScaleDown || dec.DesiredReplicas != 0 || !dec.Applied {
+			t.Fatalf("expected scale_down after stale active metric did not refresh grace period, got %+v", dec)
+		}
+	})
+}
+
+func TestColdStartCoordinator_ConcurrentTriggerMaxRetriesAndMarkReady(t *testing.T) {
+	// maxRetries=1 so the very first failure arms the cooldown + lastErr branch
+	// while concurrent Trigger() and MarkReady() calls race on consecutiveFailures.
+	coord := application.NewColdStartCoordinator(time.Minute, 1)
+	applyErr := errors.New("provision failed")
+
+	// Prime first failure to enter cooldown at consecutiveFailures == maxRetries.
+	if triggered, err := coord.Trigger(context.Background(), "m", 1, domain.WorkerLifecycleSnapshot{State: domain.WorkerLifecycleAbsent}, func(context.Context, domain.ScalingDecision) error {
+		return applyErr
+	}); !triggered || !errors.Is(err, applyErr) {
+		t.Fatalf("priming Trigger() = (%v, %v), want (true, %v)", triggered, err, applyErr)
+	}
+	if _, err := coord.Trigger(context.Background(), "m", 1, domain.WorkerLifecycleSnapshot{State: domain.WorkerLifecycleAbsent}, func(context.Context, domain.ScalingDecision) error {
+		return nil
+	}); !errors.Is(err, applyErr) && (err == nil || err.Error() != applyErr.Error()) {
+		t.Fatalf("expected cooled-down maxRetries error %q, got %v", applyErr, err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = coord.Trigger(context.Background(), "m", 1, domain.WorkerLifecycleSnapshot{State: domain.WorkerLifecycleAbsent}, func(context.Context, domain.ScalingDecision) error {
+				return applyErr
+			})
+		}()
+		go func() {
+			defer wg.Done()
+			coord.MarkReady()
+		}()
+	}
+	wg.Wait()
+}
+
+func TestAutoscalerOrchestrator_NoOpSkipsColdStart(t *testing.T) {
+	osc := &recordingOscar{getErr: errors.New("should not be called")}
+	scaler := &recordingWorkloadScaler{}
+	orch := application.NewAutoscalerOrchestrator("m", &stubDiscovery{}, &stubMetrics{}, application.NewNoOpAutoscalerPolicy(), osc)
+	orch.SetWorkloadScaler(scaler)
+
+	if err := orch.RequestColdStart(context.Background(), "m"); err != nil {
+		t.Fatalf("expected no_op RequestColdStart to return nil, got %v", err)
+	}
+	if osc.calls() != 0 || len(scaler.snapshot()) != 0 {
+		t.Fatalf("expected no mutations in no_op cold start, osc=%d scaler=%d", osc.calls(), len(scaler.snapshot()))
+	}
+}
+
+func TestNoOpAutoscalerPolicy_FiltersReadyAndSkipsInvalidMetrics(t *testing.T) {
+	now := time.Now().UTC()
+	epReadyValid := domain.WorkerEndpoint{Name: "w-valid", Address: "10.0.0.1", Port: 8000, Ready: true}
+	epReadyNaN := domain.WorkerEndpoint{Name: "w-nan", Address: "10.0.0.2", Port: 8000, Ready: true}
+	epReadyInf := domain.WorkerEndpoint{Name: "w-inf", Address: "10.0.0.3", Port: 8000, Ready: true}
+	epReadyNeg := domain.WorkerEndpoint{Name: "w-neg", Address: "10.0.0.4", Port: 8000, Ready: true}
+	epUnready := domain.WorkerEndpoint{Name: "w-unready", Address: "10.0.0.5", Port: 8000, Ready: false}
+
+	metrics := map[string]domain.EndpointMetrics{
+		epReadyValid.Key(): {EndpointKey: epReadyValid.Key(), KVCacheUsagePerc: 0.4, WaitingRequests: 2, Reachable: true, ScrapedAt: now},
+		epReadyNaN.Key():   {EndpointKey: epReadyNaN.Key(), KVCacheUsagePerc: math.NaN(), WaitingRequests: 1, Reachable: true, ScrapedAt: now},
+		epReadyInf.Key():   {EndpointKey: epReadyInf.Key(), KVCacheUsagePerc: math.Inf(1), WaitingRequests: 1, Reachable: true, ScrapedAt: now},
+		epReadyNeg.Key():   {EndpointKey: epReadyNeg.Key(), KVCacheUsagePerc: 0.2, WaitingRequests: -3, Reachable: true, ScrapedAt: now},
+		epUnready.Key():    {EndpointKey: epUnready.Key(), KVCacheUsagePerc: 0.99, WaitingRequests: 99, Reachable: true, ScrapedAt: now},
+	}
+
+	dec := application.NewNoOpAutoscalerPolicy().Evaluate(
+		"m",
+		[]domain.WorkerEndpoint{epReadyValid, epReadyNaN, epReadyInf, epReadyNeg, epUnready},
+		metrics,
+		domain.ScaleBounds{},
+	)
+	if dec.CurrentReplicas != 4 {
+		t.Fatalf("expected 4 ready replicas (unready excluded), got %d", dec.CurrentReplicas)
+	}
+	if dec.AvgKVCachePerc != 0.4 || dec.TotalWaitingRequests != 2 {
+		t.Fatalf("expected only valid ready metric aggregated (kv=0.4, waiting=2), got kv=%v waiting=%d", dec.AvgKVCachePerc, dec.TotalWaitingRequests)
+	}
+	if _, err := json.Marshal(dec); err != nil {
+		t.Fatalf("decision must be JSON-marshalable, got error: %v", err)
+	}
+}
+
+func TestActiveAutoscalerPolicy_ZeroQueueThresholdDisablesQueueUpscale(t *testing.T) {
+	now := time.Now().UTC()
+	ep1 := domain.WorkerEndpoint{Name: "w1", Address: "10.0.0.1", Port: 8000, Ready: true}
+	policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+		KVCacheUpscaleThreshold:     0.80,
+		KVCacheDownscaleThreshold:   0.30,
+		WaitingQueueUpscaleThresh:   0,
+		WaitingQueueDownscaleThresh: 0,
+		MetricsMaxAge:               10 * time.Second,
+	})
+	bounds := domain.ScaleBounds{MinReplicas: 0, MaxReplicas: 3, Configured: true}
+
+	dec := policy.Evaluate("m", []domain.WorkerEndpoint{ep1}, map[string]domain.EndpointMetrics{
+		"w1": {EndpointName: "w1", KVCacheUsagePerc: 0.10, WaitingRequests: 10, RunningRequests: 1, Reachable: true, ScrapedAt: now},
+	}, bounds)
+	if dec.Action == domain.ScalingActionScaleUp {
+		t.Fatalf("WaitingQueueUpscaleThresh=0 must disable queue-triggered upscale, got %+v", dec)
+	}
 }

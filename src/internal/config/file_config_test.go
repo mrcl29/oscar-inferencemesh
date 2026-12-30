@@ -1,11 +1,14 @@
 package config_test
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
+	"gopkg.in/yaml.v3"
 )
 
 func TestFileConfigCreateAndLoad(t *testing.T) {
@@ -103,5 +106,60 @@ func TestLoadFileConfigIfExists_DoesNotCreateMissingFile(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Dir(missingDir)); !os.IsNotExist(statErr) {
 		t.Fatalf("expected parent directory not to be created, stat err = %v", statErr)
+	}
+}
+
+func TestClusterConfigJSONRedactsSecrets(t *testing.T) {
+	cl := config.ClusterConfig{
+		Endpoint:     "https://oscar.example.com",
+		AuthUser:     "admin",
+		AuthPassword: "super-secret-password",
+		AuthToken:    "super-secret-token",
+		KubeToken:    "super-secret-kube-token",
+		SSLVerify:    true,
+	}
+
+	rawJSON, err := json.Marshal(cl)
+	if err != nil {
+		t.Fatalf("json.Marshal failed: %v", err)
+	}
+	jsonText := string(rawJSON)
+	for _, secret := range []string{"super-secret-password", "super-secret-token", "super-secret-kube-token", "auth_password", "auth_token", "kube_token"} {
+		if strings.Contains(jsonText, secret) {
+			t.Fatalf("JSON output leaked %q: %s", secret, jsonText)
+		}
+	}
+
+	rawYAML, err := yaml.Marshal(cl)
+	if err != nil {
+		t.Fatalf("yaml.Marshal failed: %v", err)
+	}
+	yamlText := string(rawYAML)
+	for _, secret := range []string{"super-secret-password", "super-secret-token"} {
+		if !strings.Contains(yamlText, secret) {
+			t.Fatalf("YAML output should preserve %q: %s", secret, yamlText)
+		}
+	}
+}
+
+func TestGetActiveClusterDeterministicWhenEmpty(t *testing.T) {
+	emptyCfg := &config.FileConfig{Clusters: map[string]config.ClusterConfig{}}
+	if name, _, ok := emptyCfg.GetActiveCluster(); ok || name != "" {
+		t.Fatalf("expected empty map to return ok=false, got name=%q ok=%v", name, ok)
+	}
+
+	cfg := &config.FileConfig{
+		CurrentCluster: "",
+		Clusters: map[string]config.ClusterConfig{
+			"zeta":  {Endpoint: "https://zeta.example"},
+			"alpha": {Endpoint: "https://alpha.example"},
+			"mid":   {Endpoint: "https://mid.example"},
+		},
+	}
+	for i := 0; i < 20; i++ {
+		name, cl, ok := cfg.GetActiveCluster()
+		if !ok || name != "alpha" || cl.Endpoint != "https://alpha.example" {
+			t.Fatalf("iteration %d: expected alpha, got name=%q endpoint=%q ok=%v", i, name, cl.Endpoint, ok)
+		}
 	}
 }

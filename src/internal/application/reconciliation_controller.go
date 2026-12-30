@@ -103,7 +103,8 @@ func (c *ReconciliationController) Start(ctx context.Context) {
 	var electorDone chan struct{}
 	if elector != nil {
 		electorDone = make(chan struct{})
-		c.orchestrator.SetLeadershipState(true, elector.IsLeader(), c.currentLeaderIdentity(elector, elector.IsLeader()))
+		isLeader := elector.IsLeader()
+		c.orchestrator.SetLeadershipState(true, isLeader, c.currentLeaderIdentity(elector, isLeader))
 		go func() {
 			defer close(electorDone)
 			elector.Run(runCtx)
@@ -114,6 +115,15 @@ func (c *ReconciliationController) Start(ctx context.Context) {
 
 	go func() {
 		defer close(done)
+		defer func() {
+			c.mu.Lock()
+			if c.done == done {
+				c.started = false
+				c.cancel = nil
+				c.done = nil
+			}
+			c.mu.Unlock()
+		}()
 		defer c.orchestrator.SetControllerRunning(false)
 		// Wait for the elector goroutine to exit before closing done so that Stop()
 		// does not return while lease release or shutdown cleanup is still in flight.
@@ -122,6 +132,9 @@ func (c *ReconciliationController) Start(ctx context.Context) {
 				<-electorDone
 			}
 		}()
+		// Registered after waiting on electorDone so LIFO cancels runCtx first,
+		// preventing deadlock if tickCh closes before the parent context is canceled.
+		defer cancel()
 
 		ch, stop := c.tickCh(c.interval)
 		defer stop()
@@ -165,9 +178,6 @@ func (c *ReconciliationController) Stop() {
 	c.mu.Lock()
 	cancel := c.cancel
 	done := c.done
-	c.started = false
-	c.cancel = nil
-	c.done = nil
 	c.mu.Unlock()
 
 	if cancel != nil {

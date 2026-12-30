@@ -363,3 +363,56 @@ func TestActiveSelector_MultiClusterIdenticalPodNamesNoCollision(t *testing.T) {
 		t.Fatalf("expected header x-oscar-epp-selected-cluster=cluster-b, got %+v", d.ResponseHeaders)
 	}
 }
+
+func TestActiveSelector_SkipsNonFiniteScoresAndFallsBackRR(t *testing.T) {
+	now := time.Now().UTC()
+	endpoints := []domain.WorkerEndpoint{
+		{Name: "worker-a", Address: "10.0.0.1", Port: 8000, Ready: true},
+		{Name: "worker-b", Address: "10.0.0.2", Port: 8000, Ready: true},
+	}
+	overflowMetrics := map[string]domain.EndpointMetrics{
+		"worker-a": {EndpointName: "worker-a", KVCacheUsagePerc: math.MaxFloat64, Reachable: true, ScrapedAt: now},
+		"worker-b": {EndpointName: "worker-b", KVCacheUsagePerc: math.MaxFloat64, Reachable: true, ScrapedAt: now},
+	}
+	sel := application.NewActiveSelectorWithWeights(
+		domain.RoutingModeCompositeScore,
+		10*time.Second,
+		application.CompositeWeights{KV: 2.0, Waiting: 0, Running: 0},
+	)
+	d1 := sel.SelectEndpoint(domain.InferenceRequestContext{RequestID: "r1"}, endpoints, overflowMetrics)
+	d2 := sel.SelectEndpoint(domain.InferenceRequestContext{RequestID: "r2"}, endpoints, overflowMetrics)
+	if d1.ResponseHeaders["x-oscar-epp-telemetry"] != "fallback_rr" {
+		t.Fatalf("expected fallback_rr when all scores overflow to +Inf, got %+v", d1)
+	}
+	if d1.SelectedEndpoint != "10.0.0.1:8000" || d2.SelectedEndpoint != "10.0.0.2:8000" {
+		t.Fatalf("expected deterministic RR sequence worker-a -> worker-b, got %s -> %s", d1.SelectedEndpoint, d2.SelectedEndpoint)
+	}
+}
+
+func TestEndpointPickerService_GetVerificationStateClonesHeaders(t *testing.T) {
+	now := time.Now().UTC()
+	ep := domain.WorkerEndpoint{Name: "w1", Address: "10.0.0.1", Port: 8000, Ready: true}
+	picker := application.NewEndpointPickerService(
+		&stubDiscovery{endpoints: []domain.WorkerEndpoint{ep}},
+		&stubMetrics{metrics: map[string]domain.EndpointMetrics{
+			"w1": {EndpointName: "w1", KVCacheUsagePerc: 0.2, Reachable: true, ScrapedAt: now},
+		}},
+		application.NewPassThroughSelector(),
+	)
+
+	picker.ProcessRequest(context.Background(), domain.InferenceRequestContext{
+		RequestID: "req-clone",
+		Model:     "qwen2-5-05b-instruct",
+	})
+
+	st1 := picker.GetVerificationState()
+	if st1.LastDecision == nil || st1.LastDecision.ResponseHeaders["x-oscar-epp-verified"] != "true" {
+		t.Fatalf("unexpected initial verification state: %+v", st1)
+	}
+	st1.LastDecision.ResponseHeaders["x-oscar-epp-verified"] = "mutated"
+
+	st2 := picker.GetVerificationState()
+	if st2.LastDecision.ResponseHeaders["x-oscar-epp-verified"] != "true" {
+		t.Fatalf("mutating snapshot headers leaked into picker history: %+v", st2.LastDecision.ResponseHeaders)
+	}
+}

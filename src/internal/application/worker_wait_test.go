@@ -3,6 +3,8 @@ package application
 import (
 	"context"
 	"errors"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -113,4 +115,69 @@ type emptyMetrics struct{}
 
 func (*emptyMetrics) CollectAll(context.Context, []domain.WorkerEndpoint) map[string]domain.EndpointMetrics {
 	return nil
+}
+
+func TestWaitForReadyEndpointsRecordsInnerDeadlineExceeded(t *testing.T) {
+	_, err := WaitForReadyEndpoints(context.Background(), 20*time.Millisecond, 5*time.Millisecond, func(context.Context) ([]domain.WorkerEndpoint, error) {
+		return nil, context.DeadlineExceeded
+	})
+	if !errors.Is(err, ErrDiscoveryFailed) {
+		t.Fatalf("expected ErrDiscoveryFailed for inner deadline exceeded while waitCtx is active, got %v", err)
+	}
+}
+
+func TestWaitForReadyEndpointsClampsNonPositiveInterval(t *testing.T) {
+	var attempts atomic.Int32
+	_, err := WaitForReadyEndpoints(context.Background(), 25*time.Millisecond, 0, func(context.Context) ([]domain.WorkerEndpoint, error) {
+		attempts.Add(1)
+		return nil, nil
+	})
+	if !errors.Is(err, ErrNoReadyWorkers) {
+		t.Fatalf("expected ErrNoReadyWorkers, got %v", err)
+	}
+	if got := attempts.Load(); got > 2 {
+		t.Fatalf("expected non-positive interval clamped to 50ms (<=2 attempts in 25ms), got %d", got)
+	}
+}
+
+type countingDiscovery struct {
+	calls atomic.Int32
+}
+
+func (c *countingDiscovery) ListEndpoints(context.Context, string) ([]domain.WorkerEndpoint, error) {
+	c.calls.Add(1)
+	return nil, nil
+}
+
+func TestProcessRequestFailsFastOnEmptyModel(t *testing.T) {
+	disc := &countingDiscovery{}
+	var coldStartCalls atomic.Int32
+	picker := NewEndpointPickerServiceWithWaitTimeout(disc, &emptyMetrics{}, NewPassThroughSelector(), 30*time.Second)
+	picker.SetColdStartTrigger(func(context.Context, string) error {
+		coldStartCalls.Add(1)
+		return nil
+	})
+
+	for _, model := range []string{"", "   "} {
+		start := time.Now()
+		decision := picker.ProcessRequest(context.Background(), domain.InferenceRequestContext{
+			RequestID: "empty-model",
+			Model:     model,
+		})
+		if time.Since(start) > 100*time.Millisecond {
+			t.Fatalf("empty model %q waited instead of failing fast: %v", model, time.Since(start))
+		}
+		if !strings.Contains(decision.Reason, "invalid_model") && decision.Reason != "no_ready_workers" {
+			t.Fatalf("unexpected reason for empty model %q: %q", model, decision.Reason)
+		}
+		if decision.ResponseHeaders["x-oscar-epp-verified"] != "false" {
+			t.Fatalf("expected x-oscar-epp-verified=false, got %+v", decision.ResponseHeaders)
+		}
+	}
+	if disc.calls.Load() != 0 {
+		t.Fatalf("expected 0 discovery calls for empty model, got %d", disc.calls.Load())
+	}
+	if coldStartCalls.Load() != 0 {
+		t.Fatalf("expected 0 cold-start triggers for empty model, got %d", coldStartCalls.Load())
+	}
 }

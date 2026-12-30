@@ -15,22 +15,22 @@ import (
 
 func validBaseSettings() config.Settings {
 	return config.Settings{
-		HTTPHost:                  "0.0.0.0",
-		HTTPPort:                  9091,
-		GRPCExtProcPort:           9002,
-		ModelName:                 "qwen2-5-05b-instruct",
-		Namespace:                 "oscar-svc",
-		DefaultBackendFQDN:        "qwen2-5-05b-instruct-kserve-workload-svc.oscar-svc.svc.cluster.local",
-		DefaultBackendPort:        8000,
-		RoutingMode:               "composite_score",
-		CompositeWeightKV:         1.0,
-		CompositeWeightWaiting:    0.5,
-		CompositeWeightRunning:    0.1,
-		MetricsScrapeTimeout:      1500 * time.Millisecond,
-		MetricsMaxAge:             10 * time.Second,
-		WorkerWaitTimeout:         30 * time.Second,
-		OscarEndpoint:             "https://localhost.direct",
-		OscarClusterID:            "local",
+		HTTPHost:                    "0.0.0.0",
+		HTTPPort:                    9091,
+		GRPCExtProcPort:             9002,
+		ModelName:                   "qwen2-5-05b-instruct",
+		Namespace:                   "oscar-svc",
+		DefaultBackendFQDN:          "qwen2-5-05b-instruct-kserve-workload-svc.oscar-svc.svc.cluster.local",
+		DefaultBackendPort:          8000,
+		RoutingMode:                 "composite_score",
+		CompositeWeightKV:           1.0,
+		CompositeWeightWaiting:      0.5,
+		CompositeWeightRunning:      0.1,
+		MetricsScrapeTimeout:        1500 * time.Millisecond,
+		MetricsMaxAge:               10 * time.Second,
+		WorkerWaitTimeout:           30 * time.Second,
+		OscarEndpoint:               "https://localhost.direct",
+		OscarClusterID:              "local",
 		AutoscalerMode:              "active",
 		KVCacheUpscaleThreshold:     0.80,
 		KVCacheDownscaleThreshold:   0.30,
@@ -269,6 +269,24 @@ func TestSettingsValidate(t *testing.T) {
 			name: "queue_downscale_gt_upscale_rejected",
 			mutate: func(s *config.Settings) {
 				s.WaitingQueueDownscaleThresh = 6
+			},
+			wantErr:     true,
+			errContains: "waiting_queue_downscale_threshold",
+		},
+		{
+			name: "queue_downscale_eq_upscale_rejected_when_enabled",
+			mutate: func(s *config.Settings) {
+				s.WaitingQueueUpscaleThresh = 5
+				s.WaitingQueueDownscaleThresh = 5
+			},
+			wantErr:     true,
+			errContains: "waiting_queue_downscale_threshold",
+		},
+		{
+			name: "queue_downscale_nonzero_rejected_when_upscale_zero",
+			mutate: func(s *config.Settings) {
+				s.WaitingQueueUpscaleThresh = 0
+				s.WaitingQueueDownscaleThresh = 1
 			},
 			wantErr:     true,
 			errContains: "waiting_queue_downscale_threshold",
@@ -675,4 +693,76 @@ func TestFromEnv_ReadOnlyAndLeaderElection(t *testing.T) {
 			t.Fatal("expected Validate() error for empty leader_election_lease_name when enabled")
 		}
 	})
+}
+
+func TestFromEnv_EnvBoolOrDefault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := config.SaveFileConfig(path, config.DefaultFileConfig()); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OSCAR_IM_CONFIG", path)
+
+	tests := []struct {
+		raw  string
+		want bool
+	}{
+		{"TRUE", true},
+		{" true ", true},
+		{"1", true},
+		{"false", false},
+		{" FALSE ", false},
+		{"0", false},
+		{"not-a-bool", true}, // fallback for EPP_LEADER_ELECTION is true
+	}
+	for _, tt := range tests {
+		t.Run(tt.raw, func(t *testing.T) {
+			t.Setenv("EPP_LEADER_ELECTION", tt.raw)
+			if got := config.FromEnv().LeaderElectionEnabled; got != tt.want {
+				t.Fatalf("EPP_LEADER_ELECTION=%q -> %v, want %v", tt.raw, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestFromEnv_MalformedConfigYAMLFailsValidate(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("current_cluster: [\n\tinvalid"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OSCAR_IM_CONFIG", path)
+
+	err := config.FromEnv().Validate()
+	if err == nil || !strings.Contains(err.Error(), "malformed configuration YAML") {
+		t.Fatalf("expected malformed config YAML error from Validate(), got %v", err)
+	}
+}
+
+func TestFromEnv_FederatedLocalDetectionWithEmptyCurrentCluster(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	cfg := config.DefaultFileConfig()
+	cfg.CurrentCluster = ""
+	cfg.Clusters = map[string]config.ClusterConfig{
+		"alpha": {Endpoint: "https://alpha.local"},
+		"zeta": {
+			Endpoint:        "https://zeta.remote",
+			KubeAPIServer:   "https://zeta.example:6443",
+			KubeToken:       "tok",
+			KubeCAFile:      "/etc/ca.crt",
+			RoutableAddress: "203.0.113.10",
+		},
+	}
+	cfg.Defaults.FederatedClusters = []string{"alpha", "zeta"}
+	if err := config.SaveFileConfig(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("OSCAR_IM_CONFIG", path)
+	t.Setenv("OSCAR_CLUSTER_ID", "")
+
+	got := config.FromEnv()
+	if err := got.Validate(); err != nil {
+		t.Fatalf("expected valid federated config when CurrentCluster is empty, got: %v", err)
+	}
+	if len(got.FederatedClusters) != 2 || !got.FederatedClusters[0].Local || got.FederatedClusters[1].Local {
+		t.Fatalf("unexpected Local flags on FederatedClusters: %+v", got.FederatedClusters)
+	}
 }

@@ -55,7 +55,7 @@ func buildAutoscalerPolicy(settings config.Settings) domain.AutoscalerPolicyPort
 
 // buildServer wires all infrastructure adapters, application services, and the
 // ext_proc/HTTP server, returning a cleanup callback for the metrics collector.
-func buildServer(settings config.Settings) (*extproc.Server, *application.AutoscalerOrchestrator, func()) {
+func buildServer(settings config.Settings) (*extproc.Server, *application.EndpointPickerService, *application.AutoscalerOrchestrator, func()) {
 	// Keep the local discovery adapter separately because connected-model discovery
 	// reads AIGatewayRoute/InferencePool resources from the local cluster even when
 	// endpoint discovery itself is federated across multiple clusters.
@@ -87,7 +87,7 @@ func buildServer(settings config.Settings) (*extproc.Server, *application.Autosc
 	autoscaler.SetConnectedModelDiscovery(localGatewayDiscovery)
 	autoscaler.SetWorkloadScaler(k8s.NewKServeWorkloadScaler(settings))
 
-	return extproc.NewServer(settings, pickerService, autoscaler), autoscaler, metricsCollector.Close
+	return extproc.NewServer(settings, pickerService, autoscaler), pickerService, autoscaler, metricsCollector.Close
 }
 
 // main parses flags, validates settings, optionally runs a one-shot self-check,
@@ -107,18 +107,27 @@ func main() {
 	)
 	flag.Parse()
 
+	explicitPort := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "port" {
+			explicitPort = true
+		}
+	})
+
 	settings := config.FromEnv()
-	if *portOverride > 0 {
+	if explicitPort {
 		settings.HTTPPort = *portOverride
 	}
 	if err := settings.Validate(); err != nil {
 		log.Fatalf("[EPP] Invalid configuration: %v", err)
 	}
 
-	server, autoscaler, cleanup := buildServer(settings)
+	server, pickerService, autoscaler, cleanup := buildServer(settings)
 	defer cleanup()
 
 	if *selfCheck {
+		// Diagnostic self-check must never mutate live workloads via cold-start scale-ups.
+		pickerService.SetColdStartTrigger(nil)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 
