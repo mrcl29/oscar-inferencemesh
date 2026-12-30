@@ -1,0 +1,19 @@
+{{ define "main" }}
+<div class="docs-shell">
+  {{ partial "sidebar.html" . }}
+  <main id="main-content" class="docs-main">
+    <div class="article-container">
+      {{ partial "breadcrumbs.html" . }}
+      <header class="doc-header">
+        <h1>{{ .Title }}</h1>
+        {{ with .Description }}<p class="doc-description">{{ . }}</p>{{ end }}
+      </header>
+      <article class="doc-content">
+        {{ .Content }}
+      </article>
+      {{ partial "pager.html" . }}
+    </div>
+  </main>
+  {{ partial "toc.html" . }}
+</div>
+{{ end }}

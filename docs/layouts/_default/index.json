@@ -1,0 +1,18 @@
+{{- $pages := slice -}}
+{{- range site.RegularPages.ByWeight -}}
+  {{- $sectionTitle := "Docs" -}}
+  {{- with .CurrentSection -}}
+    {{- if .Title -}}
+      {{- $sectionTitle = .Title -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $entry := dict
+    "title" .Title
+    "permalink" .RelPermalink
+    "section" $sectionTitle
+    "description" (.Description | default "")
+    "content" (.Plain | truncate 12000)
+  -}}
+  {{- $pages = $pages | append $entry -}}
+{{- end -}}
+{{- $pages | jsonify -}}

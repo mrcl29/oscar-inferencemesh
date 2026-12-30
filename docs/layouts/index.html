@@ -1,0 +1,30 @@
+{{ define "main" }}
+<main id="main-content" class="home-shell">
+  <section class="hero">
+    <img class="hero-logo" src="{{ "images/logo.svg" | relURL }}" alt="{{ site.Title }} logo" width="68" height="68" />
+    <h1>{{ site.Title }}</h1>
+    <p class="hero-tagline">{{ site.Params.description }}</p>
+    <div class="hero-actions">
+      <a class="btn btn-primary" href="{{ "getting-started/quickstart/" | relURL }}">Quick Start</a>
+      <a class="btn btn-secondary" href="{{ "architecture/hexagonal-architecture/" | relURL }}">Architecture</a>
+      <a class="btn btn-secondary" href="{{ site.Params.repoURL }}" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </section>
+
+  {{ with .Content }}
+  <article class="doc-content home-content">
+    {{ . }}
+  </article>
+  {{ end }}
+
+  <h2 class="home-section-title">Explore the Documentation</h2>
+  <div class="card-grid">
+    {{ range site.Sections.ByWeight }}
+    <a class="doc-card" href="{{ .RelPermalink }}">
+      <div class="doc-card-title">{{ .Title }}</div>
+      <p class="doc-card-desc">{{ .Description | default .Summary | plainify }}</p>
+    </a>
+    {{ end }}
+  </div>
+</main>
+{{ end }}

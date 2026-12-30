@@ -1,0 +1,15 @@
+<footer class="site-footer">
+  <div class="footer-inner">
+    <div>
+      <strong>{{ site.Title }}</strong> {{ site.Params.version | default "v0.1.0" }} &middot; GRyCAP &middot; Apache 2.0 License
+    </div>
+    <div class="footer-links">
+      <a href="{{ "getting-started/quickstart/" | relURL }}">Quick Start</a>
+      <a href="{{ "architecture/hexagonal-architecture/" | relURL }}">Architecture</a>
+      {{ with site.Params.proposalPDF }}
+      <a href="{{ strings.TrimPrefix "/" . | relURL }}" target="_blank" rel="noopener noreferrer">Proposal PDF (ES)</a>
+      {{ end }}
+      <a href="{{ site.Params.repoURL }}" target="_blank" rel="noopener noreferrer">GitHub</a>
+    </div>
+  </div>
+</footer>

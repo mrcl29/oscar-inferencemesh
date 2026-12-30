@@ -1,0 +1,4 @@
+{{- .Page.Store.Set "hasMermaid" true -}}
+<div class="mermaid-wrapper">
+  <div class="mermaid" data-mermaid="{{ .Inner | htmlEscape }}">{{ .Inner | htmlEscape }}</div>
+</div>

@@ -1,0 +1,75 @@
+<!DOCTYPE html>
+<html lang="{{ site.LanguageCode | default "en-us" }}" data-theme="light">
+<head>
+  {{ partial "head.html" . }}
+</head>
+<body class="{{ if .IsHome }}is-home{{ else }}is-doc{{ end }}" data-search-index="{{ "index.json" | relURL }}">
+  <a class="skip-link" href="#main-content">Skip to content</a>
+  {{ partial "header.html" . }}
+
+  {{ block "main" . }}{{ end }}
+
+  {{ partial "footer.html" . }}
+
+  <!-- Instant Search Modal -->
+  <div id="search-modal" class="search-modal" role="dialog" aria-modal="true" aria-label="Search documentation" aria-hidden="true">
+    <div class="search-dialog">
+      <div class="search-input-wrap">
+        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle>
+          <path d="m21 21-4.3-4.3"></path>
+        </svg>
+        <input id="search-input" class="search-input" type="search" placeholder="Search OSCAR InferenceMesh docs..." autocomplete="off" spellcheck="false" />
+      </div>
+      <div id="search-results" class="search-results">
+        <div class="search-empty">Type to search documentation pages, flags, and concepts.</div>
+      </div>
+      <div class="search-hint-bar">
+        <span>Use ↑/↓ to navigate, Enter to open</span>
+        <span>Esc to close</span>
+      </div>
+    </div>
+  </div>
+
+  <script src="{{ "js/main.js" | relURL }}" defer></script>
+
+  {{ if .Store.Get "hasMermaid" }}
+  <script type="module">
+    import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs";
+
+    const getMermaidTheme = () =>
+      document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "default";
+
+    async function renderMermaidDiagrams() {
+      const nodes = document.querySelectorAll(".mermaid[data-mermaid]");
+      if (!nodes.length) return;
+
+      mermaid.initialize({
+        startOnLoad: false,
+        theme: getMermaidTheme(),
+        securityLevel: "loose",
+        fontFamily: 'ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
+      });
+
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        const source = el.getAttribute("data-mermaid");
+        if (!source) continue;
+        const id = "mermaid-svg-" + i + "-" + Math.random().toString(36).slice(2, 8);
+        try {
+          const { svg } = await mermaid.render(id, source);
+          el.innerHTML = svg;
+        } catch (err) {
+          el.textContent = source;
+        }
+      }
+    }
+
+    renderMermaidDiagrams();
+    document.addEventListener("theme-change", () => {
+      renderMermaidDiagrams();
+    });
+  </script>
+  {{ end }}
+</body>
+</html>

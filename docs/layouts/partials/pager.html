@@ -1,0 +1,34 @@
+{{- $ordered := slice -}}
+{{- range site.Sections.ByWeight -}}
+  {{- range .Pages.ByWeight -}}
+    {{- $ordered = $ordered | append . -}}
+  {{- end -}}
+{{- end -}}
+{{- $idx := -1 -}}
+{{- range $i, $p := $ordered -}}
+  {{- if eq $p.RelPermalink $.RelPermalink -}}
+    {{- $idx = $i -}}
+  {{- end -}}
+{{- end -}}
+{{- if ge $idx 0 -}}
+  {{- $hasPrev := gt $idx 0 -}}
+  {{- $hasNext := lt (add $idx 1) (len $ordered) -}}
+  {{- if or $hasPrev $hasNext -}}
+  <nav class="pager" aria-label="Page navigation">
+    {{ if $hasPrev }}
+      {{ $prev := index $ordered (sub $idx 1) }}
+      <a class="pager-link prev" href="{{ $prev.RelPermalink }}">
+        <span class="pager-label">&larr; Previous</span>
+        <span class="pager-title">{{ $prev.Title }}</span>
+      </a>
+    {{ end }}
+    {{ if $hasNext }}
+      {{ $next := index $ordered (add $idx 1) }}
+      <a class="pager-link next" href="{{ $next.RelPermalink }}">
+        <span class="pager-label">Next &rarr;</span>
+        <span class="pager-title">{{ $next.Title }}</span>
+      </a>
+    {{ end }}
+  </nav>
+  {{- end -}}
+{{- end -}}

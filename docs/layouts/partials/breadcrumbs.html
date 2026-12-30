@@ -1,0 +1,13 @@
+<nav class="breadcrumbs" aria-label="Breadcrumb">
+  <a href="{{ site.Home.RelPermalink }}">Home</a>
+  {{ with .Parent }}
+    {{ if not .IsHome }}
+      <span class="sep" aria-hidden="true">/</span>
+      <a href="{{ .RelPermalink }}">{{ .Title }}</a>
+    {{ end }}
+  {{ end }}
+  {{ if not .IsHome }}
+    <span class="sep" aria-hidden="true">/</span>
+    <span aria-current="page">{{ .Title }}</span>
+  {{ end }}
+</nav>
