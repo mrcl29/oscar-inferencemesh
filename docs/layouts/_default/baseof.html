@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="{{ site.LanguageCode | default "en-us" }}" data-theme="light">
+<html lang="{{ site.Language.Locale | default "en-us" }}" data-theme="light">
 <head>
   {{ partial "head.html" . }}
 </head>
@@ -41,7 +41,7 @@
       document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "default";
 
     async function renderMermaidDiagrams() {
-      const nodes = document.querySelectorAll(".mermaid[data-mermaid]");
+      const nodes = document.querySelectorAll(".mermaid");
       if (!nodes.length) return;
 
       mermaid.initialize({
@@ -53,13 +53,15 @@
 
       for (let i = 0; i < nodes.length; i++) {
         const el = nodes[i];
-        const source = el.getAttribute("data-mermaid");
+        const source = el.dataset.mermaid || (el.textContent || "").trim();
         if (!source) continue;
+        el.dataset.mermaid = source;
         const id = "mermaid-svg-" + i + "-" + Math.random().toString(36).slice(2, 8);
         try {
           const { svg } = await mermaid.render(id, source);
           el.innerHTML = svg;
         } catch (err) {
+          console.error("Mermaid render failed:", err);
           el.textContent = source;
         }
       }

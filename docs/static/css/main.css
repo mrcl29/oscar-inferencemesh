@@ -779,9 +779,19 @@ pre:hover .copy-btn,
   text-align: center;
 }
 
-.mermaid-wrapper .mermaid {
+.mermaid-wrapper .mermaid,
+.doc-content pre.mermaid,
+.mermaid-wrapper pre.mermaid {
   display: inline-block;
   min-width: min(100%, 420px);
+  background: transparent;
+  color: inherit;
+  border: 0;
+  padding: 0;
+  margin: 0;
+  overflow: visible;
+  line-height: normal;
+  font-size: inherit;
 }
 
 .mermaid-wrapper svg {
