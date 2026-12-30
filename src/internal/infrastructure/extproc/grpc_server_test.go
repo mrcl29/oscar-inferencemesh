@@ -389,3 +389,51 @@ func TestProcessEchoesOscarHeadersOnResponseHeadersWithRawValue(t *testing.T) {
 		t.Fatalf("expected x-oscar-epp-request-id=req-echo-1, got %q", got["x-oscar-epp-request-id"])
 	}
 }
+
+type trackingDiscovery struct {
+	called bool
+}
+
+func (d *trackingDiscovery) ListEndpoints(context.Context, string) ([]domain.WorkerEndpoint, error) {
+	d.called = true
+	return nil, nil
+}
+
+func TestHandleRequestHeadersEmptyModelFailsFastWithoutDiscovery(t *testing.T) {
+	tests := []struct {
+		name    string
+		headers []*corev3.HeaderValue
+	}{
+		{name: "no_headers", headers: nil},
+		{name: "whitespace_model_header", headers: []*corev3.HeaderValue{{Key: "x-ai-eg-model", RawValue: []byte("   ")}}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			disc := &trackingDiscovery{}
+			picker := application.NewEndpointPickerServiceWithWaitTimeout(
+				disc,
+				noMetrics{},
+				application.NewActiveSelector(domain.RoutingModeCompositeScore, 10*time.Second),
+				5*time.Second,
+			)
+			srv := NewGrpcExtProcServer(config.Settings{RoutingMode: "composite_score"}, picker)
+			start := time.Now()
+			resp := srv.handleRequestHeaders(context.Background(), &extprocv3.HttpHeaders{
+				Headers: &corev3.HeaderMap{Headers: tt.headers},
+			})
+			elapsed := time.Since(start)
+			if resp.GetImmediateResponse() == nil {
+				t.Fatalf("expected immediate 503 response, got %+v", resp)
+			}
+			if resp.GetImmediateResponse().GetStatus().GetCode() != 503 {
+				t.Fatalf("status = %v, want 503", resp.GetImmediateResponse().GetStatus().GetCode())
+			}
+			if disc.called {
+				t.Fatal("expected empty model to fail fast without calling discovery")
+			}
+			if elapsed > 200*time.Millisecond {
+				t.Fatalf("expected fast fail without cold-start wait, took %v", elapsed)
+			}
+		})
+	}
+}

@@ -2,6 +2,7 @@
 package k8s
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -10,10 +11,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
@@ -27,6 +30,35 @@ const (
 	serviceAccountCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 )
 
+// caHTTPClient caches a cloned *http.Transport-backed *http.Client keyed by CA PEM bytes
+// so in-cluster Kubernetes API calls reuse pooled connections across requests and rebuild
+// TLS config only when the CA bundle rotates.
+type caHTTPClient struct {
+	mu     sync.Mutex
+	caPEM  []byte
+	client *http.Client
+}
+
+func (c *caHTTPClient) get(caPEM []byte, timeout time.Duration) (*http.Client, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.client != nil && bytes.Equal(c.caPEM, caPEM) {
+		return c.client, nil
+	}
+	tlsCfg, err := buildInClusterTLSConfig(caPEM)
+	if err != nil {
+		return nil, err
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
+	if c.client != nil {
+		c.client.CloseIdleConnections()
+	}
+	c.caPEM = append([]byte(nil), caPEM...)
+	c.client = &http.Client{Transport: tr, Timeout: timeout}
+	return c.client, nil
+}
+
 // EndpointDiscoveryAdapter discovers ready vLLM worker pods in a Kubernetes cluster.
 type EndpointDiscoveryAdapter struct {
 	settings             config.Settings
@@ -37,6 +69,7 @@ type EndpointDiscoveryAdapter struct {
 	routableAddress      string
 	routablePort         int
 	forceAPIServer       bool
+	httpClientCache      caHTTPClient
 	readToken            func() ([]byte, error)
 	readCACert           func() ([]byte, error)
 	inClusterFetch       func(ctx context.Context, url, token string) ([]byte, error)
@@ -203,6 +236,7 @@ func (a *EndpointDiscoveryAdapter) ListEndpoints(
 		apiBase = "https://kubernetes.default.svc"
 	}
 	tokenBytes, readErr := a.readToken()
+	escNS := url.PathEscape(a.settings.Namespace)
 	if a.forceAPIServer {
 		if readErr != nil {
 			return nil, fmt.Errorf("cluster %q token read failed: %w", a.clusterID, readErr)
@@ -211,18 +245,21 @@ func (a *EndpointDiscoveryAdapter) ListEndpoints(
 		if token == "" {
 			return nil, fmt.Errorf("cluster %q token is empty", a.clusterID)
 		}
-		url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
-		data, err := a.inClusterFetch(ctx, url, token)
+		targetURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, escNS)
+		data, err := a.inClusterFetch(ctx, targetURL, token)
 		if err != nil {
 			return nil, fmt.Errorf("cluster %q pod discovery failed: %w", a.clusterID, err)
 		}
 		return a.parsePodsJSON(data, targetModel)
 	}
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return nil, fmt.Errorf("in-cluster token read failed: %w", readErr)
+	}
 	if readErr == nil {
 		token := strings.TrimSpace(string(tokenBytes))
 		if token != "" {
-			url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
-			data, err := a.inClusterFetch(ctx, url, token)
+			targetURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, escNS)
+			data, err := a.inClusterFetch(ctx, targetURL, token)
 			if err != nil {
 				return nil, fmt.Errorf("in-cluster pod discovery failed: %w", err)
 			}
@@ -254,7 +291,7 @@ func buildInClusterTLSConfig(caPEM []byte) (*tls.Config, error) {
 // server using the configured CA certificate and Bearer token.
 func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 	ctx context.Context,
-	url, token string,
+	rawURL, token string,
 ) ([]byte, error) {
 	readCA := a.readCACert
 	if readCA == nil {
@@ -266,21 +303,16 @@ func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 	if err != nil {
 		return nil, fmt.Errorf("read kubernetes service-account CA: %w", err)
 	}
-	tlsCfg, err := buildInClusterTLSConfig(caBytes)
+	client, err := a.httpClientCache.get(caBytes, 3*time.Second)
 	if err != nil {
 		return nil, err
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+token)
-
-	tr := &http.Transport{
-		TLSClientConfig: tlsCfg,
-	}
-	client := &http.Client{Transport: tr, Timeout: 3 * time.Second}
 
 	resp, err := client.Do(req)
 	if err != nil {
@@ -344,9 +376,10 @@ func (a *EndpointDiscoveryAdapter) ListConnectedModels(ctx context.Context) ([]s
 		return nil, err
 	}
 
+	escNS := url.PathEscape(a.settings.Namespace)
 	routesData, err := a.fetchNamespacedResource(
 		ctx,
-		fmt.Sprintf("/apis/aigateway.envoyproxy.io/v1beta1/namespaces/%s/aigatewayroutes", a.settings.Namespace),
+		fmt.Sprintf("/apis/aigateway.envoyproxy.io/v1beta1/namespaces/%s/aigatewayroutes", escNS),
 		"aigatewayroutes.aigateway.envoyproxy.io",
 	)
 	if err != nil && !isMissingCRDError(err) {
@@ -355,7 +388,7 @@ func (a *EndpointDiscoveryAdapter) ListConnectedModels(ctx context.Context) ([]s
 
 	poolsData, err := a.fetchNamespacedResource(
 		ctx,
-		fmt.Sprintf("/apis/inference.networking.k8s.io/v1/namespaces/%s/inferencepools", a.settings.Namespace),
+		fmt.Sprintf("/apis/inference.networking.k8s.io/v1/namespaces/%s/inferencepools", escNS),
 		"inferencepools.inference.networking.k8s.io",
 	)
 	if err != nil && !isMissingCRDError(err) {
@@ -411,6 +444,9 @@ func (a *EndpointDiscoveryAdapter) fetchNamespacedResource(
 			return nil, fmt.Errorf("cluster %q token is empty", a.clusterID)
 		}
 		return a.inClusterFetch(ctx, apiBase+apiPath, token)
+	}
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return nil, fmt.Errorf("in-cluster token read failed: %w", readErr)
 	}
 	if readErr == nil {
 		token := strings.TrimSpace(string(tokenBytes))
@@ -607,6 +643,7 @@ func (a *EndpointDiscoveryAdapter) ObserveLifecycle(
 		apiBase = "https://kubernetes.default.svc"
 	}
 	tokenBytes, readErr := a.readToken()
+	escNS := url.PathEscape(a.settings.Namespace)
 	if a.forceAPIServer {
 		if readErr != nil {
 			return domain.WorkerLifecycleSnapshot{
@@ -624,8 +661,8 @@ func (a *EndpointDiscoveryAdapter) ObserveLifecycle(
 				Error:      err.Error(),
 			}, err
 		}
-		url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
-		data, err = a.inClusterFetch(ctx, url, token)
+		targetURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, escNS)
+		data, err = a.inClusterFetch(ctx, targetURL, token)
 		if err != nil {
 			return domain.WorkerLifecycleSnapshot{
 				State:      domain.WorkerLifecycleAbsent,
@@ -635,11 +672,18 @@ func (a *EndpointDiscoveryAdapter) ObserveLifecycle(
 		}
 		return parseLifecycleJSON(data, targetModel)
 	}
+	if readErr != nil && !os.IsNotExist(readErr) {
+		return domain.WorkerLifecycleSnapshot{
+			State:      domain.WorkerLifecycleAbsent,
+			ObservedAt: time.Now().UTC(),
+			Error:      readErr.Error(),
+		}, fmt.Errorf("in-cluster token read failed: %w", readErr)
+	}
 	if readErr == nil {
 		token := strings.TrimSpace(string(tokenBytes))
 		if token != "" {
-			url := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, a.settings.Namespace)
-			data, err = a.inClusterFetch(ctx, url, token)
+			targetURL := fmt.Sprintf("%s/api/v1/namespaces/%s/pods", apiBase, escNS)
+			data, err = a.inClusterFetch(ctx, targetURL, token)
 			if err != nil {
 				return domain.WorkerLifecycleSnapshot{
 					State:      domain.WorkerLifecycleAbsent,

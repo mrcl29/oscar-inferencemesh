@@ -5,7 +5,11 @@ import (
 	"embed"
 	"fmt"
 	"os"
+	"regexp"
 )
+
+// templateVarPattern matches strict ${KEY} placeholders for template substitution.
+var templateVarPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // ManifestsFS embeds all declarative YAML manifests bundled in this package.
 //
@@ -59,13 +63,15 @@ func GetAIGatewayRouteManifest(diskOverridePath string) ([]byte, error) {
 	return GetManifest(AIGatewayRouteFilename, diskOverridePath)
 }
 
-// RenderManifest substitutes ${VAR} or $VAR in the template bytes using the provided dictionary.
-// If a variable is not found in the dictionary, it checks os.Getenv before falling back to empty string.
+// RenderManifest substitutes ${VAR} placeholders using only the provided vars map.
+// It never reads process environment variables and leaves bare $VAR tokens and unknown
+// ${VAR} placeholders untouched.
 func RenderManifest(content []byte, vars map[string]string) string {
-	return os.Expand(string(content), func(key string) string {
+	return templateVarPattern.ReplaceAllStringFunc(string(content), func(match string) string {
+		key := match[2 : len(match)-1]
 		if val, exists := vars[key]; exists {
 			return val
 		}
-		return os.Getenv(key)
+		return match
 	})
 }

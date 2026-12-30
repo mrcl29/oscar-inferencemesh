@@ -3,9 +3,11 @@ package k8s
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -222,7 +224,13 @@ func TestK8sLeaseElector_ReleaseOnCancel(t *testing.T) {
 		elector.Run(ctx)
 	}()
 
-	time.Sleep(30 * time.Millisecond)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if elector.IsLeader() {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	if !elector.IsLeader() {
 		t.Fatal("expected elector to acquire lease before cancel")
 	}
@@ -237,5 +245,70 @@ func TestK8sLeaseElector_ReleaseOnCancel(t *testing.T) {
 	}
 	if elector.IsLeader() {
 		t.Fatal("expected IsLeader=false after cancel")
+	}
+}
+
+func TestK8sLeaseElector_TokenProviderRotationAndError(t *testing.T) {
+	var mu sync.Mutex
+	var authHeaders []string
+	var tokenSeq atomic.Int32
+	var tokenErr error
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		switch r.Method {
+		case http.MethodGet:
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodPost:
+			w.WriteHeader(http.StatusCreated)
+		}
+	}))
+	defer srv.Close()
+
+	tokens := []string{"tok-1", "tok-2", "tok-3"}
+	elector, err := NewK8sLeaseElector(LeaseElectorConfig{
+		Namespace: "oscar-svc",
+		LeaseName: "epp-leader",
+		Identity:  "pod-a",
+		APIServer: srv.URL,
+		TokenProvider: func() (string, error) {
+			if tokenErr != nil {
+				return "", tokenErr
+			}
+			idx := int(tokenSeq.Add(1)) - 1
+			if idx >= len(tokens) {
+				idx = len(tokens) - 1
+			}
+			return tokens[idx] + "\n", nil
+		},
+		HTTPClient:    srv.Client(),
+		LeaseDuration: 15 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewK8sLeaseElector: %v", err)
+	}
+
+	if err := elector.tryAcquireOrRenew(context.Background()); err != nil {
+		t.Fatalf("tryAcquireOrRenew: %v", err)
+	}
+	mu.Lock()
+	gotAuth := append([]string(nil), authHeaders...)
+	mu.Unlock()
+	if len(gotAuth) != 2 || gotAuth[0] != "Bearer tok-1" || gotAuth[1] != "Bearer tok-2" {
+		t.Fatalf("expected rotated Bearer tokens per request, got %v", gotAuth)
+	}
+
+	// Token read error must fail the cycle before issuing any HTTP request.
+	tokenErr = errors.New("token read failed")
+	if err := elector.tryAcquireOrRenew(context.Background()); err == nil {
+		t.Fatal("expected error when TokenProvider fails")
+	}
+	mu.Lock()
+	afterErrCount := len(authHeaders)
+	mu.Unlock()
+	if afterErrCount != 2 {
+		t.Fatalf("expected no HTTP request after TokenProvider error, got %d requests", afterErrCount)
 	}
 }

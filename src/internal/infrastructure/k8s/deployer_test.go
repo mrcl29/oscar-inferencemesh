@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -108,7 +109,7 @@ func TestDeployEPP_ForceTriggersRolloutRestart(t *testing.T) {
 	}
 
 	err := deployer.DeployEPP(context.Background(), EPPDeployOptions{
-		Namespace: "oscar-svc", WorkerWaitTimeout: "45", Force: true,
+		Namespace: "oscar-svc", EPPImage: "epp:v1", WorkerWaitTimeout: "45", Force: true,
 	})
 	if err != nil {
 		t.Fatalf("expected successful rollout, got: %v", err)
@@ -513,7 +514,7 @@ func TestDeployGatewayDataPlane_AppliesAndWaits(t *testing.T) {
 			case strings.Contains(cmd, "apply -f -"):
 				appliedYAML = string(stdin)
 			case strings.Contains(cmd, "get deployment -n envoy-gateway-system"):
-				return []byte("envoy-oscar-svc-envoy-ai-gateway-123"), nil
+				return []byte(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway-123","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}}}]}`), nil
 			case strings.Contains(cmd, "get svc -n envoy-gateway-system"):
 				return []byte(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway-123","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"type":"NodePort","ports":[{"port":8080,"nodePort":31251}]}}]}`), nil
 			case strings.Contains(cmd, "wait --for=condition=Available deployment/envoy-oscar-svc-envoy-ai-gateway-123"):
@@ -545,11 +546,11 @@ func TestDeployGatewayDataPlane_AppliesAndWaits(t *testing.T) {
 
 func TestDeployGatewayDataPlane_ServiceTypeAndNodePort(t *testing.T) {
 	tests := []struct {
-		name           string
-		opts           GatewayDataPlaneOptions
-		wantType       string
-		wantPatch      bool
-		wantNodePort   int
+		name         string
+		opts         GatewayDataPlaneOptions
+		wantType     string
+		wantPatch    bool
+		wantNodePort int
 	}{
 		{
 			name: "NodePort with auto-assigned port omits patch",
@@ -610,7 +611,7 @@ func TestDeployGatewayDataPlane_ServiceTypeAndNodePort(t *testing.T) {
 					case strings.Contains(cmd, "apply -f -"):
 						appliedYAML = string(stdin)
 					case strings.Contains(cmd, "get deployment -n envoy-gateway-system"):
-						return []byte("envoy-oscar-svc-envoy-ai-gateway-123"), nil
+						return []byte(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway-123","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}}}]}`), nil
 					case strings.Contains(cmd, "get svc -n envoy-gateway-system"):
 						np := tt.wantNodePort
 						if tt.wantType == "NodePort" && np == 0 {
@@ -698,7 +699,7 @@ func TestDeployGatewayDataPlane_ReconcilesNodePortDriftWithoutForce(t *testing.T
 			case strings.Contains(cmd, "apply -f -"):
 				appliedYAML = string(stdin)
 			case strings.Contains(cmd, "get deployment -n envoy-gateway-system"):
-				return []byte("envoy-oscar-svc-envoy-ai-gateway-123"), nil
+				return []byte(`{"items":[{"metadata":{"name":"envoy-oscar-svc-envoy-ai-gateway-123","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}}}]}`), nil
 			case strings.Contains(cmd, "get svc -n envoy-gateway-system"):
 				svcPoll++
 				np := 31251
@@ -821,7 +822,7 @@ func TestConnectAndDisconnectModelRoute(t *testing.T) {
 	if !strings.Contains(appliedYAML, "kind: InferencePool") ||
 		!strings.Contains(appliedYAML, "name: qwen2-5-05b-instruct-pool") ||
 		!strings.Contains(appliedYAML, "name: oscar-inferencemesh-epp") ||
-		!strings.Contains(appliedYAML, "value: qwen2-5-05b-instruct") {
+		!strings.Contains(appliedYAML, `value: "qwen2-5-05b-instruct"`) {
 		t.Fatalf("unexpected rendered route YAML:\n%s", appliedYAML)
 	}
 
@@ -1572,4 +1573,171 @@ func TestDetectCurrentKindCluster(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeployEPP_ValidationAndSecretDeleteErrors(t *testing.T) {
+	okRunner := func(context.Context, []byte, string, ...string) ([]byte, error) {
+		return []byte("ok"), nil
+	}
+
+	t.Run("rejects_empty_epp_image", func(t *testing.T) {
+		d := &DefaultKubeDeployer{CommandRunner: okRunner}
+		if err := d.DeployEPP(context.Background(), EPPDeployOptions{Namespace: "oscar-svc"}); err == nil || !strings.Contains(err.Error(), "epp image is required") {
+			t.Fatalf("expected missing epp image error, got %v", err)
+		}
+	})
+
+	controlCases := []struct {
+		name string
+		opts EPPDeployOptions
+	}{
+		{"namespace_newline", EPPDeployOptions{Namespace: "oscar-svc\nkind: Evil", EPPImage: "epp:v1"}},
+		{"model_newline", EPPDeployOptions{Namespace: "oscar-svc", ModelName: "m\nfoo", EPPImage: "epp:v1"}},
+		{"image_control_char", EPPDeployOptions{Namespace: "oscar-svc", EPPImage: "epp:v1\r\n"}},
+		{"oscar_endpoint_newline", EPPDeployOptions{Namespace: "oscar-svc", EPPImage: "epp:v1", OscarEndpoint: "http://oscar\nfoo"}},
+		{"oscar_cluster_id_newline", EPPDeployOptions{Namespace: "oscar-svc", EPPImage: "epp:v1", OscarClusterID: "local\tbad"}},
+	}
+	for _, tt := range controlCases {
+		t.Run("rejects_"+tt.name, func(t *testing.T) {
+			d := &DefaultKubeDeployer{CommandRunner: okRunner}
+			if err := d.DeployEPP(context.Background(), tt.opts); err == nil || !strings.Contains(err.Error(), "control characters") {
+				t.Fatalf("expected control char rejection for %s, got %v", tt.name, err)
+			}
+		})
+	}
+
+	t.Run("rejects_gateway_name_newline", func(t *testing.T) {
+		if err := ValidateGatewayDataPlaneOptions(GatewayDataPlaneOptions{GatewayName: "gw\nInjected"}); err == nil {
+			t.Fatal("expected newline in GatewayName to be rejected")
+		}
+	})
+
+	t.Run("propagates_secret_delete_error", func(t *testing.T) {
+		d := &DefaultKubeDeployer{
+			CommandRunner: func(_ context.Context, _ []byte, _ string, args ...string) ([]byte, error) {
+				if strings.Contains(strings.Join(args, " "), "delete secret "+oscarAuthSecretName) {
+					return []byte("forbidden"), errors.New("exit status 1")
+				}
+				return []byte("ok"), nil
+			},
+		}
+		err := d.DeployEPP(context.Background(), EPPDeployOptions{Namespace: "oscar-svc", EPPImage: "epp:v1"})
+		if err == nil || !strings.Contains(err.Error(), oscarAuthSecretName) {
+			t.Fatalf("expected OSCAR auth secret delete error to propagate, got %v", err)
+		}
+	})
+}
+
+func TestRemoveGateway_AggregatesErrors(t *testing.T) {
+	d := &DefaultKubeDeployer{
+		LookPath: func(file string) (string, error) { return "/usr/bin/" + file, nil },
+		CommandRunner: func(_ context.Context, _ []byte, name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.HasPrefix(cmd, "helm status"):
+				return []byte("STATUS: deployed"), nil
+			case strings.HasPrefix(cmd, "helm uninstall aieg "):
+				return []byte("uninstall boom"), errors.New("helm failed")
+			case strings.Contains(cmd, "delete namespace envoy-gateway-system"):
+				return []byte("ns boom"), errors.New("ns delete failed")
+			default:
+				return []byte("ok"), nil
+			}
+		},
+	}
+
+	err := d.RemoveGateway(context.Background())
+	if err == nil {
+		t.Fatal("expected aggregated cleanup error from RemoveGateway")
+	}
+	if !strings.Contains(err.Error(), "helm failed") || !strings.Contains(err.Error(), "ns delete failed") {
+		t.Fatalf("expected both errors joined, got: %v", err)
+	}
+}
+
+func TestDeployGateway_UsesLookPathHook(t *testing.T) {
+	d := &DefaultKubeDeployer{
+		LookPath: func(string) (string, error) { return "", errors.New("not found") },
+	}
+	if err := d.DeployGateway(context.Background(), false); err == nil || !strings.Contains(err.Error(), "helm not found") {
+		t.Fatalf("expected helm not found error via LookPath hook, got %v", err)
+	}
+}
+
+func TestWaitForEnvoyServiceConverged_EmptyTypeDefaultsToClusterIP(t *testing.T) {
+	origInterval := serviceConvergePollInterval
+	serviceConvergePollInterval = time.Millisecond
+	t.Cleanup(func() { serviceConvergePollInterval = origInterval })
+
+	d := &DefaultKubeDeployer{
+		CommandRunner: func(_ context.Context, _ []byte, _ string, _ ...string) ([]byte, error) {
+			// Empty spec.type in Kubernetes defaults to ClusterIP, never NodePort.
+			return []byte(`{"items":[{"metadata":{"name":"envoy-svc","namespace":"envoy-gateway-system","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"ports":[{"port":8080}]}}]}`), nil
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if err := d.waitForEnvoyServiceConverged(ctx, "envoy-ai-gateway", "oscar-svc", 8080, "NodePort", 0); err == nil {
+		t.Fatal("expected empty spec.type not to match desired NodePort")
+	}
+	if err := d.waitForEnvoyServiceConverged(context.Background(), "envoy-ai-gateway", "oscar-svc", 8080, "ClusterIP", 0); err != nil {
+		t.Fatalf("expected empty spec.type to match ClusterIP, got %v", err)
+	}
+}
+
+func TestWaitForEnvoyDataPlane_FiltersByOwningNamespaceWithFallback(t *testing.T) {
+	origInterval := serviceConvergePollInterval
+	serviceConvergePollInterval = time.Millisecond
+	t.Cleanup(func() { serviceConvergePollInterval = origInterval })
+
+	t.Run("prefers_matching_namespace", func(t *testing.T) {
+		var waitedDeploy string
+		d := &DefaultKubeDeployer{
+			CommandRunner: func(_ context.Context, _ []byte, _ string, args ...string) ([]byte, error) {
+				cmd := strings.Join(args, " ")
+				if strings.Contains(cmd, "get deployment") {
+					return []byte(`{"items":[
+						{"metadata":{"name":"envoy-other-ns","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"other-ns"}}},
+						{"metadata":{"name":"envoy-target-ns","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}}}
+					]}`), nil
+				}
+				if strings.Contains(cmd, "wait --for=condition=Available") {
+					waitedDeploy = cmd
+				}
+				return []byte("ok"), nil
+			},
+		}
+		if err := d.waitForEnvoyDataPlane(context.Background(), "envoy-ai-gateway", "oscar-svc"); err != nil {
+			t.Fatalf("waitForEnvoyDataPlane failed: %v", err)
+		}
+		if !strings.Contains(waitedDeploy, "deployment/envoy-target-ns") {
+			t.Fatalf("expected wait on envoy-target-ns, got %q", waitedDeploy)
+		}
+	})
+
+	t.Run("falls_back_to_unlabeled", func(t *testing.T) {
+		var waitedDeploy string
+		d := &DefaultKubeDeployer{
+			CommandRunner: func(_ context.Context, _ []byte, _ string, args ...string) ([]byte, error) {
+				cmd := strings.Join(args, " ")
+				if strings.Contains(cmd, "get deployment") {
+					return []byte(`{"items":[
+						{"metadata":{"name":"envoy-other-ns","labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"other-ns"}}},
+						{"metadata":{"name":"envoy-unlabeled"}}
+					]}`), nil
+				}
+				if strings.Contains(cmd, "wait --for=condition=Available") {
+					waitedDeploy = cmd
+				}
+				return []byte("ok"), nil
+			},
+		}
+		if err := d.waitForEnvoyDataPlane(context.Background(), "envoy-ai-gateway", "oscar-svc"); err != nil {
+			t.Fatalf("waitForEnvoyDataPlane failed: %v", err)
+		}
+		if !strings.Contains(waitedDeploy, "deployment/envoy-unlabeled") {
+			t.Fatalf("expected fallback wait on envoy-unlabeled, got %q", waitedDeploy)
+		}
+	})
 }

@@ -195,6 +195,9 @@ func (s *GrpcExtProcServer) processRequestHeaders(
 	ctx context.Context,
 	reqHeaders *extprocv3.HttpHeaders,
 ) (*extprocv3.ProcessingResponse, domain.RoutingDecision) {
+	if ctx.Err() != nil {
+		return nil, domain.RoutingDecision{}
+	}
 	headersMap := extractHeaders(reqHeaders)
 
 	reqID := headersMap["x-request-id"]
@@ -202,12 +205,28 @@ func (s *GrpcExtProcServer) processRequestHeaders(
 		reqID = fmt.Sprintf("extproc-%d", time.Now().UnixNano()%1000000)
 	}
 
-	model := headersMap["x-ai-eg-model"]
+	model := strings.TrimSpace(headersMap["x-ai-eg-model"])
 	if model == "" {
-		model = headersMap["x-model-name"]
+		model = strings.TrimSpace(headersMap["x-model-name"])
 	}
 	if model == "" {
-		model = s.settings.ModelName
+		model = strings.TrimSpace(s.settings.ModelName)
+	}
+	if model == "" {
+		log.Printf("[EPP-gRPC] Returning 503 (request_id=%s): missing model name", reqID)
+		decision := domain.RoutingDecision{
+			RequestID: reqID,
+			Mode:      domain.RoutingMode(s.settings.RoutingMode),
+			Reason:    "missing_model",
+		}
+		return &extprocv3.ProcessingResponse{
+			Response: &extprocv3.ProcessingResponse_ImmediateResponse{
+				ImmediateResponse: &extprocv3.ImmediateResponse{
+					Status: &typev3.HttpStatus{Code: typev3.StatusCode_ServiceUnavailable},
+					Body:   []byte("missing model name"),
+				},
+			},
+		}, decision
 	}
 
 	log.Printf("[EPP-gRPC] Processing request headers for model '%s' (request_id=%s)", model, reqID)

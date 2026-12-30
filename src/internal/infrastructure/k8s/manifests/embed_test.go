@@ -51,17 +51,35 @@ func TestEmbeddedManifestsExist(t *testing.T) {
 }
 
 func TestRenderManifest(t *testing.T) {
-	rawTemplate := []byte("namespace: ${NAMESPACE}\nmodel: ${MODEL_NAME}\nport: ${PORT}")
+	rawTemplate := []byte("namespace: ${NAMESPACE}\nmodel: ${MODEL_NAME}\nport: ${PORT}\npatch: ${PATCH}")
 	vars := map[string]string{
 		"NAMESPACE":  "custom-ns",
 		"MODEL_NAME": "llama-3-8b",
 		"PORT":       "9002",
+		"PATCH":      "",
 	}
 
 	rendered := RenderManifest(rawTemplate, vars)
-	expected := "namespace: custom-ns\nmodel: llama-3-8b\nport: 9002"
+	expected := "namespace: custom-ns\nmodel: llama-3-8b\nport: 9002\npatch: "
 	if rendered != expected {
 		t.Fatalf("expected rendered string:\n%s\ngot:\n%s", expected, rendered)
+	}
+}
+
+func TestRenderManifest_DoesNotExpandFromEnvironmentOrBareVars(t *testing.T) {
+	t.Setenv("HOME", "/should-not-leak")
+	t.Setenv("SECRET_TOKEN", "top-secret-value")
+
+	rawTemplate := []byte("home_bare: $HOME\nhome_braced: ${HOME}\nsecret: ${SECRET_TOKEN}\nunknown: ${UNMAPPED}\nmodel: ${MODEL_NAME}")
+	rendered := RenderManifest(rawTemplate, map[string]string{
+		"MODEL_NAME": "qwen2-5-05b-instruct",
+	})
+	expected := "home_bare: $HOME\nhome_braced: ${HOME}\nsecret: ${SECRET_TOKEN}\nunknown: ${UNMAPPED}\nmodel: qwen2-5-05b-instruct"
+	if rendered != expected {
+		t.Fatalf("expected rendered string:\n%s\ngot:\n%s", expected, rendered)
+	}
+	if strings.Contains(rendered, "/should-not-leak") || strings.Contains(rendered, "top-secret-value") {
+		t.Fatalf("RenderManifest leaked environment variable into rendered output:\n%s", rendered)
 	}
 }
 

@@ -558,7 +558,8 @@ func buildPodSummary(
 	},
 ) WorkerPodSummary {
 	role := "worker"
-	if labels["app.kubernetes.io/component"] == "llminferenceservice-router-scheduler" {
+	if labels["app.kubernetes.io/component"] == "llminferenceservice-router-scheduler" ||
+		labels["kserve.io/component"] == "router-scheduler" {
 		role = "router-scheduler"
 	}
 
@@ -602,7 +603,7 @@ func buildPodSummary(
 func (m *MeshInspector) inspectGateway(ctx context.Context, opts StatusOptions, report *MeshStatusReport) {
 	report.Gateway.EnvoyControllerStatus = m.deploymentReadySummary(ctx, "envoy-gateway-system", "envoy-gateway")
 	report.Gateway.AIGatewayControllerStatus = m.deploymentReadySummary(ctx, "envoy-ai-gateway-system", "ai-gateway-controller")
-	report.Gateway.DataPlaneStatus = m.deploymentReadySummaryByLabel(ctx, "envoy-gateway-system", fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", opts.GatewayName))
+	report.Gateway.DataPlaneStatus = m.deploymentReadySummaryByLabel(ctx, "envoy-gateway-system", fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", opts.GatewayName), opts.Namespace)
 
 	// Check Gateway resources across all namespaces
 	if out, err := m.RunCommand(ctx, "kubectl", "get", "gateways", "-A", "-o", "json"); err == nil {
@@ -716,8 +717,10 @@ func (m *MeshInspector) inspectGateway(ctx context.Context, opts StatusOptions, 
 				for _, rule := range r.Spec.Rules {
 					for _, match := range rule.Matches {
 						for _, h := range match.Headers {
-							if h.Value != "" {
-								models = append(models, h.Value)
+							if strings.EqualFold(strings.TrimSpace(h.Name), "x-ai-eg-model") {
+								if val := strings.TrimSpace(h.Value); val != "" {
+									models = append(models, val)
+								}
 							}
 						}
 					}
@@ -776,6 +779,7 @@ func (m *MeshInspector) inspectGateway(ctx context.Context, opts StatusOptions, 
 			if len(eep.Spec.TargetRefs) > 0 {
 				ep.TargetKind = eep.Spec.TargetRefs[0].Kind
 				ep.TargetName = eep.Spec.TargetRefs[0].Name
+				ep.TargetExists = false
 				for _, gw := range report.Gateway.Gateways {
 					if gw.Name == ep.TargetName && gw.Namespace == opts.Namespace {
 						ep.TargetExists = true
@@ -882,24 +886,29 @@ func (m *MeshInspector) defaultFetchEPPVerify(ctx context.Context, namespace, sv
 	if err := cmd.Start(); err != nil {
 		return nil, "", fmt.Errorf("failed to start kubectl port-forward: %w", err)
 	}
+	portRe := regexp.MustCompile(`127\.0\.0\.1:(\d+)`)
+	localPortCh := make(chan string, 1)
+	readerDone := make(chan struct{})
+	go func() {
+		defer close(readerDone)
+		sent := false
+		scanner := bufio.NewScanner(stdout)
+		for scanner.Scan() {
+			if !sent {
+				if matches := portRe.FindStringSubmatch(scanner.Text()); len(matches) == 2 {
+					localPortCh <- matches[1]
+					sent = true
+				}
+			}
+		}
+		close(localPortCh)
+	}()
 	defer func() {
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
+		<-readerDone
 		_ = cmd.Wait()
-	}()
-
-	portRe := regexp.MustCompile(`127\.0\.0\.1:(\d+)`)
-	localPortCh := make(chan string, 1)
-	go func() {
-		scanner := bufio.NewScanner(stdout)
-		for scanner.Scan() {
-			if matches := portRe.FindStringSubmatch(scanner.Text()); len(matches) == 2 {
-				localPortCh <- matches[1]
-				return
-			}
-		}
-		close(localPortCh)
 	}()
 
 	select {
@@ -918,7 +927,10 @@ func (m *MeshInspector) defaultFetchEPPVerify(ctx context.Context, namespace, sv
 	}
 }
 
-// httpGetWithTimeout performs an HTTP GET with timeout and returns the body on HTTP 200.
+// maxVerifyResponseBytes caps the response body read by httpGetWithTimeout (2 MiB).
+const maxVerifyResponseBytes = 2 * 1024 * 1024
+
+// httpGetWithTimeout performs an HTTP GET with timeout and returns the capped body on HTTP 200.
 func httpGetWithTimeout(ctx context.Context, url string, timeout time.Duration) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -934,7 +946,14 @@ func httpGetWithTimeout(ctx context.Context, url string, timeout time.Duration) 
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxVerifyResponseBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxVerifyResponseBytes {
+		return nil, fmt.Errorf("response body exceeded %d bytes", maxVerifyResponseBytes)
+	}
+	return data, nil
 }
 
 // deploymentReadySummary formats the availability ratio for a named Deployment.
@@ -964,35 +983,58 @@ func (m *MeshInspector) deploymentReadySummary(ctx context.Context, namespace, n
 	return fmt.Sprintf("Unavailable (%d/%d)", dep.Status.ReadyReplicas, desired)
 }
 
-// deploymentReadySummaryByLabel formats the availability ratio for the first Deployment
-// matching labelSelector in namespace.
-func (m *MeshInspector) deploymentReadySummaryByLabel(ctx context.Context, namespace, labelSelector string) string {
+// deploymentReadySummaryByLabel formats the availability ratio for the Deployment matching
+// labelSelector in namespace whose owning-gateway-namespace matches targetNamespace
+// (falling back to the first unlabeled Deployment).
+func (m *MeshInspector) deploymentReadySummaryByLabel(ctx context.Context, namespace, labelSelector, targetNamespace string) string {
 	out, err := m.RunCommand(ctx, "kubectl", "get", "deployment", "-n", namespace, "-l", labelSelector, "-o", "json")
 	if err != nil {
 		return "Not provisioned"
 	}
+	type depItem struct {
+		Metadata struct {
+			Labels map[string]string `json:"labels"`
+		} `json:"metadata"`
+		Spec struct {
+			Replicas *int32 `json:"replicas"`
+		} `json:"spec"`
+		Status struct {
+			ReadyReplicas int32 `json:"readyReplicas"`
+		} `json:"status"`
+	}
 	var list struct {
-		Items []struct {
-			Spec struct {
-				Replicas *int32 `json:"replicas"`
-			} `json:"spec"`
-			Status struct {
-				ReadyReplicas int32 `json:"readyReplicas"`
-			} `json:"status"`
-		} `json:"items"`
+		Items []depItem `json:"items"`
 	}
 	if json.Unmarshal(out, &list) != nil || len(list.Items) == 0 {
 		return "Not provisioned"
 	}
-	dep := list.Items[0]
+	var selected *depItem
+	var fallback *depItem
+	for i := range list.Items {
+		item := &list.Items[i]
+		ownerNS := item.Metadata.Labels["gateway.envoyproxy.io/owning-gateway-namespace"]
+		if ownerNS == targetNamespace && targetNamespace != "" {
+			selected = item
+			break
+		}
+		if ownerNS == "" && fallback == nil {
+			fallback = item
+		}
+	}
+	if selected == nil {
+		selected = fallback
+	}
+	if selected == nil {
+		return "Not provisioned"
+	}
 	desired := int32(1)
-	if dep.Spec.Replicas != nil {
-		desired = *dep.Spec.Replicas
+	if selected.Spec.Replicas != nil {
+		desired = *selected.Spec.Replicas
 	}
-	if dep.Status.ReadyReplicas == desired && desired > 0 {
-		return fmt.Sprintf("Available (%d/%d)", dep.Status.ReadyReplicas, desired)
+	if selected.Status.ReadyReplicas == desired && desired > 0 {
+		return fmt.Sprintf("Available (%d/%d)", selected.Status.ReadyReplicas, desired)
 	}
-	return fmt.Sprintf("Unavailable (%d/%d)", dep.Status.ReadyReplicas, desired)
+	return fmt.Sprintf("Unavailable (%d/%d)", selected.Status.ReadyReplicas, desired)
 }
 
 // inspectConnectedModels correlates AIGatewayRoutes with OSCAR services, KServe

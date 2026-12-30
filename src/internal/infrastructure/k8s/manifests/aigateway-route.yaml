@@ -42,7 +42,7 @@ spec:
       matches:
         - headers:
             - name: x-ai-eg-model
-              value: ${MODEL_NAME}
+              value: "${MODEL_NAME}"
       backendRefs:
         - group: inference.networking.k8s.io
           kind: InferencePool

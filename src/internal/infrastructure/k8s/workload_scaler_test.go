@@ -3,12 +3,15 @@ package k8s
 import (
 	"context"
 	"encoding/pem"
+	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
@@ -293,6 +296,59 @@ func TestKServeWorkloadScaler_KubectlFallback(t *testing.T) {
 		want := `patch llminferenceservice qwen2-5-05b-instruct -n oscar-svc --type=merge -p {"spec":{"replicas":1}}`
 		if commands[1] != want {
 			t.Fatalf("patch command = %q, want %q", commands[1], want)
+		}
+	})
+}
+
+func TestKServeWorkloadScaler_TokenPermissionErrorAndConnectionReuse(t *testing.T) {
+	t.Run("surfaces_permission_error_without_kubectl_fallback", func(t *testing.T) {
+		kubectlCalled := false
+		scaler := NewKServeWorkloadScaler(config.Settings{Namespace: "oscar-svc"})
+		scaler.readToken = func() ([]byte, error) { return nil, os.ErrPermission }
+		scaler.runKubectl = func(_ context.Context, _ ...string) ([]byte, error) {
+			kubectlCalled = true
+			return nil, nil
+		}
+
+		err := scaler.ScaleWorkload(context.Background(), "qwen2-5-05b-instruct", 1)
+		if !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("expected permission error, got %v", err)
+		}
+		if kubectlCalled {
+			t.Fatal("expected permission error not to fall back to kubectl")
+		}
+	})
+
+	t.Run("reuses_tls_connection_across_get_and_patch", func(t *testing.T) {
+		var newConns atomic.Int32
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.Method {
+			case http.MethodGet:
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"spec":{"replicas":1}}`))
+			case http.MethodPatch:
+				w.WriteHeader(http.StatusOK)
+			}
+		}))
+		srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			if state == http.StateNew {
+				newConns.Add(1)
+			}
+		}
+		srv.StartTLS()
+		defer srv.Close()
+
+		caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+		scaler := NewKServeWorkloadScaler(config.Settings{Namespace: "oscar-svc"})
+		scaler.apiServerURL = srv.URL
+		scaler.readToken = func() ([]byte, error) { return []byte("tok"), nil }
+		scaler.readCACert = func() ([]byte, error) { return caPEM, nil }
+
+		if err := scaler.ScaleWorkload(context.Background(), "qwen2-5-05b-instruct", 2); err != nil {
+			t.Fatalf("ScaleWorkload failed: %v", err)
+		}
+		if got := newConns.Load(); got != 1 {
+			t.Fatalf("expected 1 reused TLS connection across GET+PATCH, got %d", got)
 		}
 	})
 }

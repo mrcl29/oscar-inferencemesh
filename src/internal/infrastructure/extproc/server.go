@@ -4,6 +4,7 @@
 package extproc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -90,7 +91,14 @@ func NewServer(
 // BuildVerificationReport returns a strictly read-only diagnostic report derived from
 // current dependency health and the latest background reconciliation state.
 func (s *Server) BuildVerificationReport(ctx context.Context) VerificationReport {
-	autoscalerState := s.autoscaler.GetVerificationState(ctx)
+	var autoscalerState application.AutoscalerVerificationState
+	if s.autoscaler != nil {
+		autoscalerState = s.autoscaler.GetVerificationState(ctx)
+	}
+	var pickerState application.PickerVerificationState
+	if s.picker != nil {
+		pickerState = s.picker.GetVerificationState()
+	}
 	var latest domain.ScalingDecision
 	if autoscalerState.LastScalingDecision != nil {
 		latest = *autoscalerState.LastScalingDecision
@@ -113,7 +121,7 @@ func (s *Server) BuildVerificationReport(ctx context.Context) VerificationReport
 		Status:               status,
 		Mode:                 s.settings.RoutingMode,
 		Config:               s.settings,
-		Picker:               s.picker.GetVerificationState(),
+		Picker:               pickerState,
 		Autoscaler:           autoscalerState,
 		LatestReconciliation: latest,
 	}
@@ -133,13 +141,7 @@ func (s *Server) SimulateRequest(
 	if model == "" {
 		model = s.settings.ModelName
 	}
-	prompt := payload.Prompt
-	if prompt == "" {
-		prompt = "Ping verification prompt"
-	}
-	if len(prompt) > 80 {
-		prompt = prompt[:80]
-	}
+	prompt := truncatePromptPreview(payload.Prompt, 80)
 
 	reqCtx := domain.InferenceRequestContext{
 		RequestID:     reqID,
@@ -149,6 +151,17 @@ func (s *Server) SimulateRequest(
 		ReceivedAt:    time.Now().UTC(),
 	}
 	return s.picker.ProcessRequest(ctx, reqCtx)
+}
+
+// truncatePromptPreview defaults empty prompts and truncates to at most maxRunes Unicode runes.
+func truncatePromptPreview(prompt string, maxRunes int) string {
+	if prompt == "" {
+		return "Ping verification prompt"
+	}
+	if runes := []rune(prompt); len(runes) > maxRunes {
+		return string(runes[:maxRunes])
+	}
+	return prompt
 }
 
 // Handler returns the http.Handler Multiplexer for the EPP verification server.
@@ -220,9 +233,21 @@ func (s *Server) Handler() http.Handler {
 		var payload SimulateRequestPayload
 		if r.Body != nil {
 			defer r.Body.Close()
-			bodyBytes, _ := io.ReadAll(io.LimitReader(r.Body, 64*1024))
-			if len(bodyBytes) > 0 {
-				_ = json.Unmarshal(bodyBytes, &payload)
+			const maxSimulateBodyBytes = 64 * 1024
+			bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxSimulateBodyBytes+1))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_request_body"}, nil)
+				return
+			}
+			if len(bodyBytes) > maxSimulateBodyBytes {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request_body_too_large"}, nil)
+				return
+			}
+			if len(bytes.TrimSpace(bodyBytes)) > 0 {
+				if err := json.Unmarshal(bodyBytes, &payload); err != nil {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid_json"}, nil)
+					return
+				}
 			}
 		}
 
@@ -239,24 +264,50 @@ func (s *Server) Handler() http.Handler {
 // ListenAndServe starts the autonomous reconciliation loop, HTTP verification server,
 // and gRPC ext_proc server with graceful SIGINT/SIGTERM shutdown.
 func (s *Server) ListenAndServe() error {
+	if s.picker == nil {
+		return errors.New("picker service must not be nil")
+	}
+
 	runCtx, stopSignals := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stopSignals()
 
-	controller := application.NewReconciliationController(s.autoscaler, s.settings.ReconcileInterval)
-	if s.leaderElector != nil {
-		controller.SetLeaderElector(s.leaderElector)
+	var controller *application.ReconciliationController
+	if s.autoscaler != nil {
+		controller = application.NewReconciliationController(s.autoscaler, s.settings.ReconcileInterval)
+		if s.leaderElector != nil {
+			controller.SetLeaderElector(s.leaderElector)
+		}
+		controller.Start(runCtx)
 	}
-	controller.Start(runCtx)
-	defer controller.Stop()
+	stopController := func() {
+		if controller != nil {
+			controller.Stop()
+			controller = nil
+		}
+	}
+	defer stopController()
 
 	grpcServer, lis, err := StartGrpcServer(s.settings, s.picker)
 	if err != nil {
 		return fmt.Errorf("failed to initialize gRPC ext_proc server: %w", err)
 	}
-	defer func() {
+	stopGRPC := func() {
 		s.grpcReady.Store(false)
-		grpcServer.GracefulStop()
-	}()
+		done := make(chan struct{})
+		go func() {
+			grpcServer.GracefulStop()
+			close(done)
+		}()
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			log.Printf("[EPP-gRPC] GracefulStop timed out after 10s; forcing Stop()")
+			grpcServer.Stop()
+			<-done
+		}
+	}
 
 	errCh := make(chan error, 2)
 	s.grpcReady.Store(true)
@@ -278,24 +329,34 @@ func (s *Server) ListenAndServe() error {
 		"[EPP-HTTP] Starting Golang verification server on http://%s (GET /livez, GET /readyz, GET /healthz, GET /verify, POST /v1/ext_proc/simulate)",
 		addr,
 	)
+	writeTimeout := 15 * time.Second
+	if candidate := s.settings.WorkerWaitTimeout + 10*time.Second; candidate > writeTimeout {
+		writeTimeout = candidate
+	}
 	httpServer := &http.Server{
 		Addr:              addr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      writeTimeout,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
 		errCh <- httpServer.ListenAndServe()
 	}()
 
-	// Shutdown order: mark gRPC unready first so probes fail immediately, drain HTTP
-	// within 5s, then deferred grpcServer.GracefulStop() and controller.Stop() run.
+	// Shutdown order: mark gRPC unready immediately, cancel runCtx and stop the
+	// reconciliation controller, drain HTTP within 5s, then drain gRPC with a 10s bound.
 	select {
 	case err := <-errCh:
 		s.grpcReady.Store(false)
+		stopSignals()
+		stopController()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
+		stopGRPC()
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -303,9 +364,11 @@ func (s *Server) ListenAndServe() error {
 	case <-runCtx.Done():
 		s.grpcReady.Store(false)
 		log.Printf("[EPP] Shutdown signal received; stopping servers and reconciliation controller...")
+		stopController()
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutdownCtx)
+		stopGRPC()
 		return nil
 	}
 }

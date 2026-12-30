@@ -67,8 +67,8 @@ func TestParsePrometheusText(t *testing.T) {
 		running   int
 	}{
 		{
-			name: "valid vLLM v1 gauges",
-			raw: formatMetrics(0.42, 3, 2),
+			name:      "valid vLLM v1 gauges",
+			raw:       formatMetrics(0.42, 3, 2),
 			reachable: true,
 			kv:        0.42,
 			waiting:   3,
@@ -235,6 +235,32 @@ vllm:num_requests_running 0
 			reachable: false,
 		},
 		{
+			name: "valid OpenMetrics float timestamp is accepted",
+			raw: `vllm:kv_cache_usage_perc 0.25 1700000000.123
+vllm:num_requests_waiting 1 1700000000.456
+vllm:num_requests_running 2 1700000000.789
+`,
+			reachable: true,
+			kv:        0.25,
+			waiting:   1,
+			running:   2,
+		},
+		{
+			name:      "negative float timestamp is unreachable",
+			raw:       "vllm:kv_cache_usage_perc 0.2 -1.5\nvllm:num_requests_waiting 0\nvllm:num_requests_running 0\n",
+			reachable: false,
+		},
+		{
+			name:      "NaN float timestamp is unreachable",
+			raw:       "vllm:kv_cache_usage_perc 0.2 NaN\nvllm:num_requests_waiting 0\nvllm:num_requests_running 0\n",
+			reachable: false,
+		},
+		{
+			name:      "Inf float timestamp is unreachable",
+			raw:       "vllm:kv_cache_usage_perc 0.2 +Inf\nvllm:num_requests_waiting 0\nvllm:num_requests_running 0\n",
+			reachable: false,
+		},
+		{
 			name:      "scanner error from oversized line is unreachable",
 			raw:       longLine,
 			reachable: false,
@@ -397,9 +423,7 @@ func TestVllmPrometheusAdapter_BoundedConcurrency(t *testing.T) {
 		endpoints[i] = endpointFromURL(t, fmt.Sprintf("worker-%d", i), srv.URL)
 	}
 
-	start := time.Now()
 	res := adapter.CollectAll(context.Background(), endpoints)
-	elapsed := time.Since(start)
 
 	if len(res) != len(endpoints) {
 		t.Fatalf("expected %d results, got %d", len(endpoints), len(res))
@@ -412,9 +436,9 @@ func TestVllmPrometheusAdapter_BoundedConcurrency(t *testing.T) {
 	if gotPeak := atomic.LoadInt32(&peak); gotPeak > 2 {
 		t.Fatalf("expected peak concurrency <= 2, got %d", gotPeak)
 	}
-	// Serial would take >= 360ms; bounded at 2 takes ~180ms.
-	if elapsed >= 340*time.Millisecond {
-		t.Fatalf("expected concurrent execution faster than serial, took %v", elapsed)
+	// Prove multiple scrapes ran concurrently without brittle wall-clock upper bounds.
+	if gotPeak := atomic.LoadInt32(&peak); gotPeak < 2 {
+		t.Fatalf("expected peak concurrency == 2 under 6 concurrent workers, got %d", gotPeak)
 	}
 }
 
@@ -742,5 +766,100 @@ func TestVllmPrometheusAdapter_CollisionSafeAcrossClusters(t *testing.T) {
 	}
 	if gotB.ClusterID != "cluster-b" || gotB.EndpointKey != epB.Key() || gotB.KVCacheUsagePerc != 0.05 || gotB.WaitingRequests != 0 {
 		t.Fatalf("unexpected cluster-b snapshot: %+v", gotB)
+	}
+}
+
+func TestVllmPrometheusAdapter_SemaphoreStarvationDoesNotNegativeCache(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(formatMetrics(0.12, 0, 1)))
+	}))
+	defer srv.Close()
+
+	adapter := NewVllmPrometheusAdapter(config.Settings{
+		MetricsScrapeTimeout: 100 * time.Millisecond,
+		MetricsMaxAge:        10 * time.Second,
+	})
+	adapter.sem = make(chan struct{}, 1)
+	defer adapter.Close()
+
+	// Saturate the semaphore so the first CollectAll waits without starting its HTTP scrape.
+	adapter.sem <- struct{}{}
+	ep := endpointFromURL(t, "healthy-worker", srv.URL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	first := adapter.CollectAll(ctx, []domain.WorkerEndpoint{ep})
+	if first[ep.Key()].Reachable {
+		t.Fatalf("expected unreachable result when caller timed out waiting for semaphore")
+	}
+
+	adapter.mu.Lock()
+	_, negativeCached := adapter.cache[endpointCacheKey(ep)]
+	adapter.mu.Unlock()
+	if negativeCached {
+		t.Fatal("expected semaphore wait not to negative-cache worker before an HTTP scrape ran")
+	}
+
+	// Release semaphore; the queued flight now runs immediately and succeeds.
+	<-adapter.sem
+	second := adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
+	if !second[ep.Key()].Reachable || second[ep.Key()].KVCacheUsagePerc != 0.12 {
+		t.Fatalf("expected healthy worker reachable after semaphore release, got %+v", second[ep.Key()])
+	}
+}
+
+func TestVllmPrometheusAdapter_IPv6Endpoint(t *testing.T) {
+	lis, err := net.Listen("tcp6", "[::1]:0")
+	if err != nil {
+		t.Skipf("IPv6 loopback unavailable: %v", err)
+	}
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(formatMetrics(0.31, 1, 2)))
+	}))
+	srv.Listener = lis
+	srv.Start()
+	defer srv.Close()
+
+	ep := endpointFromURL(t, "ipv6-worker", srv.URL)
+	if ep.Address != "::1" {
+		t.Fatalf("expected IPv6 literal ::1, got %q", ep.Address)
+	}
+
+	adapter := NewVllmPrometheusAdapter(config.Settings{
+		MetricsScrapeTimeout: time.Second,
+		MetricsMaxAge:        5 * time.Second,
+	})
+	defer adapter.Close()
+
+	res := adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
+	got := res[ep.Key()]
+	if !got.Reachable || got.KVCacheUsagePerc != 0.31 || got.WaitingRequests != 1 || got.RunningRequests != 2 {
+		t.Fatalf("expected reachable IPv6 worker snapshot, got %+v", got)
+	}
+}
+
+func TestVllmPrometheusAdapter_OversizedBodyRejected(t *testing.T) {
+	prefix := formatMetrics(0.25, 0, 1)
+	padding := strings.Repeat("# pad\n", (maxResponseBodyBytes/6)+10)
+	oversized := prefix + padding
+	if len(oversized) <= maxResponseBodyBytes {
+		t.Fatalf("test setup error: payload size %d <= %d", len(oversized), maxResponseBodyBytes)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(oversized))
+	}))
+	defer srv.Close()
+
+	adapter := NewVllmPrometheusAdapter(config.Settings{
+		MetricsScrapeTimeout: 2 * time.Second,
+		MetricsMaxAge:        5 * time.Second,
+	})
+	defer adapter.Close()
+
+	ep := endpointFromURL(t, "oversized-worker", srv.URL)
+	res := adapter.CollectAll(context.Background(), []domain.WorkerEndpoint{ep})
+	if res[ep.Key()].Reachable {
+		t.Fatalf("expected oversized /metrics body (> %d bytes) to fail closed as unreachable", maxResponseBodyBytes)
 	}
 }

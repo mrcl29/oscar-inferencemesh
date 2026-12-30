@@ -1,9 +1,9 @@
 # syntax=docker/dockerfile:1
 # Multi-stage build for the OSCAR InferenceMesh Endpoint Picker (EPP)
-FROM golang:alpine AS builder
+FROM golang:1.26-alpine AS builder
 
 WORKDIR /app
-ENV GOTOOLCHAIN=auto
+ENV GOTOOLCHAIN=local
 
 # Copy dependency manifests
 COPY src/go.mod src/go.sum* ./
@@ -18,7 +18,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /bin/epp ./c
 # Final minimal runner image
 FROM alpine:3.20
 
-RUN apk --no-cache add ca-certificates curl tzdata \
+RUN apk --no-cache add ca-certificates tzdata \
     && addgroup -g 65532 -S epp \
     && adduser -u 65532 -S -G epp -h /nonexistent -s /sbin/nologin epp
 

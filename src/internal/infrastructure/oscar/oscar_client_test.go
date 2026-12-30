@@ -723,4 +723,87 @@ func TestControlPlaneAdapter_OscarV4KServeSchemaAndDefaultFallbacks(t *testing.T
 			t.Fatalf("expected 0 PUTs for both-zero, got %d", atomic.LoadInt32(&putCalls))
 		}
 	})
+
+	t.Run("empty_kserve_does_not_shadow_and_null_scale_keys_preserve_defaults", func(t *testing.T) {
+		services := map[string]map[string]any{
+			"empty-kserve-with-model-serving": {
+				"name":       "empty-kserve-with-model-serving",
+				"cluster_id": "local",
+				"kserve":     map[string]any{},
+				"model_serving": map[string]any{
+					"llm_inference": map[string]any{"min_scale": 1, "max_scale": 4},
+				},
+			},
+			"empty-kserve-with-expose": {
+				"name":       "empty-kserve-with-expose",
+				"cluster_id": "local",
+				"kserve":     map[string]any{},
+				"expose":     map[string]any{"min_scale": 1, "max_scale": 3},
+			},
+			"empty-kserve-with-sync": {
+				"name":        "empty-kserve-with-sync",
+				"cluster_id":  "local",
+				"kserve":      map[string]any{},
+				"synchronous": map[string]any{"min_scale": 0, "max_scale": 5},
+			},
+			"empty-kserve-alone": {
+				"name":       "empty-kserve-alone",
+				"cluster_id": "local",
+				"kserve":     map[string]any{},
+			},
+			"kserve-llm-null-bounds": {
+				"name":       "kserve-llm-null-bounds",
+				"cluster_id": "local",
+				"kserve": map[string]any{
+					"type":      "llm_inference",
+					"min_scale": nil,
+					"max_scale": nil,
+				},
+			},
+			"kserve-llm-null-min-set-max": {
+				"name":       "kserve-llm-null-min-set-max",
+				"cluster_id": "local",
+				"kserve": map[string]any{
+					"type":      "llm_inference",
+					"min_scale": nil,
+					"max_scale": 4,
+				},
+			},
+		}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			name := strings.TrimPrefix(r.URL.Path, "/system/services/")
+			svc, ok := services[name]
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(svc)
+		}))
+		defer srv.Close()
+
+		adapter := oscar.NewControlPlaneAdapter(config.Settings{OscarEndpoint: srv.URL, OscarClusterID: "local"})
+		cases := []struct {
+			name   string
+			wantOK bool
+			min    int
+			max    int
+			source string
+		}{
+			{"empty-kserve-with-model-serving", true, 1, 4, "model_serving.llm_inference"},
+			{"empty-kserve-with-expose", true, 1, 3, "expose"},
+			{"empty-kserve-with-sync", true, 0, 5, "synchronous"},
+			{"empty-kserve-alone", false, 0, 0, ""},
+			{"kserve-llm-null-bounds", true, 1, 1, "kserve"},
+			{"kserve-llm-null-min-set-max", true, 0, 4, "kserve"},
+		}
+		for _, tc := range cases {
+			got, err := adapter.GetService(context.Background(), tc.name)
+			if err != nil || got == nil {
+				t.Fatalf("GetService(%s) failed: got=%+v err=%v", tc.name, got, err)
+			}
+			if got.ScaleBoundsConfigured != tc.wantOK || got.MinReplicas != tc.min || got.MaxReplicas != tc.max || got.ScaleSource != tc.source {
+				t.Fatalf("GetService(%s) = %+v, want ok=%v min=%d max=%d source=%q", tc.name, got, tc.wantOK, tc.min, tc.max, tc.source)
+			}
+		}
+	})
 }

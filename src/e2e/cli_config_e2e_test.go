@@ -29,6 +29,7 @@ func TestE2E_01_CLIConfigAndValidation(t *testing.T) {
 		env := []string{
 			"OSCAR_IM_CONFIG=" + cfgPath,
 			"HOME=" + tmp,
+			"KUBECONFIG=" + filepath.Join(tmp, "nonexistent-kubeconfig"),
 		}
 
 		if out, err := runBinary(t, cli, env, "version"); err != nil || strings.TrimSpace(out) == "" {
@@ -82,7 +83,9 @@ func TestE2E_01_CLIConfigAndValidation(t *testing.T) {
 	})
 
 	t.Run("epp_startup_validation_fails_fast", func(t *testing.T) {
-		tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+		tmpDir := t.TempDir()
+		tmpCfg := filepath.Join(tmpDir, "config.yaml")
+		isolatedKubeconfig := filepath.Join(tmpDir, "nonexistent-kubeconfig")
 		cases := []struct {
 			name string
 			env  []string
@@ -95,7 +98,10 @@ func TestE2E_01_CLIConfigAndValidation(t *testing.T) {
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
-				env := append([]string{"OSCAR_IM_CONFIG=" + tmpCfg}, tc.env...)
+				env := append([]string{
+					"OSCAR_IM_CONFIG=" + tmpCfg,
+					"KUBECONFIG=" + isolatedKubeconfig,
+				}, tc.env...)
 				out, err := runBinary(t, epp, env, "--self-check")
 				if err == nil {
 					t.Fatalf("expected non-zero exit for %s, got output:\n%s", tc.name, out)
@@ -105,9 +111,11 @@ func TestE2E_01_CLIConfigAndValidation(t *testing.T) {
 	})
 
 	t.Run("epp_self_check_redacts_oscar_credentials", func(t *testing.T) {
-		tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+		tmpDir := t.TempDir()
+		tmpCfg := filepath.Join(tmpDir, "config.yaml")
 		env := []string{
 			"OSCAR_IM_CONFIG=" + tmpCfg,
+			"KUBECONFIG=" + filepath.Join(tmpDir, "nonexistent-kubeconfig"),
 			"OSCAR_ENDPOINT=http://127.0.0.1:1",
 			"OSCAR_AUTH_USER=e2e-secret-user",
 			"OSCAR_AUTH_PASSWORD=e2e-secret-password",

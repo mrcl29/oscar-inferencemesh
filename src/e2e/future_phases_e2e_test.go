@@ -34,7 +34,6 @@ import (
 // autoscaling, cooldown behavior, and reconciliation error surfacing.
 func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 	t.Run("scale_up_on_high_saturation_triggers_oscar_put", func(t *testing.T) {
-		_, epp := buildBinariesOnce(t)
 		satWorker := newMockVLLMWorker(t, "sat-0", 0.95, 8, 4)
 		mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
 			"qwen2-5-05b-instruct": {
@@ -45,9 +44,56 @@ func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 				},
 			},
 		})
-		tmpCfg := filepath.Join(t.TempDir(), "config.yaml")
+		settings := config.Settings{
+			ModelName:                 "qwen2-5-05b-instruct",
+			Namespace:                 "oscar-svc",
+			OscarEndpoint:             mockOsc.server.URL,
+			OscarClusterID:            "local",
+			MetricsScrapeTimeout:      time.Second,
+			MetricsMaxAge:             10 * time.Second,
+			KVCacheUpscaleThreshold:   0.80,
+			WaitingQueueUpscaleThresh: 5,
+		}
+		disc := &staticDiscovery{endpoints: []domain.WorkerEndpoint{satWorker.endpoint(settings.ModelName)}}
+		collector := metrics.NewVllmPrometheusAdapter(settings)
+		t.Cleanup(collector.Close)
+		policy := application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+			KVCacheUpscaleThreshold:   settings.KVCacheUpscaleThreshold,
+			WaitingQueueUpscaleThresh: settings.WaitingQueueUpscaleThresh,
+			MetricsMaxAge:             settings.MetricsMaxAge,
+		})
+		orch := application.NewAutoscalerOrchestrator(
+			settings.ModelName,
+			disc,
+			collector,
+			policy,
+			oscar.NewControlPlaneAdapter(settings),
+		)
+
+		dec := orch.ReconcileOnce(context.Background())
+		if dec.Action != domain.ScalingActionScaleUp || !dec.Applied {
+			t.Fatalf("expected applied scale_up on high saturation, got %+v", dec)
+		}
+		if got := mockOsc.getPutCalls(); got != 1 {
+			t.Fatalf("expected 1 OSCAR PUT call on scale_up, got %d", got)
+		}
+	})
+
+	t.Run("epp_self_check_stdout_json_reports_active_autoscaler", func(t *testing.T) {
+		_, epp := buildBinariesOnce(t)
+		mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
+			"qwen2-5-05b-instruct": {
+				"name":       "qwen2-5-05b-instruct",
+				"cluster_id": "local",
+				"model_serving": map[string]any{
+					"llm_inference": map[string]any{"source": "oci://example/qwen", "min_scale": 1, "max_scale": 4},
+				},
+			},
+		})
+		tmpDir := t.TempDir()
 		env := []string{
-			"OSCAR_IM_CONFIG=" + tmpCfg,
+			"OSCAR_IM_CONFIG=" + filepath.Join(tmpDir, "config.yaml"),
+			"KUBECONFIG=" + filepath.Join(tmpDir, "nonexistent-kubeconfig"),
 			"EPP_MODEL_NAME=qwen2-5-05b-instruct",
 			"EPP_AUTOSCALER_MODE=active",
 			"EPP_KV_CACHE_THRESHOLD=0.80",
@@ -55,22 +101,20 @@ func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 			"OSCAR_ENDPOINT=" + mockOsc.server.URL,
 			"OSCAR_CLUSTER_ID=local",
 		}
-		_ = satWorker
-		out, err := runBinary(t, epp, env, "--self-check")
+		stdout, stderr, err := runBinarySplit(t, epp, env, "--self-check")
 		if err != nil {
-			t.Fatalf("--self-check failed: %v\n%s", err, out)
+			t.Fatalf("--self-check failed: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 		}
 		var report extproc.VerificationReport
-		if err := json.Unmarshal([]byte(out), &report); err != nil {
-			t.Fatalf("invalid --self-check JSON: %v", err)
+		if err := json.Unmarshal([]byte(stdout), &report); err != nil {
+			t.Fatalf("invalid --self-check stdout JSON: %v\nstdout:\n%s\nstderr:\n%s", err, stdout, stderr)
 		}
 		if report.LatestReconciliation.Action == domain.ScalingActionNoOp && strings.Contains(report.LatestReconciliation.Reason, "Active scaling disabled") {
-			t.Fatalf("Phase 4.1 (FG-05) not implemented: EPP still wires NoOpAutoscalerPolicy (%q)", report.LatestReconciliation.Reason)
+			t.Fatalf("EPP still wires NoOpAutoscalerPolicy (%q)", report.LatestReconciliation.Reason)
 		}
 	})
 
 	t.Run("reconcile_surfaces_discovery_and_apply_errors", func(t *testing.T) {
-		disc := &staticDiscovery{err: errors.New("k8s api 500")}
 		mockOsc := newMockOscarServer(t, false, "local", map[string]map[string]any{
 			"qwen2-5-05b-instruct": {
 				"name":       "qwen2-5-05b-instruct",
@@ -81,20 +125,51 @@ func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 			},
 		})
 		mockOsc.failPut = true
-		oscAdapter := oscar.NewControlPlaneAdapter(config.Settings{
+		settings := config.Settings{
 			OscarEndpoint:  mockOsc.server.URL,
 			OscarClusterID: "local",
-		})
-		orch := application.NewAutoscalerOrchestrator(
+		}
+		oscAdapter := oscar.NewControlPlaneAdapter(settings)
+		collector := metrics.NewVllmPrometheusAdapter(config.Settings{})
+		t.Cleanup(collector.Close)
+
+		// 1. Discovery error case.
+		discErr := &staticDiscovery{err: errors.New("k8s api 500")}
+		orchDisc := application.NewAutoscalerOrchestrator(
 			"qwen2-5-05b-instruct",
-			disc,
-			metrics.NewVllmPrometheusAdapter(config.Settings{}),
+			discErr,
+			collector,
 			application.NewNoOpAutoscalerPolicy(),
 			oscAdapter,
 		)
-		dec := orch.ReconcileOnce(context.Background())
+		dec := orchDisc.ReconcileOnce(context.Background())
 		if !strings.Contains(strings.ToLower(dec.Reason), "error") && !strings.Contains(strings.ToLower(dec.Reason), "fail") {
-			t.Fatalf("Phase 4.1 (FG-05) not implemented: ReconcileOnce swallowed discovery error; got reason=%q", dec.Reason)
+			t.Fatalf("ReconcileOnce swallowed discovery error; got reason=%q", dec.Reason)
+		}
+
+		// 2. Apply error case (saturated worker triggers scale_up, OSCAR PUT returns 500).
+		satWorker := newMockVLLMWorker(t, "sat-err-0", 0.95, 8, 4)
+		discSat := &staticDiscovery{endpoints: []domain.WorkerEndpoint{satWorker.endpoint("qwen2-5-05b-instruct")}}
+		orchApply := application.NewAutoscalerOrchestrator(
+			"qwen2-5-05b-instruct",
+			discSat,
+			collector,
+			application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{
+				KVCacheUpscaleThreshold:   0.80,
+				WaitingQueueUpscaleThresh: 5,
+				MetricsMaxAge:             10 * time.Second,
+			}),
+			oscAdapter,
+		)
+		applyDec := orchApply.ReconcileOnce(context.Background())
+		if applyDec.Applied {
+			t.Fatalf("expected Applied=false when OSCAR PUT fails, got %+v", applyDec)
+		}
+		if !strings.Contains(strings.ToLower(applyDec.Reason), "error") && !strings.Contains(strings.ToLower(applyDec.Reason), "fail") {
+			t.Fatalf("ReconcileOnce swallowed apply error; got decision=%+v", applyDec)
+		}
+		if mockOsc.getPutCalls() != 1 {
+			t.Fatalf("expected 1 failed OSCAR PUT attempt, got %d", mockOsc.getPutCalls())
 		}
 	})
 }
@@ -125,7 +200,7 @@ func TestE2E_07_BackgroundControllerAndColdStartCoalescing(t *testing.T) {
 		collector := metrics.NewVllmPrometheusAdapter(settings)
 		t.Cleanup(collector.Close)
 		picker := application.NewEndpointPickerService(disc, collector, application.NewActiveSelector(domain.RoutingModeCompositeScore, time.Second))
-		orch := application.NewAutoscalerOrchestrator(settings.ModelName, disc, collector, application.NewNoOpAutoscalerPolicy(), oscar.NewControlPlaneAdapter(settings))
+		orch := application.NewAutoscalerOrchestrator(settings.ModelName, disc, collector, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), oscar.NewControlPlaneAdapter(settings))
 		stack := startRealEPPStack(t, settings, picker, orch)
 
 		readVerify := func() extproc.VerificationReport {
@@ -161,7 +236,7 @@ func TestE2E_07_BackgroundControllerAndColdStartCoalescing(t *testing.T) {
 		collector := metrics.NewVllmPrometheusAdapter(settings)
 		t.Cleanup(collector.Close)
 		picker := application.NewEndpointPickerService(disc, collector, application.NewActiveSelector(domain.RoutingModeCompositeScore, time.Second))
-		orch := application.NewAutoscalerOrchestrator(settings.ModelName, disc, collector, application.NewNoOpAutoscalerPolicy(), oscar.NewControlPlaneAdapter(settings))
+		orch := application.NewAutoscalerOrchestrator(settings.ModelName, disc, collector, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), oscar.NewControlPlaneAdapter(settings))
 		stack := startRealEPPStack(t, settings, picker, orch)
 
 		resp, err := http.Get(stack.httpServer.URL + "/verify")
@@ -200,18 +275,26 @@ func TestE2E_07_BackgroundControllerAndColdStartCoalescing(t *testing.T) {
 		collector := metrics.NewVllmPrometheusAdapter(settings)
 		t.Cleanup(collector.Close)
 		picker := application.NewEndpointPickerServiceWithWaitTimeout(disc, collector, application.NewActiveSelector(domain.RoutingModeCompositeScore, time.Second), settings.WorkerWaitTimeout)
-		orch := application.NewAutoscalerOrchestrator(settings.ModelName, disc, collector, application.NewNoOpAutoscalerPolicy(), oscar.NewControlPlaneAdapter(settings))
+		orch := application.NewAutoscalerOrchestrator(settings.ModelName, disc, collector, application.NewActiveAutoscalerPolicy(application.ActiveAutoscalerConfig{}), oscar.NewControlPlaneAdapter(settings))
 		stack := startRealEPPStack(t, settings, picker, orch)
 
 		var wg sync.WaitGroup
+		errCh := make(chan error, 5)
 		for i := 0; i < 5; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				_, _, _, _, _, _ = callExtProcFullDuplex(t, stack.grpcAddr, map[string]string{"x-ai-eg-model": "qwen2-5-05b-instruct"}, []byte(`{}`), []byte(`{}`))
+				_, _, _, _, _, _, err := callExtProcFullDuplexErr(stack.grpcAddr, map[string]string{"x-ai-eg-model": "qwen2-5-05b-instruct"}, []byte(`{}`), []byte(`{}`))
+				if err != nil {
+					errCh <- err
+				}
 			}()
 		}
 		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent ext_proc call failed: %v", err)
+		}
 		if got := mockOsc.getPutCalls(); got != 1 {
 			t.Fatalf("Phase 4.2 (FG-07) not implemented: expected 1 coalesced cold-start PUT to OSCAR, got %d", got)
 		}

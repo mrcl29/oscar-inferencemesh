@@ -10,10 +10,12 @@ import (
 	"encoding/pem"
 	"errors"
 	"math/big"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,7 +196,7 @@ func TestListEndpoints_KubectlFallbackWhenNoTokenAndPropagatesError(t *testing.T
 	})
 
 	adapter.readToken = func() ([]byte, error) {
-		return nil, errors.New("no token")
+		return nil, os.ErrNotExist
 	}
 	adapter.kubectlFetch = func(_ context.Context, ns string) ([]byte, error) {
 		if ns != "oscar-svc" {
@@ -208,13 +210,90 @@ func TestListEndpoints_KubectlFallbackWhenNoTokenAndPropagatesError(t *testing.T
 	}
 }
 
+func TestListEndpoints_TokenPermissionErrorSurfacedWithoutKubectlFallback(t *testing.T) {
+	adapter := NewEndpointDiscoveryAdapter(config.Settings{
+		Namespace:          "oscar-svc",
+		ModelName:          "qwen2-5-05b-instruct",
+		DefaultBackendPort: 8000,
+	})
+	kubectlCalled := false
+	adapter.readToken = func() ([]byte, error) {
+		return nil, os.ErrPermission
+	}
+	adapter.kubectlFetch = func(_ context.Context, _ string) ([]byte, error) {
+		kubectlCalled = true
+		return nil, nil
+	}
+
+	if _, err := adapter.ListEndpoints(context.Background(), "qwen2-5-05b-instruct"); err == nil || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected permission error, got %v", err)
+	}
+	if kubectlCalled {
+		t.Fatal("expected permission error not to fall back to kubectl")
+	}
+
+	if _, err := adapter.ListConnectedModels(context.Background()); err == nil || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected ListConnectedModels permission error, got %v", err)
+	}
+	if _, err := adapter.ObserveLifecycle(context.Background(), "qwen2-5-05b-instruct"); err == nil || !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("expected ObserveLifecycle permission error, got %v", err)
+	}
+	if kubectlCalled {
+		t.Fatal("expected permission errors not to fall back to kubectl")
+	}
+}
+
+func TestDefaultInClusterFetch_ReusesConnectionAndRebuildsOnCARotation(t *testing.T) {
+	var newConns atomic.Int32
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer sa-token" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`{"items":[]}`))
+	}))
+	srv.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+		if state == http.StateNew {
+			newConns.Add(1)
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: srv.Certificate().Raw})
+	otherCAPEM := generateSelfSignedCAPEM(t, "rotated-untrusted-ca")
+	activeCA := caPEM
+
+	adapter := NewEndpointDiscoveryAdapter(config.Settings{
+		Namespace:          "oscar-svc",
+		ModelName:          "qwen2-5-05b-instruct",
+		DefaultBackendPort: 8000,
+	})
+	adapter.readCACert = func() ([]byte, error) { return activeCA, nil }
+
+	for i := 0; i < 3; i++ {
+		if _, err := adapter.defaultInClusterFetch(context.Background(), srv.URL+"/api/v1/namespaces/oscar-svc/pods", "sa-token"); err != nil {
+			t.Fatalf("call %d failed: %v", i, err)
+		}
+	}
+	if got := newConns.Load(); got != 1 {
+		t.Fatalf("expected 1 reused TLS connection across 3 calls, got %d", got)
+	}
+
+	// Rotating CA bytes must rebuild TLS config (untrusted CA is now rejected).
+	activeCA = otherCAPEM
+	if _, err := adapter.defaultInClusterFetch(context.Background(), srv.URL+"/api/v1/namespaces/oscar-svc/pods", "sa-token"); err == nil {
+		t.Fatal("expected request to fail after rotating to untrusted CA")
+	}
+}
+
 func TestListEndpoints_InvalidJSONReturnsError(t *testing.T) {
 	adapter := NewEndpointDiscoveryAdapter(config.Settings{
 		Namespace: "oscar-svc",
 		ModelName: "qwen2-5-05b-instruct",
 	})
 	adapter.readToken = func() ([]byte, error) {
-		return nil, errors.New("no token")
+		return nil, os.ErrNotExist
 	}
 	adapter.kubectlFetch = func(_ context.Context, _ string) ([]byte, error) {
 		return []byte("{not-json"), nil
@@ -362,7 +441,7 @@ func TestObserveLifecycle_ClassifiesAllStates(t *testing.T) {
 		ModelName:          "qwen2-5-05b-instruct",
 		DefaultBackendPort: 8000,
 	})
-	adapter.readToken = func() ([]byte, error) { return nil, errors.New("no token") }
+	adapter.readToken = func() ([]byte, error) { return nil, os.ErrNotExist }
 
 	podsJSON := `{
 		"items": [
@@ -394,9 +473,9 @@ func TestObserveLifecycle_ClassifiesAllStates(t *testing.T) {
 
 func TestListConnectedModels(t *testing.T) {
 	tests := []struct {
-		name        string
-		inCluster   bool
-		responses   map[string]struct {
+		name      string
+		inCluster bool
+		responses map[string]struct {
 			status int
 			body   string
 			err    error

@@ -416,18 +416,27 @@ type parsedScaleBounds struct {
 	configured      bool
 }
 
-// hasScaleKey reports whether m explicitly defines min_scale or max_scale.
+// hasScaleKey reports whether m explicitly defines a non-null min_scale or max_scale.
 func hasScaleKey(m map[string]any) bool {
 	if m == nil {
 		return false
 	}
-	if _, ok := m["min_scale"]; ok {
+	if v, ok := m["min_scale"]; ok && v != nil {
 		return true
 	}
-	if _, ok := m["max_scale"]; ok {
+	if v, ok := m["max_scale"]; ok && v != nil {
 		return true
 	}
 	return false
+}
+
+// hasNonEmptyStringField reports whether m[key] is a non-empty, non-whitespace string.
+func hasNonEmptyStringField(m map[string]any, key string) bool {
+	if m == nil {
+		return false
+	}
+	s, ok := m[key].(string)
+	return ok && strings.TrimSpace(s) != ""
 }
 
 // hasPositiveScale reports whether m sets min_scale or max_scale to a value greater than zero.
@@ -446,6 +455,7 @@ func findScaleTarget(raw map[string]any) (map[string]any, string, bool) {
 	}
 
 	// 1. Prefer real OSCAR v4 kserve block (min_scale/max_scale live directly under kserve).
+	// Ignore an empty "kserve": {} placeholder so it never shadows model_serving/expose/synchronous.
 	if ks, ok := raw["kserve"].(map[string]any); ok {
 		if hasScaleKey(ks) {
 			return ks, "kserve", true
@@ -456,7 +466,9 @@ func findScaleTarget(raw map[string]any) (map[string]any, string, bool) {
 		if inf, ok := ks["inference"].(map[string]any); ok && hasScaleKey(inf) {
 			return inf, "kserve.inference", true
 		}
-		return ks, "kserve", true
+		if hasNonEmptyStringField(ks, "type") || hasNonEmptyStringField(ks, "storage_uri") {
+			return ks, "kserve", true
+		}
 	}
 
 	// 2. Legacy model_serving block compatibility.
@@ -522,8 +534,10 @@ func extractServiceScaleBounds(raw map[string]any) parsedScaleBounds {
 		return parsedScaleBounds{}
 	}
 
-	_, hasMin := target["min_scale"]
-	_, hasMax := target["max_scale"]
+	minVal, minExists := target["min_scale"]
+	hasMin := minExists && minVal != nil
+	maxVal, maxExists := target["max_scale"]
+	hasMax := maxExists && maxVal != nil
 
 	curMin := toInt(target["min_scale"])
 	if curMin < 0 {
@@ -577,8 +591,8 @@ func extractServiceScaleBounds(raw map[string]any) parsedScaleBounds {
 // base-min-scale / last-applied-min-scale annotations in sync. It returns true when raw changed.
 func updateMinScaleAndAnnotations(raw, target map[string]any, desired, baseMin int) bool {
 	curMin := toInt(target["min_scale"])
-	_, hasMinKey := target["min_scale"]
-	changed := !hasMinKey || curMin != desired
+	minVal, hasMinKey := target["min_scale"]
+	changed := !hasMinKey || minVal == nil || curMin != desired
 
 	annotations, hasAnnMap := raw["annotations"].(map[string]any)
 

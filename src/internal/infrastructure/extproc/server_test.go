@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/application"
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
@@ -170,4 +171,98 @@ func TestHealthAndProbeEndpoints(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestVerifyAndListenAndServe_NilGuards(t *testing.T) {
+	settings := config.Settings{ModelName: "qwen2-5-05b-instruct", Namespace: "oscar-svc", RoutingMode: "composite_score"}
+	picker := application.NewEndpointPickerService(staticWorkers{}, noMetrics{}, application.NewActiveSelector(domain.RoutingModeCompositeScore, 0))
+
+	t.Run("verify_with_nil_autoscaler", func(t *testing.T) {
+		srv := NewServer(settings, picker, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/verify", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /verify status = %d, want 200", rec.Code)
+		}
+		var rep VerificationReport
+		if err := json.Unmarshal(rec.Body.Bytes(), &rep); err != nil {
+			t.Fatalf("decode /verify failed: %v", err)
+		}
+		if rep.Status != "degraded" {
+			t.Fatalf("expected degraded status when autoscaler is nil, got %q", rep.Status)
+		}
+	})
+
+	t.Run("verify_with_nil_picker_and_autoscaler", func(t *testing.T) {
+		srv := NewServer(settings, nil, nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/verify", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /verify status = %d, want 200", rec.Code)
+		}
+	})
+
+	t.Run("listen_and_serve_rejects_nil_picker", func(t *testing.T) {
+		srv := NewServer(settings, nil, nil)
+		if err := srv.ListenAndServe(); err == nil {
+			t.Fatal("expected error when picker is nil")
+		}
+	})
+}
+
+func TestSimulateHandlerValidationAndUTF8Truncation(t *testing.T) {
+	settings := config.Settings{ModelName: "qwen2-5-05b-instruct", Namespace: "oscar-svc", RoutingMode: "composite_score"}
+	workers := staticWorkers{
+		{Name: "worker-1", Address: "10.244.0.12", Port: 8000, ModelName: settings.ModelName, Ready: true},
+	}
+	picker := application.NewEndpointPickerService(workers, noMetrics{}, application.NewActiveSelector(domain.RoutingModeCompositeScore, 0))
+	srv := NewServer(settings, picker, nil)
+
+	t.Run("malformed_json_returns_400", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/ext_proc/simulate", strings.NewReader("{bad-json"))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("oversized_body_returns_413", func(t *testing.T) {
+		oversized := `{"prompt":"` + strings.Repeat("a", 64*1024+1) + `"}`
+		req := httptest.NewRequest(http.MethodPost, "/v1/ext_proc/simulate", strings.NewReader(oversized))
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("empty_body_succeeds", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/v1/ext_proc/simulate", nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("utf8_prompt_truncated_by_runes", func(t *testing.T) {
+		prompt := strings.Repeat("é", 90) // 180 bytes, 90 runes
+		truncated := truncatePromptPreview(prompt, 80)
+		if !utf8.ValidString(truncated) {
+			t.Fatalf("expected valid UTF-8 after truncation, got invalid bytes: %q", truncated)
+		}
+		if gotRunes := len([]rune(truncated)); gotRunes != 80 {
+			t.Fatalf("expected 80 runes after truncation, got %d", gotRunes)
+		}
+		before := picker.GetVerificationState().TotalRequestsProcessed
+		dec := srv.SimulateRequest(context.Background(), SimulateRequestPayload{Prompt: prompt})
+		if dec.SelectedEndpoint == "" {
+			t.Fatalf("expected valid decision, got %+v", dec)
+		}
+		state := picker.GetVerificationState()
+		if state.TotalRequestsProcessed != before+1 {
+			t.Fatalf("expected %d processed requests, got %d", before+1, state.TotalRequestsProcessed)
+		}
+	})
 }

@@ -7,6 +7,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -137,8 +138,27 @@ type CommandWithStdinRunner func(ctx context.Context, stdin []byte, name string,
 type DefaultKubeDeployer struct {
 	CommandRunner       CommandWithStdinRunner
 	DialTCP             func(ctx context.Context, address string) error
+	LookPath            func(file string) (string, error)
 	EnvoyGatewayVersion string
 	AIGatewayVersion    string
+}
+
+// lookPath resolves an executable path using the injectable LookPath hook when set.
+func (d *DefaultKubeDeployer) lookPath(file string) (string, error) {
+	if d.LookPath != nil {
+		return d.LookPath(file)
+	}
+	return exec.LookPath(file)
+}
+
+// rejectControlChars rejects ASCII control characters (including newlines) in template inputs.
+func rejectControlChars(field, val string) error {
+	for _, r := range val {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("%s must not contain control characters or newlines", field)
+		}
+	}
+	return nil
 }
 
 // NewDefaultKubeDeployer initializes a DefaultKubeDeployer.
@@ -270,7 +290,7 @@ func (d *DefaultKubeDeployer) helmExtraUpgradeArgs(ctx context.Context) []string
 // DeployGateway provisions Envoy Gateway and Envoy AI Gateway via Helm charts with idempotency.
 func (d *DefaultKubeDeployer) DeployGateway(ctx context.Context, force bool) error {
 	// Verify helm exists
-	if _, err := exec.LookPath("helm"); err != nil {
+	if _, err := d.lookPath("helm"); err != nil {
 		return fmt.Errorf("helm not found in PATH: please install helm first")
 	}
 
@@ -382,7 +402,7 @@ func (d *DefaultKubeDeployer) DeployGatewayDataPlane(ctx context.Context, opts G
 		return fmt.Errorf("failed to apply Gateway data-plane manifest: %w (%s)", err, string(out))
 	}
 
-	if err := d.waitForEnvoyDataPlane(ctx, gwName); err != nil {
+	if err := d.waitForEnvoyDataPlane(ctx, gwName, gwNS); err != nil {
 		return err
 	}
 	return d.waitForEnvoyServiceConverged(ctx, gwName, gwNS, gwPort, svcType, gwNodePort)
@@ -406,7 +426,7 @@ func (d *DefaultKubeDeployer) waitForEnvoyServiceConverged(ctx context.Context, 
 					port := selectGatewayServicePort(svc.Spec.Ports, gwPort)
 					actualType := svc.Spec.Type
 					if actualType == "" {
-						actualType = svcType
+						actualType = "ClusterIP"
 					}
 					lastObserved = fmt.Sprintf("type=%s, nodePort=%d", actualType, port.NodePort)
 
@@ -451,25 +471,54 @@ func (d *DefaultKubeDeployer) waitForEnvoyServiceConverged(ctx context.Context, 
 }
 
 // waitForEnvoyDataPlane waits for the Gateway-owned Envoy proxy Deployment to appear
-// in envoy-gateway-system and report condition=Available.
-func (d *DefaultKubeDeployer) waitForEnvoyDataPlane(ctx context.Context, gwName string) error {
+// in envoy-gateway-system and report condition=Available, matching owning-gateway-namespace
+// when present (falling back to the first unlabeled match).
+func (d *DefaultKubeDeployer) waitForEnvoyDataPlane(ctx context.Context, gwName, gwNS string) error {
 	label := fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", gwName)
 	var deployName string
 	for attempt := 0; attempt < 30; attempt++ {
 		out, err := d.CommandRunner(ctx, nil, "kubectl", "get", "deployment", "-n", "envoy-gateway-system",
-			"-l", label, "-o", "jsonpath={.items[0].metadata.name}")
-		if err == nil && strings.TrimSpace(string(out)) != "" {
-			deployName = strings.TrimSpace(string(out))
-			break
+			"-l", label, "-o", "json")
+		if err == nil {
+			var list struct {
+				Items []struct {
+					Metadata struct {
+						Name   string            `json:"name"`
+						Labels map[string]string `json:"labels"`
+					} `json:"metadata"`
+				} `json:"items"`
+			}
+			if json.Unmarshal(out, &list) == nil {
+				var fallback string
+				for _, item := range list.Items {
+					if item.Metadata.Name == "" {
+						continue
+					}
+					ownerNS := item.Metadata.Labels["gateway.envoyproxy.io/owning-gateway-namespace"]
+					if ownerNS == gwNS && gwNS != "" {
+						deployName = item.Metadata.Name
+						break
+					}
+					if ownerNS == "" && fallback == "" {
+						fallback = item.Metadata.Name
+					}
+				}
+				if deployName == "" && fallback != "" {
+					deployName = fallback
+				}
+				if deployName != "" {
+					break
+				}
+			}
 		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(time.Second):
+		case <-time.After(serviceConvergePollInterval):
 		}
 	}
 	if deployName == "" {
-		return fmt.Errorf("timed out waiting for Envoy proxy Deployment for gateway '%s'", gwName)
+		return fmt.Errorf("timed out waiting for Envoy proxy Deployment for gateway '%s/%s'", gwNS, gwName)
 	}
 
 	out, err := d.CommandRunner(ctx, nil, "kubectl", "-n", "envoy-gateway-system", "wait",
@@ -497,6 +546,19 @@ func (d *DefaultKubeDeployer) ConnectModelRoute(ctx context.Context, opts ModelR
 	norm := normalizeModelRouteOpts(opts)
 	if norm.ModelName == "" {
 		return fmt.Errorf("model name is required")
+	}
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"namespace", norm.Namespace},
+		{"model name", norm.ModelName},
+		{"gateway name", norm.GatewayName},
+		{"gateway namespace", norm.GatewayNamespace},
+	} {
+		if err := rejectControlChars(field.name, field.val); err != nil {
+			return err
+		}
 	}
 
 	rawYAML, err := manifests.GetAIGatewayRouteManifest(norm.DiskManifestPath)
@@ -578,7 +640,13 @@ func normalizeGatewayDataPlaneOpts(opts GatewayDataPlaneOptions) (name, ns strin
 
 // ValidateGatewayDataPlaneOptions checks that the requested Envoy proxy Service type and optional NodePort are valid.
 func ValidateGatewayDataPlaneOptions(opts GatewayDataPlaneOptions) error {
-	_, _, _, svcType, nodePort := normalizeGatewayDataPlaneOpts(opts)
+	name, ns, _, svcType, nodePort := normalizeGatewayDataPlaneOpts(opts)
+	if err := rejectControlChars("gateway name", name); err != nil {
+		return err
+	}
+	if err := rejectControlChars("gateway namespace", ns); err != nil {
+		return err
+	}
 	switch svcType {
 	case "NodePort", "LoadBalancer", "ClusterIP":
 	default:
@@ -644,9 +712,28 @@ func normalizeModelRouteOpts(opts ModelRouteOptions) ModelRouteOptions {
 // It always applies rendered manifests so Kubernetes reconciles any config, port, image, or
 // Secret checksum drift without requiring --force; Force triggers an explicit rollout restart.
 func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptions) error {
+	if strings.TrimSpace(opts.EPPImage) == "" {
+		return fmt.Errorf("epp image is required")
+	}
+
 	ns := opts.Namespace
 	if ns == "" {
 		ns = "oscar-svc"
+	}
+
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"namespace", ns},
+		{"model name", opts.ModelName},
+		{"epp image", opts.EPPImage},
+		{"oscar endpoint", opts.OscarEndpoint},
+		{"oscar cluster id", opts.OscarClusterID},
+	} {
+		if err := rejectControlChars(field.name, field.val); err != nil {
+			return err
+		}
 	}
 
 	httpPort := opts.HTTPPort
@@ -750,8 +837,10 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 			return err
 		}
 	} else {
-		_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "secret", oscarAuthSecretName,
-			"-n", ns, "--ignore-not-found=true")
+		if out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "secret", oscarAuthSecretName,
+			"-n", ns, "--ignore-not-found=true"); err != nil {
+			return fmt.Errorf("failed to delete stale OSCAR auth secret %s: %w (%s)", oscarAuthSecretName, err, string(out))
+		}
 	}
 
 	federationChecksum := "none"
@@ -767,8 +856,10 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 			return err
 		}
 	} else {
-		_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "secret", federationSecretName,
-			"-n", ns, "--ignore-not-found=true")
+		if out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "secret", federationSecretName,
+			"-n", ns, "--ignore-not-found=true"); err != nil {
+			return fmt.Errorf("failed to delete stale federation secret %s: %w (%s)", federationSecretName, err, string(out))
+		}
 	}
 
 	vars := map[string]string{
@@ -834,7 +925,7 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 // active kubectl current-context targets a Kind cluster (kind-<name>). Returns the loaded
 // Kind cluster name, or "" when targeting a non-Kind cluster.
 func (d *DefaultKubeDeployer) BuildAndLoadEPPImage(ctx context.Context, image, repoRoot string) (string, error) {
-	if _, err := exec.LookPath("docker"); err != nil {
+	if _, err := d.lookPath("docker"); err != nil {
 		return "", fmt.Errorf("docker binary not found in PATH; install Docker or pass --no-build --epp-image <image>")
 	}
 	dockerfile := filepath.Join(repoRoot, "deploy", "Dockerfile.epp")
@@ -868,7 +959,7 @@ func (d *DefaultKubeDeployer) detectCurrentKindCluster(ctx context.Context) stri
 	if clusterName == "" {
 		return ""
 	}
-	if _, err := exec.LookPath("kind"); err != nil {
+	if _, err := d.lookPath("kind"); err != nil {
 		return ""
 	}
 	clustersOut, err := d.CommandRunner(ctx, nil, "kind", "get", "clusters")
@@ -1145,7 +1236,8 @@ func (d *DefaultKubeDeployer) RemoveEPP(ctx context.Context, opts EPPDeployOptio
 
 // RemoveGateway uninstalls Envoy Gateway and Envoy AI Gateway Helm releases and removes their namespaces.
 func (d *DefaultKubeDeployer) RemoveGateway(ctx context.Context) error {
-	if _, err := exec.LookPath("helm"); err == nil {
+	var errs []error
+	if _, err := d.lookPath("helm"); err == nil {
 		releases := []struct {
 			name      string
 			namespace string
@@ -1157,24 +1249,36 @@ func (d *DefaultKubeDeployer) RemoveGateway(ctx context.Context) error {
 		for _, rel := range releases {
 			statusOut, statusErr := d.CommandRunner(ctx, nil, "helm", "status", rel.name, "-n", rel.namespace)
 			if statusErr == nil && !strings.Contains(strings.ToLower(string(statusOut)), "not found") {
-				_, _ = d.CommandRunner(ctx, nil, "helm", "uninstall", rel.name, "-n", rel.namespace, "--wait")
+				if out, err := d.CommandRunner(ctx, nil, "helm", "uninstall", rel.name, "-n", rel.namespace, "--wait"); err != nil {
+					errs = append(errs, fmt.Errorf("failed to uninstall helm release %s/%s: %w (%s)", rel.namespace, rel.name, err, string(out)))
+				}
 			}
 		}
 	}
 
 	for _, crd := range requiredAIGatewayCRDs {
 		if _, err := d.CommandRunner(ctx, nil, "kubectl", "get", "crd", crd); err == nil {
-			_, _ = d.CommandRunner(ctx, nil, "kubectl", "wait", "--for=delete", "crd/"+crd, "--timeout=60s")
+			if out, err := d.CommandRunner(ctx, nil, "kubectl", "wait", "--for=delete", "crd/"+crd, "--timeout=60s"); err != nil {
+				errs = append(errs, fmt.Errorf("failed waiting for CRD %s deletion: %w (%s)", crd, err, string(out)))
+			}
 		}
 	}
 
-	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "clusterrolebinding", envoyGatewayInferencePoolRBACName, "--ignore-not-found=true")
-	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "clusterrole", envoyGatewayInferencePoolRBACName, "--ignore-not-found=true")
+	if out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "clusterrolebinding", envoyGatewayInferencePoolRBACName, "--ignore-not-found=true"); err != nil {
+		errs = append(errs, fmt.Errorf("failed to delete ClusterRoleBinding %s: %w (%s)", envoyGatewayInferencePoolRBACName, err, string(out)))
+	}
+	if out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "clusterrole", envoyGatewayInferencePoolRBACName, "--ignore-not-found=true"); err != nil {
+		errs = append(errs, fmt.Errorf("failed to delete ClusterRole %s: %w (%s)", envoyGatewayInferencePoolRBACName, err, string(out)))
+	}
 
-	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-ai-gateway-system", "--ignore-not-found=true")
-	_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-gateway-system", "--ignore-not-found=true")
+	if out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-ai-gateway-system", "--ignore-not-found=true"); err != nil {
+		errs = append(errs, fmt.Errorf("failed to delete namespace envoy-ai-gateway-system: %w (%s)", err, string(out)))
+	}
+	if out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "namespace", "envoy-gateway-system", "--ignore-not-found=true"); err != nil {
+		errs = append(errs, fmt.Errorf("failed to delete namespace envoy-gateway-system: %w (%s)", err, string(out)))
+	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
 // applyOscarAuthSecret base64-encodes OSCAR credentials and applies oscarAuthSecretName via kubectl.

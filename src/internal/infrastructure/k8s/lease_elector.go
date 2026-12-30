@@ -8,6 +8,7 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type LeaseElectorConfig struct {
 	Identity      string
 	APIServer     string
 	Token         string
+	TokenProvider func() (string, error)
 	HTTPClient    *http.Client
 	LeaseDuration time.Duration
 	RenewInterval time.Duration
@@ -107,19 +109,18 @@ func NewK8sLeaseElector(cfg LeaseElectorConfig) (*K8sLeaseElector, error) {
 	if cfg.Now == nil {
 		cfg.Now = func() time.Time { return time.Now().UTC() }
 	}
-	collectionURL := fmt.Sprintf("%s/apis/coordination.k8s.io/v1/namespaces/%s/leases", cfg.APIServer, cfg.Namespace)
+	collectionURL := fmt.Sprintf("%s/apis/coordination.k8s.io/v1/namespaces/%s/leases", cfg.APIServer, url.PathEscape(cfg.Namespace))
 	return &K8sLeaseElector{
 		cfg:           cfg,
 		collectionURL: collectionURL,
-		leaseURL:      collectionURL + "/" + cfg.LeaseName,
+		leaseURL:      collectionURL + "/" + url.PathEscape(cfg.LeaseName),
 	}, nil
 }
 
 // NewInClusterLeaseElector constructs a Lease elector using the pod's mounted service-account
 // credentials. When not running inside a Kubernetes cluster, it returns (nil, false, nil).
 func NewInClusterLeaseElector(namespace, leaseName, identity string) (*K8sLeaseElector, bool, error) {
-	tokenBytes, err := os.ReadFile(serviceAccountTokenPath)
-	if err != nil {
+	if _, err := os.ReadFile(serviceAccountTokenPath); err != nil {
 		if os.IsNotExist(err) {
 			return nil, false, nil
 		}
@@ -146,14 +147,22 @@ func NewInClusterLeaseElector(namespace, leaseName, identity string) (*K8sLeaseE
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		apiServer = fmt.Sprintf("https://[%s]:%s", host, port)
 	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig = tlsCfg
 	elector, err := NewK8sLeaseElector(LeaseElectorConfig{
 		Namespace: namespace,
 		LeaseName: leaseName,
 		Identity:  identity,
 		APIServer: apiServer,
-		Token:     strings.TrimSpace(string(tokenBytes)),
+		TokenProvider: func() (string, error) {
+			b, err := os.ReadFile(serviceAccountTokenPath)
+			if err != nil {
+				return "", err
+			}
+			return strings.TrimSpace(string(b)), nil
+		},
 		HTTPClient: &http.Client{
-			Transport: &http.Transport{TLSClientConfig: tlsCfg},
+			Transport: tr,
 			Timeout:   5 * time.Second,
 		},
 	})
@@ -355,7 +364,9 @@ func (e *K8sLeaseElector) getLease(ctx context.Context) (*k8sLease, int, error) 
 	if err != nil {
 		return nil, 0, err
 	}
-	e.setAuthHeader(req)
+	if err := e.setAuthHeader(req); err != nil {
+		return nil, 0, err
+	}
 	resp, err := e.cfg.HTTPClient.Do(req)
 	if err != nil {
 		return nil, 0, err
@@ -390,7 +401,9 @@ func (e *K8sLeaseElector) writeLease(ctx context.Context, method, url string, le
 		return 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	e.setAuthHeader(req)
+	if err := e.setAuthHeader(req); err != nil {
+		return 0, err
+	}
 
 	resp, err := e.cfg.HTTPClient.Do(req)
 	if err != nil {
@@ -405,10 +418,24 @@ func (e *K8sLeaseElector) writeLease(ctx context.Context, method, url string, le
 }
 
 // setAuthHeader attaches the Bearer service-account token to req when configured.
-func (e *K8sLeaseElector) setAuthHeader(req *http.Request) {
+// When TokenProvider is set, it is invoked on every request so rotated projected tokens
+// are picked up automatically.
+func (e *K8sLeaseElector) setAuthHeader(req *http.Request) error {
+	if e.cfg.TokenProvider != nil {
+		token, err := e.cfg.TokenProvider()
+		if err != nil {
+			return fmt.Errorf("read lease auth token: %w", err)
+		}
+		token = strings.TrimSpace(token)
+		if token != "" {
+			req.Header.Set("Authorization", "Bearer "+token)
+		}
+		return nil
+	}
 	if e.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+e.cfg.Token)
 	}
+	return nil
 }
 
 // isLeaseExpired reports whether a Lease's renewal window has elapsed at now.

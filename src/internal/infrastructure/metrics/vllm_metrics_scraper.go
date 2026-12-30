@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -116,19 +117,23 @@ func NewVllmPrometheusAdapter(settings config.Settings) *VllmPrometheusAdapter {
 	}
 }
 
-// Close cancels any in-flight background scrapes and waits for worker goroutines to exit.
+// Close cancels any in-flight background scrapes, waits for worker goroutines to exit,
+// and closes idle keep-alive connections held by the underlying HTTP client.
 func (a *VllmPrometheusAdapter) Close() {
 	a.mu.Lock()
 	a.closed = true
 	a.cancel()
 	a.mu.Unlock()
 	a.wg.Wait()
+	if a.httpClient != nil {
+		a.httpClient.CloseIdleConnections()
+	}
 }
 
 // endpointCacheKey combines the logical endpoint key with its socket address so pod IP
 // or port changes never reuse stale cached metrics.
 func endpointCacheKey(ep domain.WorkerEndpoint) string {
-	return fmt.Sprintf("%s|%s:%d", ep.Key(), ep.Address, ep.Port)
+	return fmt.Sprintf("%s|%s", ep.Key(), net.JoinHostPort(ep.Address, strconv.Itoa(ep.Port)))
 }
 
 // pendingScrape pairs a worker endpoint with the scrapeFlight its caller is awaiting.
@@ -240,31 +245,39 @@ func (a *VllmPrometheusAdapter) getOrStartFlightLocked(key string, ep domain.Wor
 
 	go func() {
 		defer a.wg.Done()
+		// Acquire the concurrency slot before starting scrapeTimeout so semaphore queueing
+		// never consumes a worker's HTTP deadline or negative-caches a healthy worker.
+		select {
+		case a.sem <- struct{}{}:
+		case <-a.baseCtx.Done():
+			a.finishFlight(key, flight, unreachableSnapshotForEndpoint(ep, a.now().UTC()), false)
+			return
+		}
+
 		// Derive the timeout from a.baseCtx (not a single caller's ctx) so one cancelled
 		// request never aborts a coalesced singleflight scrape shared by other callers.
 		scrapeCtx, cancel := context.WithTimeout(a.baseCtx, a.scrapeTimeout)
-		defer cancel()
+		snap := a.scrapeEndpoint(scrapeCtx, ep)
+		cancel()
+		<-a.sem
 
-		var snap domain.EndpointMetrics
-		select {
-		case a.sem <- struct{}{}:
-			snap = a.scrapeEndpoint(scrapeCtx, ep)
-			<-a.sem
-		case <-scrapeCtx.Done():
-			snap = unreachableSnapshotForEndpoint(ep, a.now().UTC())
-		}
-
-		a.mu.Lock()
-		if !a.closed {
-			a.cache[key] = cachedMetricEntry{snapshot: snap}
-		}
-		delete(a.inFlight, key)
-		flight.result = snap
-		close(flight.done)
-		a.mu.Unlock()
+		a.finishFlight(key, flight, snap, true)
 	}()
 
 	return flight
+}
+
+// finishFlight records snap in the cache when cacheable (i.e. an actual scrape ran),
+// clears inFlight[key], and releases all waiters on flight.done.
+func (a *VllmPrometheusAdapter) finishFlight(key string, flight *scrapeFlight, snap domain.EndpointMetrics, cacheable bool) {
+	a.mu.Lock()
+	if cacheable && !a.closed {
+		a.cache[key] = cachedMetricEntry{snapshot: snap}
+	}
+	delete(a.inFlight, key)
+	flight.result = snap
+	close(flight.done)
+	a.mu.Unlock()
 }
 
 // scrapeEndpoint fetches and parses http://<addr>:<port>/metrics for a single worker,
@@ -274,7 +287,7 @@ func (a *VllmPrometheusAdapter) scrapeEndpoint(
 	ep domain.WorkerEndpoint,
 ) domain.EndpointMetrics {
 	scrapedAt := a.now().UTC()
-	url := fmt.Sprintf("http://%s:%d/metrics", ep.Address, ep.Port)
+	url := fmt.Sprintf("http://%s/metrics", net.JoinHostPort(ep.Address, strconv.Itoa(ep.Port)))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return unreachableSnapshotForEndpoint(ep, scrapedAt)
@@ -291,8 +304,8 @@ func (a *VllmPrometheusAdapter) scrapeEndpoint(
 		return unreachableSnapshotForEndpoint(ep, a.now().UTC())
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
-	if err != nil {
+	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes+1))
+	if err != nil || len(bodyBytes) > maxResponseBodyBytes {
 		return unreachableSnapshotForEndpoint(ep, a.now().UTC())
 	}
 
@@ -500,7 +513,10 @@ func parseMetricLine(line string) (string, float64, bool) {
 	}
 	if len(fields) == 2 {
 		if _, err := strconv.ParseInt(fields[1], 10, 64); err != nil {
-			return name, 0, false
+			ts, floatErr := strconv.ParseFloat(fields[1], 64)
+			if floatErr != nil || math.IsNaN(ts) || math.IsInf(ts, 0) || ts < 0 {
+				return name, 0, false
+			}
 		}
 	}
 

@@ -25,12 +25,13 @@ var llmInferenceServiceVersions = []string{"v1alpha2", "v1alpha1"}
 // JSON Merge Patch touching only spec.replicas, leaving baseRefs, router.scheduler,
 // template, and labels intact.
 type KServeWorkloadScaler struct {
-	settings     config.Settings
-	apiServerURL string
-	readToken    func() ([]byte, error)
-	readCACert   func() ([]byte, error)
-	inClusterDo  func(ctx context.Context, method, rawURL, token, contentType string, body []byte) (int, []byte, error)
-	runKubectl   func(ctx context.Context, args ...string) ([]byte, error)
+	settings        config.Settings
+	apiServerURL    string
+	httpClientCache caHTTPClient
+	readToken       func() ([]byte, error)
+	readCACert      func() ([]byte, error)
+	inClusterDo     func(ctx context.Context, method, rawURL, token, contentType string, body []byte) (int, []byte, error)
+	runKubectl      func(ctx context.Context, args ...string) ([]byte, error)
 }
 
 // NewKServeWorkloadScaler constructs a KServeWorkloadScaler bound to settings.Namespace.
@@ -73,7 +74,12 @@ func (s *KServeWorkloadScaler) ScaleWorkload(ctx context.Context, serviceName st
 	}
 
 	if s.readToken != nil {
-		if tokenBytes, err := s.readToken(); err == nil {
+		tokenBytes, err := s.readToken()
+		if err != nil {
+			if !os.IsNotExist(err) {
+				return fmt.Errorf("in-cluster token read failed: %w", err)
+			}
+		} else {
 			token := strings.TrimSpace(string(tokenBytes))
 			if token != "" {
 				return s.scaleInCluster(ctx, namespace, trimmed, desiredReplicas, token)
@@ -197,7 +203,7 @@ func (s *KServeWorkloadScaler) defaultInClusterDo(
 	if err != nil {
 		return 0, nil, fmt.Errorf("read kubernetes service-account CA: %w", err)
 	}
-	tlsCfg, err := buildInClusterTLSConfig(caBytes)
+	client, err := s.httpClientCache.get(caBytes, 5*time.Second)
 	if err != nil {
 		return 0, nil, err
 	}
@@ -216,10 +222,6 @@ func (s *KServeWorkloadScaler) defaultInClusterDo(
 		req.Header.Set("Content-Type", contentType)
 	}
 
-	client := &http.Client{
-		Transport: &http.Transport{TLSClientConfig: tlsCfg},
-		Timeout:   5 * time.Second,
-	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return 0, nil, err

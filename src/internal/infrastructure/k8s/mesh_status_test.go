@@ -3,8 +3,11 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/grycap/oscar-inferencemesh/src/internal/domain"
 )
@@ -438,5 +441,84 @@ func TestMeshInspectorResolvesActiveGatewayModelAndMultiModelEPPTargets(t *testi
 		if !cm.IsEPPDefaultTarget {
 			t.Fatalf("expected multi-model dynamic EPP to mark %q as EPP target, got %+v", cm.ModelName, cm)
 		}
+	}
+}
+
+func TestMeshInspector_HeaderFilterTargetResetRouterLabelAndNamespaceMatch(t *testing.T) {
+	inspector := &MeshInspector{
+		RunCommand: func(_ context.Context, name string, args ...string) ([]byte, error) {
+			joined := name + " " + strings.Join(args, " ")
+			switch {
+			case strings.Contains(joined, "config current-context"):
+				return []byte("kind-test\n"), nil
+			case strings.Contains(joined, "cluster-info"):
+				return []byte("ok\n"), nil
+			case strings.Contains(joined, "get gateways -A"):
+				return []byte(`{"items":[{"metadata":{"name":"envoy-ai-gateway","namespace":"oscar-svc"}}]}`), nil
+			case strings.Contains(joined, "get deployment -n envoy-gateway-system"):
+				return []byte(`{"items":[
+					{"metadata":{"labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"other-ns"}},"spec":{"replicas":1},"status":{"readyReplicas":0}},
+					{"metadata":{"labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"oscar-svc"}},"spec":{"replicas":1},"status":{"readyReplicas":1}}
+				]}`), nil
+			case strings.Contains(joined, "get aigatewayroutes"):
+				return []byte(`{"items":[{"metadata":{"name":"r1","namespace":"oscar-svc"},"spec":{"rules":[{"matches":[{"headers":[
+					{"name":"x-tenant-id","value":"not-a-model"},
+					{"name":" X-Ai-Eg-Model ","value":"qwen2-5-05b-instruct"}
+				]}],"backendRefs":[{"name":"qwen-pool"}]}]}}]} `), nil
+			case strings.Contains(joined, "get envoyextensionpolicy"):
+				// Default gateway envoy-ai-gateway exists, but this policy points to missing-gw.
+				return []byte(`{"spec":{"targetRefs":[{"kind":"Gateway","name":"missing-gw"}]}}`), nil
+			case strings.Contains(joined, "get pods -n oscar-svc -l app.kubernetes.io/name=qwen2-5-05b-instruct"):
+				return []byte(`{"items":[{"metadata":{"name":"sched-pod","labels":{"kserve.io/component":"router-scheduler"}},"status":{"phase":"Running","containerStatuses":[{"name":"router","ready":true}]}}]}`), nil
+			default:
+				return []byte(`{"items":[]}`), nil
+			}
+		},
+		CheckLocalTCP: func(string) bool { return true },
+	}
+
+	report := inspector.Inspect(context.Background(), StatusOptions{
+		Namespace:   "oscar-svc",
+		GatewayName: "envoy-ai-gateway",
+	})
+
+	if report.Gateway.DataPlaneStatus != "Available (1/1)" {
+		t.Fatalf("expected matching namespace deployment Available (1/1), got %q", report.Gateway.DataPlaneStatus)
+	}
+	if len(report.Gateway.AIGatewayRoutes) != 1 || len(report.Gateway.AIGatewayRoutes[0].Models) != 1 || report.Gateway.AIGatewayRoutes[0].Models[0] != "qwen2-5-05b-instruct" {
+		t.Fatalf("expected only x-ai-eg-model header matched, got %+v", report.Gateway.AIGatewayRoutes)
+	}
+	if report.Gateway.ExtensionPolicy.TargetExists {
+		t.Fatalf("expected TargetExists=false when ExtensionPolicy targets missing-gw, got %+v", report.Gateway.ExtensionPolicy)
+	}
+	if report.Workload.RouterScheduler == nil || report.Workload.RouterScheduler.Name != "sched-pod" {
+		t.Fatalf("expected kserve.io/component=router-scheduler detected, got %+v", report.Workload.RouterScheduler)
+	}
+}
+
+func TestMeshInspector_DeploymentReadySummaryFallbackUnlabeled(t *testing.T) {
+	inspector := &MeshInspector{
+		RunCommand: func(_ context.Context, _ string, _ ...string) ([]byte, error) {
+			return []byte(`{"items":[
+				{"metadata":{"labels":{"gateway.envoyproxy.io/owning-gateway-namespace":"other-ns"}},"spec":{"replicas":1},"status":{"readyReplicas":0}},
+				{"metadata":{},"spec":{"replicas":2},"status":{"readyReplicas":2}}
+			]}`), nil
+		},
+	}
+	got := inspector.deploymentReadySummaryByLabel(context.Background(), "envoy-gateway-system", "app=envoy", "oscar-svc")
+	if got != "Available (2/2)" {
+		t.Fatalf("expected unlabeled fallback Available (2/2), got %q", got)
+	}
+}
+
+func TestHTTPGetWithTimeout_RejectsOversizedBody(t *testing.T) {
+	oversized := strings.Repeat("x", maxVerifyResponseBytes+1)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(oversized))
+	}))
+	defer srv.Close()
+
+	if _, err := httpGetWithTimeout(context.Background(), srv.URL, 2*time.Second); err == nil {
+		t.Fatalf("expected error for response body exceeding %d bytes", maxVerifyResponseBytes)
 	}
 }

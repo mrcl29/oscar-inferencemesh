@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"encoding/json"
@@ -38,6 +39,14 @@ var (
 	eppBin    string
 	cliBin    string
 )
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if builtDir != "" {
+		_ = os.RemoveAll(builtDir)
+	}
+	os.Exit(code)
+}
 
 func repoSrcDir(t *testing.T) string {
 	t.Helper()
@@ -96,6 +105,19 @@ func runBinary(t *testing.T, bin string, env []string, args ...string) (string, 
 	cmd.Env = append(os.Environ(), env...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+func runBinarySplit(t *testing.T, bin string, env []string, args ...string) (stdout, stderr string, err error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.Env = append(os.Environ(), env...)
+	var outBuf, errBuf bytes.Buffer
+	cmd.Stdout = &outBuf
+	cmd.Stderr = &errBuf
+	err = cmd.Run()
+	return outBuf.String(), errBuf.String(), err
 }
 
 type mockVLLMWorker struct {
@@ -375,21 +397,19 @@ func startRealEPPStack(
 	}
 }
 
-func callExtProcFullDuplex(
-	t *testing.T,
+func callExtProcFullDuplexErr(
 	addr string,
 	reqHeaders map[string]string,
 	reqBody []byte,
 	respBody []byte,
-) (reqMutated map[string]string, removedReqHeaders []string, respMutated map[string]string, immediateStatus uint32, immediateBody string, dynDest string) {
-	t.Helper()
+) (reqMutated map[string]string, removedReqHeaders []string, respMutated map[string]string, immediateStatus uint32, immediateBody string, dynDest string, err error) {
 	creds := credentials.NewTLS(&tls.Config{
 		InsecureSkipVerify: true, // matches Envoy InferencePool UpstreamTlsContext
 		NextProtos:         []string{"h2"},
 	})
 	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
 	if err != nil {
-		t.Fatalf("grpc.NewClient failed: %v", err)
+		return nil, nil, nil, 0, "", "", fmt.Errorf("grpc.NewClient failed: %w", err)
 	}
 	defer conn.Close()
 
@@ -399,7 +419,7 @@ func callExtProcFullDuplex(
 
 	stream, err := client.Process(ctx)
 	if err != nil {
-		t.Fatalf("Process RPC failed: %v", err)
+		return nil, nil, nil, 0, "", "", fmt.Errorf("Process RPC failed: %w", err)
 	}
 
 	hdrs := make([]*corev3.HeaderValue, 0, len(reqHeaders))
@@ -411,22 +431,22 @@ func callExtProcFullDuplex(
 			RequestHeaders: &extprocv3.HttpHeaders{Headers: &corev3.HeaderMap{Headers: hdrs}},
 		},
 	}); err != nil {
-		t.Fatalf("send RequestHeaders: %v", err)
+		return nil, nil, nil, 0, "", "", fmt.Errorf("send RequestHeaders: %w", err)
 	}
 	firstResp, err := stream.Recv()
 	if err != nil {
-		t.Fatalf("recv RequestHeaders response: %v", err)
+		return nil, nil, nil, 0, "", "", fmt.Errorf("recv RequestHeaders response: %w", err)
 	}
 	if imm := firstResp.GetImmediateResponse(); imm != nil {
 		_ = stream.CloseSend()
-		return nil, nil, nil, uint32(imm.GetStatus().GetCode()), string(imm.GetBody()), ""
+		return nil, nil, nil, uint32(imm.GetStatus().GetCode()), string(imm.GetBody()), "", nil
 	}
 
 	reqMutated = map[string]string{}
 	if hm := firstResp.GetRequestHeaders().GetResponse().GetHeaderMutation(); hm != nil {
 		for _, opt := range hm.GetSetHeaders() {
 			if opt.GetHeader().GetValue() != "" {
-				t.Errorf("expected empty Value when RawValue is set for %s", opt.GetHeader().GetKey())
+				return nil, nil, nil, 0, "", "", fmt.Errorf("expected empty Value when RawValue is set for %s", opt.GetHeader().GetKey())
 			}
 			reqMutated[opt.GetHeader().GetKey()] = string(opt.GetHeader().GetRawValue())
 		}
@@ -447,17 +467,17 @@ func callExtProcFullDuplex(
 	respMutated = map[string]string{}
 	for _, p := range phases {
 		if err := stream.Send(p); err != nil {
-			t.Fatalf("send phase %T: %v", p.Request, err)
+			return nil, nil, nil, 0, "", "", fmt.Errorf("send phase %T: %w", p.Request, err)
 		}
 		r, err := stream.Recv()
 		if err != nil {
-			t.Fatalf("recv phase %T: %v", p.Request, err)
+			return nil, nil, nil, 0, "", "", fmt.Errorf("recv phase %T: %w", p.Request, err)
 		}
 		if rh := r.GetResponseHeaders(); rh != nil {
 			if hm := rh.GetResponse().GetHeaderMutation(); hm != nil {
 				for _, opt := range hm.GetSetHeaders() {
 					if opt.GetHeader().GetValue() != "" {
-						t.Errorf("expected empty Value on ResponseHeaders mutation for %s", opt.GetHeader().GetKey())
+						return nil, nil, nil, 0, "", "", fmt.Errorf("expected empty Value on ResponseHeaders mutation for %s", opt.GetHeader().GetKey())
 					}
 					respMutated[opt.GetHeader().GetKey()] = string(opt.GetHeader().GetRawValue())
 				}
@@ -465,5 +485,21 @@ func callExtProcFullDuplex(
 		}
 	}
 	_ = stream.CloseSend()
-	return reqMutated, removedReqHeaders, respMutated, 0, "", dynDest
+	return reqMutated, removedReqHeaders, respMutated, 0, "", dynDest, nil
+}
+
+func callExtProcFullDuplex(
+	t *testing.T,
+	addr string,
+	reqHeaders map[string]string,
+	reqBody []byte,
+	respBody []byte,
+) (reqMutated map[string]string, removedReqHeaders []string, respMutated map[string]string, immediateStatus uint32, immediateBody string, dynDest string) {
+	t.Helper()
+	var err error
+	reqMutated, removedReqHeaders, respMutated, immediateStatus, immediateBody, dynDest, err = callExtProcFullDuplexErr(addr, reqHeaders, reqBody, respBody)
+	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	return reqMutated, removedReqHeaders, respMutated, immediateStatus, immediateBody, dynDest
 }
