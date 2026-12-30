@@ -71,14 +71,22 @@ func (s WorkerLifecycleSnapshot) HasPendingCapacity() bool {
 
 // WorkerEndpoint represents a discoverable vLLM worker replica in the inference pool.
 type WorkerEndpoint struct {
-	ClusterID string            `json:"cluster_id,omitempty"`
-	Name      string            `json:"name"`
-	Address   string            `json:"address"`
-	Port      int               `json:"port"`
-	Namespace string            `json:"namespace"`
-	ModelName string            `json:"model_name"`
-	Ready     bool              `json:"ready"`
-	Labels    map[string]string `json:"labels,omitempty"`
+	// ClusterID identifies the owning cluster; empty denotes the local cluster.
+	ClusterID string `json:"cluster_id,omitempty"`
+	// Name is the pod or endpoint identifier within Namespace.
+	Name string `json:"name"`
+	// Address is the routable IP or hostname used to reach the worker.
+	Address string `json:"address"`
+	// Port is the worker's HTTP/OpenAI inference port.
+	Port int `json:"port"`
+	// Namespace is the Kubernetes namespace containing the worker.
+	Namespace string `json:"namespace"`
+	// ModelName is the logical LLM model served by this worker.
+	ModelName string `json:"model_name"`
+	// Ready indicates whether the worker can currently receive inference traffic.
+	Ready bool `json:"ready"`
+	// Labels holds optional Kubernetes metadata propagated from discovery.
+	Labels map[string]string `json:"labels,omitempty"`
 }
 
 // Key returns a collision-safe canonical identifier (<clusterID>/<namespace>/<name>)
@@ -157,14 +165,20 @@ func (w WorkerEndpoint) SocketAddress() string {
 
 // EndpointMetrics holds real-time saturation and queue telemetry scraped from a vLLM worker.
 type EndpointMetrics struct {
-	ClusterID        string    `json:"cluster_id,omitempty"`
-	EndpointKey      string    `json:"endpoint_key,omitempty"`
-	EndpointName     string    `json:"endpoint_name"`
-	KVCacheUsagePerc float64   `json:"kv_cache_usage_perc"`
-	WaitingRequests  int       `json:"waiting_requests"`
-	RunningRequests  int       `json:"running_requests"`
-	Reachable        bool      `json:"reachable"`
-	ScrapedAt        time.Time `json:"scraped_at"`
+	ClusterID string `json:"cluster_id,omitempty"`
+	// EndpointKey holds the canonical WorkerEndpoint.Key used to avoid cross-cluster collisions.
+	EndpointKey  string `json:"endpoint_key,omitempty"`
+	EndpointName string `json:"endpoint_name"`
+	// KVCacheUsagePerc is the fraction of KV cache blocks currently in use (0.0 to 1.0).
+	KVCacheUsagePerc float64 `json:"kv_cache_usage_perc"`
+	// WaitingRequests is the number of requests queued awaiting scheduling on the worker.
+	WaitingRequests int `json:"waiting_requests"`
+	// RunningRequests is the number of requests currently executing on the worker.
+	RunningRequests int `json:"running_requests"`
+	// Reachable reports whether the most recent metrics scrape succeeded.
+	Reachable bool `json:"reachable"`
+	// ScrapedAt is the timestamp when this metrics snapshot was collected.
+	ScrapedAt time.Time `json:"scraped_at"`
 }
 
 // InferenceRequestContext holds normalized metadata extracted from an incoming request.
@@ -178,15 +192,17 @@ type InferenceRequestContext struct {
 
 // RoutingDecision represents the result of an endpoint picking evaluation.
 type RoutingDecision struct {
-	RequestID        string            `json:"request_id"`
-	Model            string            `json:"model"`
-	Mode             RoutingMode       `json:"mode"`
-	SelectedCluster  string            `json:"selected_cluster,omitempty"`
-	SelectedEndpoint string            `json:"selected_endpoint,omitempty"`
-	Reason           string            `json:"reason"`
-	CandidateCount   int               `json:"candidate_count"`
-	ResponseHeaders  map[string]string `json:"response_headers"`
-	DecidedAt        time.Time         `json:"decided_at"`
+	RequestID       string      `json:"request_id"`
+	Model           string      `json:"model"`
+	Mode            RoutingMode `json:"mode"`
+	SelectedCluster string      `json:"selected_cluster,omitempty"`
+	// SelectedEndpoint is the chosen host:port target; empty in pass-through or error decisions.
+	SelectedEndpoint string `json:"selected_endpoint,omitempty"`
+	Reason           string `json:"reason"`
+	CandidateCount   int    `json:"candidate_count"`
+	// ResponseHeaders contains diagnostic x-oscar-epp-* headers emitted to the caller/Envoy.
+	ResponseHeaders map[string]string `json:"response_headers"`
+	DecidedAt       time.Time         `json:"decided_at"`
 }
 
 // ScalingDecision represents the result of evaluating pool saturation against OSCAR thresholds.
@@ -198,9 +214,10 @@ type ScalingDecision struct {
 	AvgKVCachePerc       float64       `json:"avg_kv_cache_perc"`
 	TotalWaitingRequests int           `json:"total_waiting_requests"`
 	Reason               string        `json:"reason"`
-	Applied              bool          `json:"applied,omitempty"`
-	Error                string        `json:"error,omitempty"`
-	EvaluatedAt          time.Time     `json:"evaluated_at"`
+	// Applied is true only when a non-no-op mutation succeeded against the scaler or OSCAR.
+	Applied     bool      `json:"applied,omitempty"`
+	Error       string    `json:"error,omitempty"`
+	EvaluatedAt time.Time `json:"evaluated_at"`
 }
 
 // OscarClusterStatus summarizes connectivity with the OSCAR control plane.
@@ -215,23 +232,26 @@ type OscarClusterStatus struct {
 
 // ScaleBounds holds the live minimum and maximum worker replica bounds reported by OSCAR.
 type ScaleBounds struct {
-	MinReplicas int  `json:"min_replicas"`
-	MaxReplicas int  `json:"max_replicas"`
-	Configured  bool `json:"configured,omitempty"`
+	MinReplicas int `json:"min_replicas"`
+	MaxReplicas int `json:"max_replicas"`
+	// Configured is true when OSCAR explicitly defines min_scale/max_scale for the service.
+	Configured bool `json:"configured,omitempty"`
 }
 
 // OscarServiceSummary represents a registered OSCAR service entry.
 type OscarServiceSummary struct {
-	Name                  string `json:"name"`
-	Image                 string `json:"image"`
-	CPU                   string `json:"cpu"`
-	Memory                string `json:"memory"`
-	ClusterID             string `json:"cluster_id"`
-	MinReplicas           int    `json:"min_replicas"`
-	MaxReplicas           int    `json:"max_replicas"`
-	CurrentMinScale       int    `json:"current_min_scale,omitempty"`
-	ScaleBoundsConfigured bool   `json:"scale_bounds_configured,omitempty"`
-	ScaleSource           string `json:"scale_source,omitempty"`
+	Name        string `json:"name"`
+	Image       string `json:"image"`
+	CPU         string `json:"cpu"`
+	Memory      string `json:"memory"`
+	ClusterID   string `json:"cluster_id"`
+	MinReplicas int    `json:"min_replicas"`
+	MaxReplicas int    `json:"max_replicas"`
+	// CurrentMinScale reflects the live min_scale field if it differs from the configured bound.
+	CurrentMinScale       int  `json:"current_min_scale,omitempty"`
+	ScaleBoundsConfigured bool `json:"scale_bounds_configured,omitempty"`
+	// ScaleSource identifies which OSCAR service schema field supplied the scaling bounds.
+	ScaleSource string `json:"scale_source,omitempty"`
 }
 
 // ScaleBounds returns the live scaling bounds extracted from the OSCAR service definition.
@@ -243,6 +263,8 @@ func (s OscarServiceSummary) ScaleBounds() ScaleBounds {
 	}
 }
 
+// itoa formats v as a base-10 integer without importing strconv so package domain
+// stays minimal with zero unnecessary dependencies.
 func itoa(v int) string {
 	if v == 0 {
 		return "0"

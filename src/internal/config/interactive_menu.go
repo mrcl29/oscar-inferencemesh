@@ -136,6 +136,7 @@ func RunConfigCommand(args []string, in io.Reader, out io.Writer) error {
 	}
 }
 
+// printConfigHelp writes usage and subcommand descriptions for `oscar-im config`.
 func printConfigHelp(out io.Writer) {
 	fmt.Fprintln(out, "Usage: oscar-im config [subcommand]")
 	fmt.Fprintln(out, "")
@@ -159,6 +160,7 @@ func PrintConfig(cfg *FileConfig, out io.Writer) error {
 	return nil
 }
 
+// setConfigKey validates and persists a single supported defaults key via `oscar-im config set`.
 func setConfigKey(cfg *FileConfig, path, key, val string, out io.Writer) error {
 	switch strings.ToLower(key) {
 	case "model":
@@ -271,30 +273,47 @@ func runHeadlessFallback(cfg *FileConfig, path string, in io.Reader, out io.Writ
 
 // --- Bubble Tea State Machine ---
 
+// screenState identifies the active screen in the Bubble Tea configuration menu state machine.
 type screenState int
 
 const (
+	// stateMainMenu displays the top-level navigation menu.
 	stateMainMenu screenState = iota
+	// stateSwitchCluster lets the user pick the active OSCAR cluster profile.
 	stateSwitchCluster
+	// stateClusterListForEdit lists existing clusters alongside an option to add a new one.
 	stateClusterListForEdit
+	// stateClusterForm renders the add/edit form for a single cluster profile.
 	stateClusterForm
+	// stateDeleteClusterList lists clusters available for deletion.
 	stateDeleteClusterList
+	// stateConfirmDeleteCluster prompts for confirmation before deleting a cluster.
 	stateConfirmDeleteCluster
+	// stateEditDefaults lists editable runtime default properties.
 	stateEditDefaults
+	// stateEditDefaultField renders the single-field text input for a selected default.
 	stateEditDefaultField
+	// stateShowYAML renders a read-only YAML preview of the in-memory configuration.
 	stateShowYAML
+	// stateConfirmExit prompts to save, discard, or cancel when exiting with unsaved changes.
 	stateConfirmExit
 )
 
+// defaultFieldKind identifies which runtime default field is currently being edited.
 type defaultFieldKind int
 
 const (
+	// fieldModel edits DefaultsConfig.Model.
 	fieldModel defaultFieldKind = iota
+	// fieldNamespace edits DefaultsConfig.Namespace.
 	fieldNamespace
+	// fieldHTTPPort edits DefaultsConfig.HTTPPort.
 	fieldHTTPPort
+	// fieldGRPCPort edits DefaultsConfig.GRPCPort.
 	fieldGRPCPort
 )
 
+// menuModel holds the Bubble Tea state, cursors, form inputs, and pending notice for the config TUI.
 type menuModel struct {
 	cfg        *FileConfig
 	path       string
@@ -329,6 +348,7 @@ type menuModel struct {
 	height int
 }
 
+// newMenuModel constructs the initial Bubble Tea menu model bound to cfg and file path.
 func newMenuModel(cfg *FileConfig, path string) *menuModel {
 	mainItems := []string{
 		"Switch active OSCAR cluster",
@@ -357,10 +377,12 @@ func newMenuModel(cfg *FileConfig, path string) *menuModel {
 	}
 }
 
+// Init implements tea.Model; no startup command is required.
 func (m *menuModel) Init() tea.Cmd {
 	return nil
 }
 
+// Update implements tea.Model, handling window resize events, Ctrl+C exit, and per-screen key routing.
 func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
@@ -401,6 +423,7 @@ func (m *menuModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateMainMenu handles navigation, quick-save, screen transitions, and exit on the main menu.
 func (m *menuModel) updateMainMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "up", "k":
@@ -484,6 +507,7 @@ func (m *menuModel) updateMainMenu(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateSwitchCluster handles selection of the active OSCAR cluster.
 func (m *menuModel) updateSwitchCluster(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	total := len(m.clusterList) + 1 // clusters + [Back]
 	switch msg.String() {
@@ -517,6 +541,7 @@ func (m *menuModel) updateSwitchCluster(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateClusterListForEdit routes selection to editing an existing cluster or creating a new one.
 func (m *menuModel) updateClusterListForEdit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	total := len(m.clusterList) + 2 // clusters + [+ Add New Cluster] + [Back]
 	switch msg.String() {
@@ -554,6 +579,7 @@ func (m *menuModel) updateClusterListForEdit(msg tea.KeyMsg) (tea.Model, tea.Cmd
 	return m, nil
 }
 
+// initClusterForm initializes text inputs and SSL toggle state for adding or editing a cluster.
 func (m *menuModel) initClusterForm(name string, cl ClusterConfig) {
 	m.targetClusterName = name
 	m.formFocusIndex = 0
@@ -582,6 +608,7 @@ func (m *menuModel) initClusterForm(name string, cl ClusterConfig) {
 	m.formInputs = inputs
 }
 
+// updateClusterForm handles focus cycling, SSL toggling, saving, canceling, and text input updates.
 func (m *menuModel) updateClusterForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	totalFormElements := 7 // 4 inputs + SSL toggle + Save + Cancel
 	switch msg.String() {
@@ -631,6 +658,7 @@ func (m *menuModel) updateClusterForm(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateFormFocus focuses the active cluster form text input and blurs all others.
 func (m *menuModel) updateFormFocus() {
 	for i := range m.formInputs {
 		if i == m.formFocusIndex {
@@ -641,6 +669,7 @@ func (m *menuModel) updateFormFocus() {
 	}
 }
 
+// saveClusterForm validates and writes the cluster form fields into m.cfg, handling renames.
 func (m *menuModel) saveClusterForm() (tea.Model, tea.Cmd) {
 	name := strings.TrimSpace(m.formInputs[0].Value())
 	endpoint := strings.TrimSpace(m.formInputs[1].Value())
@@ -681,6 +710,7 @@ func (m *menuModel) saveClusterForm() (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateDeleteClusterList handles selecting a cluster to delete and entering the confirmation prompt.
 func (m *menuModel) updateDeleteClusterList(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	total := len(m.clusterList) + 1
 	switch msg.String() {
@@ -709,6 +739,7 @@ func (m *menuModel) updateDeleteClusterList(msg tea.KeyMsg) (tea.Model, tea.Cmd)
 	return m, nil
 }
 
+// updateConfirmDeleteCluster removes the target cluster on confirmation and reassigns CurrentCluster if needed.
 func (m *menuModel) updateConfirmDeleteCluster(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch strings.ToLower(msg.String()) {
 	case "y", "enter":
@@ -730,6 +761,7 @@ func (m *menuModel) updateConfirmDeleteCluster(msg tea.KeyMsg) (tea.Model, tea.C
 	return m, nil
 }
 
+// refreshDefaultsItems rebuilds the displayed list of editable runtime default entries.
 func (m *menuModel) refreshDefaultsItems() {
 	m.defaultsItems = []string{
 		fmt.Sprintf("Model Name:            %s", m.cfg.Defaults.Model),
@@ -740,6 +772,7 @@ func (m *menuModel) refreshDefaultsItems() {
 	}
 }
 
+// updateEditDefaults handles selecting a runtime default field to edit.
 func (m *menuModel) updateEditDefaults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	total := len(m.defaultsItems)
 	switch msg.String() {
@@ -794,6 +827,7 @@ func (m *menuModel) updateEditDefaults(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateEditDefaultField applies validated input to the active runtime default field or cancels back.
 func (m *menuModel) updateEditDefaultField(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "enter":
@@ -833,6 +867,7 @@ func (m *menuModel) updateEditDefaultField(msg tea.KeyMsg) (tea.Model, tea.Cmd) 
 	return m, cmd
 }
 
+// updateShowYAML returns to the main menu when dismissing the YAML preview screen.
 func (m *menuModel) updateShowYAML(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "enter", "esc", "q":
@@ -841,6 +876,7 @@ func (m *menuModel) updateShowYAML(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// updateConfirmExit handles save-and-exit, discard-and-exit, or returning to the main menu.
 func (m *menuModel) updateConfirmExit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	total := len(m.confirmExitList)
 	switch msg.String() {
@@ -872,6 +908,7 @@ func (m *menuModel) updateConfirmExit(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// getSortedClusterNames returns all configured cluster keys in deterministic alphabetical order.
 func (m *menuModel) getSortedClusterNames() []string {
 	var names []string
 	for k := range m.cfg.Clusters {
@@ -883,6 +920,7 @@ func (m *menuModel) getSortedClusterNames() []string {
 
 // --- View Rendering ---
 
+// View implements tea.Model, rendering the banner, metadata card, notice line, and active screen.
 func (m *menuModel) View() string {
 	var b strings.Builder
 
@@ -1066,6 +1104,7 @@ func (m *menuModel) View() string {
 	return b.String()
 }
 
+// renderList renders a menu list with an active cursor marker at index cursor.
 func (m *menuModel) renderList(items []string, cursor int) string {
 	var b strings.Builder
 	for i, item := range items {

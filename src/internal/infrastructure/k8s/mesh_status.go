@@ -20,8 +20,11 @@ import (
 type FindingSeverity string
 
 const (
-	SeverityOK   FindingSeverity = "OK"
+	// SeverityOK indicates a healthy, ready, or properly configured component.
+	SeverityOK FindingSeverity = "OK"
+	// SeverityWarn indicates a non-fatal degradation, mismatch, or optional warning.
 	SeverityWarn FindingSeverity = "WARN"
+	// SeverityFail indicates a missing, broken, or unreachable required component.
 	SeverityFail FindingSeverity = "FAIL"
 )
 
@@ -75,15 +78,15 @@ type WorkerPodSummary struct {
 
 // ModelWorkloadStatus captures KServe LLMInferenceService, worker pods, and EPP discovery state.
 type ModelWorkloadStatus struct {
-	LLMServiceExists       bool                    `json:"llm_service_exists"`
-	DesiredReplicas        int32                   `json:"desired_replicas"`
-	WorkerPods             []WorkerPodSummary      `json:"worker_pods,omitempty"`
-	ReadyWorkerCount       int                     `json:"ready_worker_count"`
-	TotalWorkerCount       int                     `json:"total_worker_count"`
-	RouterScheduler        *WorkerPodSummary       `json:"router_scheduler,omitempty"`
-	EndpointSliceIPs       []string                `json:"endpoint_slice_ips,omitempty"`
-	DiscoveredEndpoints    []domain.WorkerEndpoint `json:"discovered_endpoints,omitempty"`
-	DiscoveryError         string                  `json:"discovery_error,omitempty"`
+	LLMServiceExists    bool                    `json:"llm_service_exists"`
+	DesiredReplicas     int32                   `json:"desired_replicas"`
+	WorkerPods          []WorkerPodSummary      `json:"worker_pods,omitempty"`
+	ReadyWorkerCount    int                     `json:"ready_worker_count"`
+	TotalWorkerCount    int                     `json:"total_worker_count"`
+	RouterScheduler     *WorkerPodSummary       `json:"router_scheduler,omitempty"`
+	EndpointSliceIPs    []string                `json:"endpoint_slice_ips,omitempty"`
+	DiscoveredEndpoints []domain.WorkerEndpoint `json:"discovered_endpoints,omitempty"`
+	DiscoveryError      string                  `json:"discovery_error,omitempty"`
 }
 
 // GatewaySummary describes a Kubernetes Gateway resource in the cluster.
@@ -304,6 +307,8 @@ func (m *MeshInspector) Inspect(ctx context.Context, opts StatusOptions) MeshSta
 	return report
 }
 
+// resolveActiveModelFromGateway returns currentModel if present on any AIGatewayRoute,
+// otherwise the first discovered route model name (or "").
 func resolveActiveModelFromGateway(currentModel string, routes []RouteSummary) string {
 	var first string
 	for _, rt := range routes {
@@ -323,6 +328,8 @@ func resolveActiveModelFromGateway(currentModel string, routes []RouteSummary) s
 	return first
 }
 
+// applyDefaultStatusOptions populates default namespace, model, gateway, policy, EPP
+// service, and port values on StatusOptions.
 func applyDefaultStatusOptions(opts StatusOptions) StatusOptions {
 	if opts.Namespace == "" {
 		opts.Namespace = "oscar-svc"
@@ -348,6 +355,7 @@ func applyDefaultStatusOptions(opts StatusOptions) StatusOptions {
 	return opts
 }
 
+// inspectKubernetes queries the active kubectl context and cluster-info reachability.
 func (m *MeshInspector) inspectKubernetes(ctx context.Context, report *MeshStatusReport) {
 	if out, err := m.RunCommand(ctx, "kubectl", "config", "current-context"); err == nil {
 		report.KubeContext = strings.TrimSpace(string(out))
@@ -368,6 +376,8 @@ func (m *MeshInspector) inspectKubernetes(ctx context.Context, report *MeshStatu
 	}
 }
 
+// inspectOscar checks OSCAR control-plane connectivity, registered services, and target
+// model summary metadata.
 func (m *MeshInspector) inspectOscar(ctx context.Context, opts StatusOptions, report *MeshStatusReport) {
 	report.Oscar.ClusterID = opts.OscarClusterID
 	report.Oscar.Endpoint = opts.OscarEndpoint
@@ -407,6 +417,7 @@ func (m *MeshInspector) inspectOscar(ctx context.Context, opts StatusOptions, re
 	}
 }
 
+// kubePodListJSON models the subset of Kubernetes PodList JSON inspected by MeshInspector.
 type kubePodListJSON struct {
 	Items []struct {
 		Metadata struct {
@@ -440,10 +451,13 @@ type kubePodListJSON struct {
 	} `json:"items"`
 }
 
+// inspectWorkload populates report.Workload for opts.ModelName in opts.Namespace.
 func (m *MeshInspector) inspectWorkload(ctx context.Context, opts StatusOptions, report *MeshStatusReport) {
 	report.Workload = m.inspectModelWorkload(ctx, opts.Namespace, opts.ModelName)
 }
 
+// inspectModelWorkload gathers LLMInferenceService replicas, worker/scheduler pods,
+// ready EndpointSlice IPs, and EndpointDiscovery results for a single model.
 func (m *MeshInspector) inspectModelWorkload(ctx context.Context, namespace, modelName string) ModelWorkloadStatus {
 	var wl ModelWorkloadStatus
 	// Check KServe LLMInferenceService
@@ -521,6 +535,7 @@ func (m *MeshInspector) inspectModelWorkload(ctx context.Context, namespace, mod
 	return wl
 }
 
+// buildPodSummary converts raw Kubernetes pod and container status fields into a WorkerPodSummary.
 func buildPodSummary(
 	name, deletionTS string,
 	labels map[string]string,
@@ -582,6 +597,8 @@ func buildPodSummary(
 	}
 }
 
+// inspectGateway collects controller status, Gateways, Envoy proxy Service, local port
+// reachability, AIGatewayRoutes, and EnvoyExtensionPolicy diagnostics.
 func (m *MeshInspector) inspectGateway(ctx context.Context, opts StatusOptions, report *MeshStatusReport) {
 	report.Gateway.EnvoyControllerStatus = m.deploymentReadySummary(ctx, "envoy-gateway-system", "envoy-gateway")
 	report.Gateway.AIGatewayControllerStatus = m.deploymentReadySummary(ctx, "envoy-ai-gateway-system", "ai-gateway-controller")
@@ -781,6 +798,7 @@ func (m *MeshInspector) inspectGateway(ctx context.Context, opts StatusOptions, 
 	report.Gateway.ExtensionPolicy = ep
 }
 
+// inspectEPP checks the EPP Deployment and pod status, then queries /verify over HTTP.
 func (m *MeshInspector) inspectEPP(ctx context.Context, opts StatusOptions, report *MeshStatusReport) {
 	if out, err := m.RunCommand(ctx, "kubectl", "get", "deployment", opts.EPPServiceName, "-n", opts.Namespace, "-o", "json"); err == nil {
 		var dep struct {
@@ -817,6 +835,7 @@ func (m *MeshInspector) inspectEPP(ctx context.Context, opts StatusOptions, repo
 	m.inspectEPPViaHTTP(ctx, opts, report, report.EPP.ReadyReplicas > 0)
 }
 
+// inspectEPPViaHTTP fetches and decodes the EPP /verify diagnostic endpoint into report.EPP.
 func (m *MeshInspector) inspectEPPViaHTTP(ctx context.Context, opts StatusOptions, report *MeshStatusReport, allowPortForward bool) {
 	if m.FetchEPPVerify == nil {
 		return
@@ -838,6 +857,8 @@ func (m *MeshInspector) inspectEPPViaHTTP(ctx context.Context, opts StatusOption
 	report.EPP.Verify = &snap
 }
 
+// defaultFetchEPPVerify tries localhost /verify first and, when allowPortForward is true,
+// opens an ephemeral `kubectl port-forward` to svc/<svcName> so distroless pods work.
 func (m *MeshInspector) defaultFetchEPPVerify(ctx context.Context, namespace, svcName string, httpPort int, allowPortForward bool) ([]byte, string, error) {
 	// 1. Try local endpoint first (works for host mode or active user port-forward).
 	localURL := fmt.Sprintf("http://127.0.0.1:%d/verify", httpPort)
@@ -897,6 +918,7 @@ func (m *MeshInspector) defaultFetchEPPVerify(ctx context.Context, namespace, sv
 	}
 }
 
+// httpGetWithTimeout performs an HTTP GET with timeout and returns the body on HTTP 200.
 func httpGetWithTimeout(ctx context.Context, url string, timeout time.Duration) ([]byte, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -915,6 +937,7 @@ func httpGetWithTimeout(ctx context.Context, url string, timeout time.Duration) 
 	return io.ReadAll(resp.Body)
 }
 
+// deploymentReadySummary formats the availability ratio for a named Deployment.
 func (m *MeshInspector) deploymentReadySummary(ctx context.Context, namespace, name string) string {
 	out, err := m.RunCommand(ctx, "kubectl", "get", "deployment", name, "-n", namespace, "-o", "json")
 	if err != nil {
@@ -941,6 +964,8 @@ func (m *MeshInspector) deploymentReadySummary(ctx context.Context, namespace, n
 	return fmt.Sprintf("Unavailable (%d/%d)", dep.Status.ReadyReplicas, desired)
 }
 
+// deploymentReadySummaryByLabel formats the availability ratio for the first Deployment
+// matching labelSelector in namespace.
 func (m *MeshInspector) deploymentReadySummaryByLabel(ctx context.Context, namespace, labelSelector string) string {
 	out, err := m.RunCommand(ctx, "kubectl", "get", "deployment", "-n", namespace, "-l", labelSelector, "-o", "json")
 	if err != nil {
@@ -970,6 +995,8 @@ func (m *MeshInspector) deploymentReadySummaryByLabel(ctx context.Context, names
 	return fmt.Sprintf("Unavailable (%d/%d)", dep.Status.ReadyReplicas, desired)
 }
 
+// inspectConnectedModels correlates AIGatewayRoutes with OSCAR services, KServe
+// workloads, and EPP dynamic discovery state, recording unconnected models as well.
 func (m *MeshInspector) inspectConnectedModels(ctx context.Context, opts StatusOptions, report *MeshStatusReport) {
 	backendTargets := m.resolveBackendTargets(ctx, opts.Namespace, &report.Gateway)
 
@@ -1062,6 +1089,8 @@ func (m *MeshInspector) inspectConnectedModels(ctx context.Context, opts StatusO
 	}
 }
 
+// resolveBackendTargets maps AIServiceBackend and InferencePool names to human-readable
+// target strings using Backend FQDN definitions in namespace.
 func (m *MeshInspector) resolveBackendTargets(ctx context.Context, namespace string, gw *GatewayStatusSection) map[string]string {
 	backendFQDNs := map[string]string{}
 	if out, err := m.RunCommand(ctx, "kubectl", "get", "backends", "-n", namespace, "-o", "json"); err == nil {
@@ -1166,6 +1195,7 @@ func (m *MeshInspector) resolveBackendTargets(ctx context.Context, namespace str
 	return aiTargets
 }
 
+// conditionStatus returns the Status string of the condition matching targetType, or "Unknown".
 func conditionStatus(conditions []struct {
 	Type   string `json:"type"`
 	Status string `json:"status"`
@@ -1178,6 +1208,8 @@ func conditionStatus(conditions []struct {
 	return "Unknown"
 }
 
+// buildDiagnosticFindings evaluates report fields into ordered OK/WARN/FAIL findings
+// with actionable remediation hints.
 func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []DiagnosticFinding {
 	var findings []DiagnosticFinding
 
@@ -1408,6 +1440,7 @@ func buildDiagnosticFindings(opts StatusOptions, report *MeshStatusReport) []Dia
 	return findings
 }
 
+// emptyFallback returns fallback when val is empty or whitespace-only.
 func emptyFallback(val, fallback string) string {
 	if strings.TrimSpace(val) == "" {
 		return fallback
@@ -1415,11 +1448,13 @@ func emptyFallback(val, fallback string) string {
 	return val
 }
 
+// gatewayServicePort models the Port and NodePort fields of a Kubernetes Service port.
 type gatewayServicePort struct {
 	NodePort int32 `json:"nodePort"`
 	Port     int32 `json:"port"`
 }
 
+// gatewayServiceItem models the Kubernetes Service fields inspected for Envoy proxy gateways.
 type gatewayServiceItem struct {
 	Metadata struct {
 		Name      string            `json:"name"`
@@ -1441,6 +1476,8 @@ type gatewayServiceItem struct {
 	} `json:"status"`
 }
 
+// selectGatewayService returns the Service whose owning-gateway-namespace label matches
+// targetNamespace, falling back to the first Service without that label.
 func selectGatewayService(items []gatewayServiceItem, targetNamespace string) (gatewayServiceItem, bool) {
 	var fallback *gatewayServiceItem
 	for i := range items {
@@ -1460,6 +1497,8 @@ func selectGatewayService(items []gatewayServiceItem, targetNamespace string) (g
 	return gatewayServiceItem{}, false
 }
 
+// formatGatewayServiceSummary formats a Gateway Envoy proxy Service as a concise string
+// showing namespace/name, type, and address or port mapping.
 func formatGatewayServiceSummary(svc gatewayServiceItem, gatewayPort int) string {
 	ns := svc.Metadata.Namespace
 	if ns == "" {

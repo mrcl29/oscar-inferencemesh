@@ -7,6 +7,8 @@ import (
 	"os"
 )
 
+// ManifestsFS embeds all declarative YAML manifests bundled in this package.
+//
 //go:embed *.yaml
 var ManifestsFS embed.FS
 

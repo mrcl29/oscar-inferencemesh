@@ -51,7 +51,9 @@ const (
 	// DestinationEndpointHeader is the Envoy / Gateway API Inference Extension header
 	// read by ORIGINAL_DST clusters (original_dst_lb_config.http_header_name) and EPP integrations.
 	DestinationEndpointHeader = "x-gateway-destination-endpoint"
-	envoyLBDynamicMetadataNS  = "envoy.lb"
+	// envoyLBDynamicMetadataNS is the Envoy load-balancer dynamic metadata namespace
+	// populated with the selected destination endpoint for custom LB policies.
+	envoyLBDynamicMetadataNS = "envoy.lb"
 )
 
 // Process implements the bidirectional streaming RPC for Envoy ext_proc filter.
@@ -105,6 +107,8 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 			if lastDecision != nil && len(lastDecision.ResponseHeaders) > 0 {
 				var setHeaders []*corev3.HeaderValueOption
 				for k, val := range lastDecision.ResponseHeaders {
+					// Never echo x-gateway-destination-endpoint back on responses; only emit
+					// EPP diagnostic headers (x-oscar-epp-*).
 					if strings.EqualFold(k, DestinationEndpointHeader) || !strings.HasPrefix(strings.ToLower(k), "x-oscar-epp-") {
 						continue
 					}
@@ -157,6 +161,8 @@ func (s *GrpcExtProcServer) Process(srv extprocv3.ExternalProcessor_ProcessServe
 	}
 }
 
+// streamedBodyResponse builds a passthrough ext_proc body response that forwards
+// the received body chunk and end-of-stream flag unchanged.
 func streamedBodyResponse(body *extprocv3.HttpBody) *extprocv3.BodyResponse {
 	return &extprocv3.BodyResponse{
 		Response: &extprocv3.CommonResponse{
@@ -172,6 +178,8 @@ func streamedBodyResponse(body *extprocv3.HttpBody) *extprocv3.BodyResponse {
 	}
 }
 
+// handleRequestHeaders processes request headers and returns only the Envoy
+// ProcessingResponse, discarding the underlying RoutingDecision.
 func (s *GrpcExtProcServer) handleRequestHeaders(
 	ctx context.Context,
 	reqHeaders *extprocv3.HttpHeaders,
@@ -180,6 +188,9 @@ func (s *GrpcExtProcServer) handleRequestHeaders(
 	return resp
 }
 
+// processRequestHeaders extracts routing context from incoming headers, invokes the
+// EndpointPickerService, and returns either a 503 ImmediateResponse (when no workers are
+// ready or discovery fails) or header/dynamic-metadata mutations selecting the target.
 func (s *GrpcExtProcServer) processRequestHeaders(
 	ctx context.Context,
 	reqHeaders *extprocv3.HttpHeaders,
@@ -295,6 +306,7 @@ func (s *GrpcExtProcServer) processRequestHeaders(
 	}, decision
 }
 
+// extractHeaders normalizes Envoy HttpHeaders into a lowercased key-value map.
 func extractHeaders(reqHeaders *extprocv3.HttpHeaders) map[string]string {
 	headersMap := make(map[string]string)
 	if reqHeaders == nil || reqHeaders.Headers == nil {
@@ -305,6 +317,7 @@ func extractHeaders(reqHeaders *extprocv3.HttpHeaders) map[string]string {
 			continue
 		}
 		val := h.Value
+		// Envoy often sets binary RawValue instead of string Value in ext_proc messages.
 		if val == "" && len(h.RawValue) > 0 {
 			val = string(h.RawValue)
 		}
@@ -313,16 +326,21 @@ func extractHeaders(reqHeaders *extprocv3.HttpHeaders) map[string]string {
 	return headersMap
 }
 
+// resolveDestinationEndpoint returns the chosen host:port target from the decision,
+// falling back to x-oscar-epp-observed-target only when it contains a port separator.
 func resolveDestinationEndpoint(decision domain.RoutingDecision) string {
 	if decision.SelectedEndpoint != "" {
 		return decision.SelectedEndpoint
 	}
+	// Require ":" so pass-through symbolic labels without a port are not sent as ORIGINAL_DST targets.
 	if observed := decision.ResponseHeaders["x-oscar-epp-observed-target"]; strings.Contains(observed, ":") {
 		return observed
 	}
 	return ""
 }
 
+// selfSignedGRPCTLSConfig generates an ephemeral self-signed ECDSA P-256 TLS
+// configuration valid for in-cluster Envoy connections to the EPP gRPC service.
 func selfSignedGRPCTLSConfig(namespace string) (*tls.Config, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -347,6 +365,7 @@ func selfSignedGRPCTLSConfig(namespace string) (*tls.Config, error) {
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 		BasicConstraintsValid: true,
+		// Include all Kubernetes Service DNS forms plus loopback entries for local testing.
 		DNSNames: []string{
 			"oscar-inferencemesh-epp",
 			fmt.Sprintf("oscar-inferencemesh-epp.%s", ns),
@@ -367,7 +386,8 @@ func selfSignedGRPCTLSConfig(namespace string) (*tls.Config, error) {
 	return &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"h2"},
+		// Advertise HTTP/2 ALPN required by gRPC over TLS and Envoy's UpstreamTlsContext.
+		NextProtos: []string{"h2"},
 	}, nil
 }
 

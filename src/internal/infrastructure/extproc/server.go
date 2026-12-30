@@ -1,5 +1,6 @@
-// Package extproc provides the HTTP verification and pass-through simulation
-// server for the OSCAR InferenceMesh Endpoint Picker (EPP).
+// Package extproc provides the gRPC ExternalProcessor and HTTP verification/simulation
+// servers for the OSCAR InferenceMesh Endpoint Picker (EPP), supporting configurable
+// active and pass-through routing modes.
 package extproc
 
 import (
@@ -21,7 +22,8 @@ import (
 	"github.com/grycap/oscar-inferencemesh/src/internal/domain"
 )
 
-// VerificationReport aggregates the full pass-through state of the EPP and OSCAR connector.
+// VerificationReport aggregates the current health, routing mode, picker, and
+// autoscaler state of the EPP and OSCAR connector (for active or pass-through modes).
 type VerificationReport struct {
 	Component               string                                  `json:"component"`
 	Status                  string                                  `json:"status"`
@@ -41,7 +43,8 @@ type SimulateRequestPayload struct {
 	Headers   map[string]string `json:"headers"`
 }
 
-// Server exposes health, verification, and pass-through request simulation endpoints.
+// Server exposes health, verification, and request simulation endpoints for the EPP
+// across its configured routing mode (active or pass-through).
 type Server struct {
 	settings      config.Settings
 	picker        *application.EndpointPickerService
@@ -71,6 +74,8 @@ func NewServer(
 	picker *application.EndpointPickerService,
 	autoscaler *application.AutoscalerOrchestrator,
 ) *Server {
+	// Cross-wire picker callbacks into the autoscaler so cold-start wakeups and
+	// idle/activity tracking stay synchronized during live request handling.
 	if picker != nil && autoscaler != nil {
 		picker.SetColdStartTrigger(autoscaler.RequestColdStart)
 		picker.SetActivityRecorder(autoscaler.RecordRequestActivity)
@@ -91,6 +96,10 @@ func (s *Server) BuildVerificationReport(ctx context.Context) VerificationReport
 		latest = *autoscalerState.LastScalingDecision
 	}
 
+	// Status matrix:
+	//   - ok:       OSCAR connected and no reconciliation error
+	//   - degraded: either OSCAR disconnected or a reconciliation error occurred
+	//   - error:    OSCAR disconnected and a reconciliation error occurred
 	status := "ok"
 	switch {
 	case !autoscalerState.OscarCluster.Connected && autoscalerState.LastError != "":
@@ -110,7 +119,8 @@ func (s *Server) BuildVerificationReport(ctx context.Context) VerificationReport
 	}
 }
 
-// SimulateRequest runs an incoming or synthetic request through the pass-through EndpointPickerService.
+// SimulateRequest runs an incoming or synthetic request through the EndpointPickerService
+// using its configured routing mode (active or pass-through).
 func (s *Server) SimulateRequest(
 	ctx context.Context,
 	payload SimulateRequestPayload,
@@ -278,6 +288,8 @@ func (s *Server) ListenAndServe() error {
 		errCh <- httpServer.ListenAndServe()
 	}()
 
+	// Shutdown order: mark gRPC unready first so probes fail immediately, drain HTTP
+	// within 5s, then deferred grpcServer.GracefulStop() and controller.Stop() run.
 	select {
 	case err := <-errCh:
 		s.grpcReady.Store(false)
@@ -298,6 +310,7 @@ func (s *Server) ListenAndServe() error {
 	}
 }
 
+// writeJSON marshals payload as indented JSON, applies extraHeaders, and writes the HTTP response.
 func writeJSON(
 	w http.ResponseWriter,
 	status int,

@@ -30,8 +30,8 @@ import (
 	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/oscar"
 )
 
-// TestE2E_06_ActiveAutoscalingAndCooldown verifies target Phase 4.1 (FG-05) contracts.
-// Expected to FAIL until active threshold autoscaling, cooldown, and error surfacing are implemented.
+// TestE2E_06_ActiveAutoscalingAndCooldown verifies Phase 4.1 (FG-05) active threshold
+// autoscaling, cooldown behavior, and reconciliation error surfacing.
 func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 	t.Run("scale_up_on_high_saturation_triggers_oscar_put", func(t *testing.T) {
 		_, epp := buildBinariesOnce(t)
@@ -99,9 +99,9 @@ func TestE2E_06_ActiveAutoscalingAndCooldown(t *testing.T) {
 	})
 }
 
-// TestE2E_07_BackgroundControllerAndColdStartCoalescing verifies target Phase 4.2 (FG-07) contracts.
-// Expected to FAIL until /verify is read-only, status is dynamic, reconciliation runs autonomously,
-// and concurrent cold-start demand coalesces into one provisioning call.
+// TestE2E_07_BackgroundControllerAndColdStartCoalescing verifies Phase 4.2 (FG-07) contracts:
+// read-only /verify reporting, degraded status when OSCAR is unreachable, autonomous reconciliation,
+// and coalescing concurrent cold-start demand into a single provisioning call.
 func TestE2E_07_BackgroundControllerAndColdStartCoalescing(t *testing.T) {
 	t.Run("verify_endpoint_is_strictly_read_only", func(t *testing.T) {
 		worker := newMockVLLMWorker(t, "w-0", 0.2, 0, 1)

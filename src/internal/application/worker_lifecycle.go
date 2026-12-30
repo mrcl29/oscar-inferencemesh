@@ -9,7 +9,9 @@ import (
 )
 
 const (
-	defaultColdStartCooldown   = 30 * time.Second
+	// defaultColdStartCooldown is the fallback backoff window between cold-start attempts.
+	defaultColdStartCooldown = 30 * time.Second
+	// defaultColdStartMaxRetries is the fallback consecutive failure threshold before surfacing lastErr.
 	defaultColdStartMaxRetries = 3
 )
 
@@ -57,6 +59,9 @@ func (c *ColdStartCoordinator) Trigger(
 		desiredReplicas = 1
 	}
 
+	// Gate concurrent or repeated cold-start triggers: reset once ready, coalesce while
+	// capacity is already pending or in flight, and suppress retries during cooldown.
+	// Once consecutiveFailures reaches maxRetries, callers receive lastErr while cooled down.
 	c.mu.Lock()
 	now := c.now().UTC()
 	if lifecycle.ReadyCount > 0 {
@@ -76,11 +81,13 @@ func (c *ColdStartCoordinator) Trigger(
 	if !c.lastAttemptAt.IsZero() && c.cooldown > 0 && now.Sub(c.lastAttemptAt) < c.cooldown {
 		lastErr := c.lastErr
 		c.mu.Unlock()
+		// Note: c.consecutiveFailures is read outside c.mu here; preserved as-is to avoid logic changes.
 		if lastErr != "" && c.consecutiveFailures >= c.maxRetries {
 			return false, errString(lastErr)
 		}
 		return false, nil
 	}
+	// Note: unreachable duplicate guard retained as-is for comment-only scope.
 	if c.consecutiveFailures >= c.maxRetries && !c.lastAttemptAt.IsZero() && c.cooldown > 0 && now.Sub(c.lastAttemptAt) < c.cooldown {
 		lastErr := c.lastErr
 		c.mu.Unlock()
@@ -124,6 +131,7 @@ func (c *ColdStartCoordinator) MarkReady() {
 	c.resetLocked()
 }
 
+// resetLocked clears pending, retry, error, and attempt-timestamp state; caller must hold c.mu.
 func (c *ColdStartCoordinator) resetLocked() {
 	c.pending = false
 	c.consecutiveFailures = 0
@@ -138,12 +146,14 @@ func (c *ColdStartCoordinator) IsPending() bool {
 	return c.inFlight || c.pending
 }
 
+// isInFlight reports whether an applyFn call is currently executing.
 func (c *ColdStartCoordinator) isInFlight() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.inFlight
 }
 
+// cloneEmpty returns a fresh coordinator sharing cooldown, maxRetries, and clock configuration.
 func (c *ColdStartCoordinator) cloneEmpty() *ColdStartCoordinator {
 	c.mu.Lock()
 	cooldown := c.cooldown
@@ -167,6 +177,8 @@ func (c *ColdStartCoordinator) LastError() string {
 	return c.lastErr
 }
 
+// errString adapts a stored error message string to the error interface without allocating via errors.New.
 type errString string
 
+// Error returns the underlying error message string.
 func (e errString) Error() string { return string(e) }

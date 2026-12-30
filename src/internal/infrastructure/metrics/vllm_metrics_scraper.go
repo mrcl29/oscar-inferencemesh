@@ -18,21 +18,32 @@ import (
 )
 
 const (
-	defaultScrapeTimeout  = 1500 * time.Millisecond
-	defaultMaxAge         = 10 * time.Second
+	// defaultScrapeTimeout bounds a single HTTP /metrics scrape request.
+	defaultScrapeTimeout = 1500 * time.Millisecond
+	// defaultMaxAge is the maximum age before a cached reachable snapshot requires blocking refresh.
+	defaultMaxAge = 10 * time.Second
+	// defaultMaxConcurrency limits simultaneous outbound /metrics scrapes.
 	defaultMaxConcurrency = 8
-	maxRefreshInterval    = 2 * time.Second
-	minRefreshInterval    = 100 * time.Millisecond
-	maxScannerLineBytes   = 1024 * 1024
-	maxResponseBodyBytes  = 2 * 1024 * 1024
-	maxErrorDrainBytes    = 4096
-	pruneCacheThreshold   = 128
+	// maxRefreshInterval caps the soft-stale background refresh cadence (and failure TTL).
+	maxRefreshInterval = 2 * time.Second
+	// minRefreshInterval floors the soft-stale refresh cadence when maxAge permits.
+	minRefreshInterval = 100 * time.Millisecond
+	// maxScannerLineBytes bounds the buffer allocated for a single Prometheus exposition line.
+	maxScannerLineBytes = 1024 * 1024
+	// maxResponseBodyBytes caps the amount of /metrics response data read per scrape.
+	maxResponseBodyBytes = 2 * 1024 * 1024
+	// maxErrorDrainBytes caps bytes drained from non-200 bodies to enable keep-alive reuse.
+	maxErrorDrainBytes = 4096
+	// pruneCacheThreshold is the map size above which CollectAll sweeps very old cache entries.
+	pruneCacheThreshold = 128
 )
 
+// cachedMetricEntry wraps a cached EndpointMetrics snapshot for a worker endpoint key.
 type cachedMetricEntry struct {
 	snapshot domain.EndpointMetrics
 }
 
+// scrapeFlight coordinates callers waiting on an in-progress singleflight scrape.
 type scrapeFlight struct {
 	done   chan struct{}
 	result domain.EndpointMetrics
@@ -70,6 +81,8 @@ func NewVllmPrometheusAdapter(settings config.Settings) *VllmPrometheusAdapter {
 	if maxAge <= 0 {
 		maxAge = defaultMaxAge
 	}
+	// Derive refreshInterval as maxAge/2, clamped to [minRefreshInterval, maxRefreshInterval]
+	// (skipping the lower clamp if maxAge itself is not larger than minRefreshInterval).
 	refreshInterval := maxAge / 2
 	if refreshInterval > maxRefreshInterval {
 		refreshInterval = maxRefreshInterval
@@ -112,10 +125,13 @@ func (a *VllmPrometheusAdapter) Close() {
 	a.wg.Wait()
 }
 
+// endpointCacheKey combines the logical endpoint key with its socket address so pod IP
+// or port changes never reuse stale cached metrics.
 func endpointCacheKey(ep domain.WorkerEndpoint) string {
 	return fmt.Sprintf("%s|%s:%d", ep.Key(), ep.Address, ep.Port)
 }
 
+// pendingScrape pairs a worker endpoint with the scrapeFlight its caller is awaiting.
 type pendingScrape struct {
 	ep     domain.WorkerEndpoint
 	flight *scrapeFlight
@@ -145,6 +161,8 @@ func (a *VllmPrometheusAdapter) CollectAll(
 	var pending []pendingScrape
 
 	a.mu.Lock()
+	// Opportunistically evict entries older than maxAge*10 once the cache grows past
+	// pruneCacheThreshold so churned pods do not leak memory indefinitely.
 	if len(a.cache) > pruneCacheThreshold {
 		cutoff := now.Add(-a.maxAge * 10)
 		for k, entry := range a.cache {
@@ -160,14 +178,18 @@ func (a *VllmPrometheusAdapter) CollectAll(
 		entry, ok := a.cache[key]
 		if ok {
 			age := now.Sub(entry.snapshot.ScrapedAt)
+			// Tier 1a: fresh reachable snapshot — serve directly from cache.
 			if entry.snapshot.Reachable && age >= 0 && age < a.refreshInterval {
 				results[epKey] = entry.snapshot
 				continue
 			}
+			// Tier 1b: recently failed scrape — negative-cache for failureTTL to avoid hammering dead pods.
 			if !entry.snapshot.Reachable && age >= 0 && age < a.failureTTL {
 				results[epKey] = entry.snapshot
 				continue
 			}
+			// Tier 2: soft-stale reachable snapshot (refreshInterval <= age <= maxAge) — serve
+			// immediately while kicking off a non-blocking singleflight background refresh.
 			if entry.snapshot.Reachable && age >= a.refreshInterval && age <= a.maxAge {
 				results[epKey] = entry.snapshot
 				if !a.closed {
@@ -177,6 +199,7 @@ func (a *VllmPrometheusAdapter) CollectAll(
 			}
 		}
 
+		// Tier 3: cold or hard-expired entry — join or start a scrape and wait for its result.
 		if a.closed {
 			results[epKey] = unreachableSnapshotForEndpoint(ep, now)
 			continue
@@ -204,6 +227,8 @@ func (a *VllmPrometheusAdapter) CollectAll(
 	return results
 }
 
+// getOrStartFlightLocked returns an existing in-flight scrape for key or launches a new
+// bounded-concurrency scrape goroutine. Caller must hold a.mu.
 func (a *VllmPrometheusAdapter) getOrStartFlightLocked(key string, ep domain.WorkerEndpoint) *scrapeFlight {
 	if existing, ok := a.inFlight[key]; ok {
 		return existing
@@ -215,6 +240,8 @@ func (a *VllmPrometheusAdapter) getOrStartFlightLocked(key string, ep domain.Wor
 
 	go func() {
 		defer a.wg.Done()
+		// Derive the timeout from a.baseCtx (not a single caller's ctx) so one cancelled
+		// request never aborts a coalesced singleflight scrape shared by other callers.
 		scrapeCtx, cancel := context.WithTimeout(a.baseCtx, a.scrapeTimeout)
 		defer cancel()
 
@@ -240,6 +267,8 @@ func (a *VllmPrometheusAdapter) getOrStartFlightLocked(key string, ep domain.Wor
 	return flight
 }
 
+// scrapeEndpoint fetches and parses http://<addr>:<port>/metrics for a single worker,
+// returning an unreachable snapshot on any HTTP, transport, or parse error.
 func (a *VllmPrometheusAdapter) scrapeEndpoint(
 	ctx context.Context,
 	ep domain.WorkerEndpoint,
@@ -273,6 +302,8 @@ func (a *VllmPrometheusAdapter) scrapeEndpoint(
 	return snap
 }
 
+// unreachableSnapshotForEndpoint returns an unreachable EndpointMetrics populated with
+// ep's identity fields (Name, ClusterID, EndpointKey).
 func unreachableSnapshotForEndpoint(ep domain.WorkerEndpoint, scrapedAt time.Time) domain.EndpointMetrics {
 	snap := unreachableSnapshotAt(ep.Name, scrapedAt)
 	snap.ClusterID = ep.ClusterID
@@ -280,6 +311,7 @@ func unreachableSnapshotForEndpoint(ep domain.WorkerEndpoint, scrapedAt time.Tim
 	return snap
 }
 
+// unreachableSnapshotAt constructs a zero-valued unreachable EndpointMetrics snapshot.
 func unreachableSnapshotAt(endpointName string, scrapedAt time.Time) domain.EndpointMetrics {
 	return domain.EndpointMetrics{
 		EndpointName:     endpointName,
@@ -291,6 +323,7 @@ func unreachableSnapshotAt(endpointName string, scrapedAt time.Time) domain.Endp
 	}
 }
 
+// isTargetMetric reports whether name is one of the vLLM Prometheus metrics consumed by routing.
 func isTargetMetric(name string) bool {
 	switch name {
 	case "vllm:gpu_cache_usage_perc",
@@ -313,6 +346,8 @@ func ParsePrometheusText(endpointName, rawText string) domain.EndpointMetrics {
 	return parsePrometheusTextAt(endpointName, rawText, time.Now().UTC())
 }
 
+// parsePrometheusTextAt parses Prometheus exposition text using the caller-supplied
+// scrapedAt timestamp.
 func parsePrometheusTextAt(endpointName, rawText string, scrapedAt time.Time) domain.EndpointMetrics {
 	var (
 		kvCache    float64
@@ -344,11 +379,13 @@ func parsePrometheusTextAt(endpointName, rawText string, scrapedAt time.Time) do
 
 		switch name {
 		case "vllm:gpu_cache_usage_perc", "vllm:cpu_cache_usage_perc", "vllm:kv_cache_usage_perc":
+			// Take the maximum utilization across KV-cache gauge variants/label sets.
 			sawKVCache = true
 			if val > kvCache {
 				kvCache = val
 			}
 		case "vllm:num_requests_waiting":
+			// Sum integer queue counts across label sets while guarding against int32 overflow.
 			if val > float64(math.MaxInt32) || math.Trunc(val) != val {
 				return unreachableSnapshotAt(endpointName, scrapedAt)
 			}
@@ -359,6 +396,7 @@ func parsePrometheusTextAt(endpointName, rawText string, scrapedAt time.Time) do
 			waiting += n
 			sawWaiting = true
 		case "vllm:num_requests_running":
+			// Sum integer running counts across label sets while guarding against int32 overflow.
 			if val > float64(math.MaxInt32) || math.Trunc(val) != val {
 				return unreachableSnapshotAt(endpointName, scrapedAt)
 			}
@@ -388,14 +426,17 @@ func parsePrometheusTextAt(endpointName, rawText string, scrapedAt time.Time) do
 	}
 }
 
+// isMetricNameStart reports whether b is a valid leading byte for a Prometheus metric name.
 func isMetricNameStart(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == ':'
 }
 
+// isMetricNameChar reports whether b is a valid continuation byte for a Prometheus metric name.
 func isMetricNameChar(b byte) bool {
 	return isMetricNameStart(b) || (b >= '0' && b <= '9')
 }
 
+// extractMetricName returns the leading Prometheus metric name token from line, or "".
 func extractMetricName(line string) string {
 	if len(line) == 0 || !isMetricNameStart(line[0]) {
 		return ""
@@ -407,6 +448,8 @@ func extractMetricName(line string) string {
 	return line[:i]
 }
 
+// parseMetricLine parses a single Prometheus sample line (with optional labels and
+// integer timestamp) into its metric name and float64 value.
 func parseMetricLine(line string) (string, float64, bool) {
 	name := extractMetricName(line)
 	if name == "" {
@@ -415,6 +458,8 @@ func parseMetricLine(line string) (string, float64, bool) {
 
 	idx := len(name)
 	if idx < len(line) && line[idx] == '{' {
+		// Track quote and backslash-escape state so "}" or "\"" inside label values
+		// does not prematurely terminate the label block.
 		idx++
 		inQuotes := false
 		escaped := false

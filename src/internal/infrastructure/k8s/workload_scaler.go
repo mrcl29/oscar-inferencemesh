@@ -17,6 +17,8 @@ import (
 	"github.com/grycap/oscar-inferencemesh/src/internal/config"
 )
 
+// llmInferenceServiceVersions lists serving.kserve.io API versions probed in order
+// (newest first: v1alpha2 -> v1alpha1) when reading or patching LLMInferenceService CRDs.
 var llmInferenceServiceVersions = []string{"v1alpha2", "v1alpha1"}
 
 // KServeWorkloadScaler scales KServe LLMInferenceService CRDs via a surgical
@@ -48,6 +50,7 @@ func NewKServeWorkloadScaler(settings config.Settings) *KServeWorkloadScaler {
 	return scaler
 }
 
+// llmInferenceServiceReplicas captures only spec.replicas from an LLMInferenceService JSON body.
 type llmInferenceServiceReplicas struct {
 	Spec struct {
 		Replicas *int `json:"replicas"`
@@ -80,6 +83,8 @@ func (s *KServeWorkloadScaler) ScaleWorkload(ctx context.Context, serviceName st
 	return s.scaleViaKubectl(ctx, namespace, trimmed, desiredReplicas)
 }
 
+// scaleInCluster reads and merge-patches spec.replicas over the in-cluster Kubernetes API,
+// probing serving.kserve.io v1alpha2 before falling back to v1alpha1 on 404.
 func (s *KServeWorkloadScaler) scaleInCluster(
 	ctx context.Context,
 	namespace string,
@@ -119,6 +124,8 @@ func (s *KServeWorkloadScaler) scaleInCluster(
 		if err := json.Unmarshal(body, &current); err != nil {
 			return fmt.Errorf("failed to decode LLMInferenceService %s/%s (%s): %w", namespace, serviceName, version, err)
 		}
+		// Idempotency guard: skip PATCH only when spec.replicas is explicitly set and already
+		// matches desiredReplicas. A nil pointer must still be patched so explicit replicas are persisted.
 		if current.Spec.Replicas != nil && *current.Spec.Replicas == desiredReplicas {
 			return nil
 		}
@@ -136,6 +143,7 @@ func (s *KServeWorkloadScaler) scaleInCluster(
 	return fmt.Errorf("LLMInferenceService %s/%s not found (checked serving.kserve.io v1alpha2, v1alpha1)", namespace, serviceName)
 }
 
+// scaleViaKubectl reads and merge-patches spec.replicas via kubectl when running outside a cluster.
 func (s *KServeWorkloadScaler) scaleViaKubectl(
 	ctx context.Context,
 	namespace string,
@@ -156,6 +164,8 @@ func (s *KServeWorkloadScaler) scaleViaKubectl(
 	if err := json.Unmarshal(getOut, &current); err != nil {
 		return fmt.Errorf("failed to decode LLMInferenceService %s/%s: %w", namespace, serviceName, err)
 	}
+	// Idempotency guard: skip patch only when spec.replicas is explicitly set and already
+	// matches desiredReplicas. A nil pointer must still be patched so explicit replicas are persisted.
 	if current.Spec.Replicas != nil && *current.Spec.Replicas == desiredReplicas {
 		return nil
 	}
@@ -167,6 +177,8 @@ func (s *KServeWorkloadScaler) scaleViaKubectl(
 	return nil
 }
 
+// defaultInClusterDo executes a Bearer-authenticated HTTPS request against the Kubernetes
+// API server using the pod's mounted service-account CA certificate.
 func (s *KServeWorkloadScaler) defaultInClusterDo(
 	ctx context.Context,
 	method string,
@@ -225,6 +237,7 @@ func (s *KServeWorkloadScaler) defaultInClusterDo(
 	return resp.StatusCode, respBody, nil
 }
 
+// defaultRunKubectl executes kubectl with a 5s timeout and surfaces stderr on failure.
 func (s *KServeWorkloadScaler) defaultRunKubectl(ctx context.Context, args ...string) ([]byte, error) {
 	cmdCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()

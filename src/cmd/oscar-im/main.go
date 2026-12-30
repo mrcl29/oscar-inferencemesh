@@ -19,8 +19,10 @@ import (
 )
 
 const (
+	// cliVersion is the current release version reported by the oscar-im CLI.
 	cliVersion = "0.1.0"
-	banner     = `
+	// banner is the ASCII header printed by top-level CLI commands.
+	banner = `
    ____  _____ _____ ___     ____          ________  ___
   / __ \/ ___// ____//   |   / __ \        /  _/   |/  /
  / / / /\__ \/ /    / /| |  / /_/ / _____  / / / /|_/ / 
@@ -29,6 +31,7 @@ const (
 OSCAR-IM v` + cliVersion + "\n"
 )
 
+// initOptions captures parsed flags for `oscar-im init` (and forwarded `restart` flags).
 type initOptions struct {
 	noBuild            bool
 	eppImage           string
@@ -49,6 +52,7 @@ type initOptions struct {
 	workerWaitTimeout  int
 }
 
+// initFlagDefaults holds fallback flag values loaded from persistent CLI config.
 type initFlagDefaults struct {
 	oscarEndpoint     string
 	oscarCluster      string
@@ -59,6 +63,7 @@ type initFlagDefaults struct {
 	workerWaitTimeout int
 }
 
+// removeOptions captures parsed flags for `oscar-im remove`, including ignored flags forwarded from restart.
 type removeOptions struct {
 	keepGateway   bool
 	skipGateway   bool
@@ -72,6 +77,7 @@ type removeOptions struct {
 	grpcPort      int
 }
 
+// main dispatches top-level oscar-im subcommands to their respective handlers.
 func main() {
 	if len(os.Args) < 2 {
 		printUsage()
@@ -103,6 +109,7 @@ func main() {
 	}
 }
 
+// printUsage writes the CLI banner, syntax, and available commands to stdout.
 func printUsage() {
 	fmt.Print(banner)
 	fmt.Println("Usage: oscar-im <command> [options]")
@@ -120,6 +127,7 @@ func printUsage() {
 	fmt.Println("Run 'oscar-im <command> --help' for details on specific command options.")
 }
 
+// handleStatus parses status flags, inspects cluster/OSCAR/Gateway/EPP health, and renders text or JSON.
 func handleStatus(args []string) {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 
@@ -187,6 +195,7 @@ func handleStatus(args []string) {
 	printStatusReport(report)
 }
 
+// printStatusReport formats a MeshStatusReport into a human-readable diagnostic summary.
 func printStatusReport(r k8s.MeshStatusReport) {
 	fmt.Print(banner)
 	fmt.Printf("===> Mesh Status Summary (namespace=%s, model=%s)\n\n", r.Namespace, r.ModelName)
@@ -363,6 +372,7 @@ func printStatusReport(r k8s.MeshStatusReport) {
 	fmt.Println()
 }
 
+// handleConfig delegates `oscar-im config` subcommands to the config package CLI handler.
 func handleConfig(args []string) {
 	if err := config.RunConfigCommand(args, os.Stdin, os.Stdout); err != nil {
 		logErr(err.Error())
@@ -370,6 +380,7 @@ func handleConfig(args []string) {
 	}
 }
 
+// registerInitFlags binds `oscar-im init` flags to opts using environment and file-config defaults.
 func registerInitFlags(fs *flag.FlagSet, opts *initOptions, d initFlagDefaults) {
 	fs.BoolVar(&opts.noBuild, "no-build", false, "Skip local Docker image build and deploy using an existing EPP image")
 	fs.StringVar(&opts.eppImage, "epp-image", envOrDefault("EPP_IMAGE", "oscar-inferencemesh-epp:latest"), "Container image for the EPP Kubernetes Deployment")
@@ -390,6 +401,8 @@ func registerInitFlags(fs *flag.FlagSet, opts *initOptions, d initFlagDefaults) 
 	fs.IntVar(&opts.workerWaitTimeout, "worker-wait-timeout", d.workerWaitTimeout, "Maximum seconds to wait for a ready worker (default: 30)")
 }
 
+// handleInit validates prerequisites, deploys Envoy AI Gateway (unless skipped),
+// builds/loads and deploys the EPP, and summarizes the resolved gateway endpoint.
 func handleInit(args []string, isRestart bool) {
 	fs := flag.NewFlagSet("init", flag.ExitOnError)
 
@@ -690,6 +703,7 @@ func handleInit(args []string, isRestart bool) {
 	fmt.Printf("      oscar-im model add %s --namespace %s\n\n", opts.modelName, opts.namespace)
 }
 
+// formatGatewayEndpointSummaryLines formats the resolved Envoy Gateway URL and optional port-forward hints.
 func formatGatewayEndpointSummaryLines(ep *k8s.GatewayEndpointInfo, resolveErr error) []string {
 	if resolveErr != nil {
 		return []string{fmt.Sprintf("  ! Gateway Endpoint:  could not be resolved automatically (%v)", resolveErr)}
@@ -732,6 +746,8 @@ func formatGatewayEndpointSummaryLines(ep *k8s.GatewayEndpointInfo, resolveErr e
 	return lines
 }
 
+// resolveModelTestInferenceURL returns the gateway inference URL for curl examples,
+// falling back to localhost:<fallbackPort> when resolution produced no URL.
 func resolveModelTestInferenceURL(ep *k8s.GatewayEndpointInfo, fallbackPort int) string {
 	if ep != nil && ep.InferenceURL != "" {
 		return ep.InferenceURL
@@ -742,6 +758,7 @@ func resolveModelTestInferenceURL(ep *k8s.GatewayEndpointInfo, fallbackPort int)
 	return fmt.Sprintf("http://localhost:%d/v1/chat/completions", fallbackPort)
 }
 
+// persistInitDefaults validates and saves worker wait timeout and EPP ports to the persistent config file.
 func persistInitDefaults(fileCfg *config.FileConfig, workerWaitSec, httpPort, grpcPort int) error {
 	if workerWaitSec <= 0 {
 		return fmt.Errorf("worker wait timeout must be greater than zero")
@@ -758,6 +775,8 @@ func persistInitDefaults(fileCfg *config.FileConfig, workerWaitSec, httpPort, gr
 	return config.SaveFileConfig("", fileCfg)
 }
 
+// isUnpinnedOrLocalImage reports whether image is empty, uses the mutable :latest tag,
+// or lacks a registry/repository slash prefix.
 func isUnpinnedOrLocalImage(image string) bool {
 	trimmed := strings.TrimSpace(image)
 	if trimmed == "" || strings.HasSuffix(trimmed, ":latest") {
@@ -766,6 +785,8 @@ func isUnpinnedOrLocalImage(image string) bool {
 	return !strings.Contains(trimmed, "/")
 }
 
+// detectInClusterOscarAuth reads OSCAR_USERNAME and OSCAR_PASSWORD env values from deployment/oscar
+// in the oscar namespace when no explicit credentials are configured locally.
 func detectInClusterOscarAuth(ctx context.Context) (string, string) {
 	readEnv := func(name string) string {
 		cmd := exec.CommandContext(ctx, "kubectl", "-n", "oscar", "get", "deployment", "oscar",
@@ -779,6 +800,7 @@ func detectInClusterOscarAuth(ctx context.Context) (string, string) {
 	return readEnv("OSCAR_USERNAME"), readEnv("OSCAR_PASSWORD")
 }
 
+// persistWorkerWaitTimeout validates and stores the default worker wait timeout in the config file.
 func persistWorkerWaitTimeout(fileCfg *config.FileConfig, seconds int) error {
 	if seconds <= 0 {
 		return fmt.Errorf("worker wait timeout must be greater than zero")
@@ -787,6 +809,7 @@ func persistWorkerWaitTimeout(fileCfg *config.FileConfig, seconds int) error {
 	return config.SaveFileConfig("", fileCfg)
 }
 
+// handleRestart runs remove followed by init with the same CLI arguments.
 func handleRestart(args []string) {
 	fmt.Print(banner)
 	fmt.Println("===> Restarting OSCAR-IM (remove + init)...")
@@ -796,6 +819,7 @@ func handleRestart(args []string) {
 	handleInit(args, true)
 }
 
+// handleRemove tears down ExtensionPolicy, EPP resources, and optionally model routes and Gateways.
 func handleRemove(args []string, isRestart bool) {
 	fs := flag.NewFlagSet("remove", flag.ExitOnError)
 
@@ -950,10 +974,12 @@ func handleRemove(args []string, isRestart bool) {
 	}
 }
 
+// runScript executes a bash helper script with the inherited process environment.
 func runScript(scriptPath string) error {
 	return runScriptWithEnv(scriptPath, nil)
 }
 
+// runScriptWithEnv executes a bash helper script with extra environment variables and CLI arguments.
 func runScriptWithEnv(scriptPath string, extraEnv map[string]string, extraArgs ...string) error {
 	cmdArgs := append([]string{"bash", scriptPath}, extraArgs...)
 	cmd := exec.Command("/usr/bin/env", cmdArgs...)
@@ -966,6 +992,7 @@ func runScriptWithEnv(scriptPath string, extraEnv map[string]string, extraArgs .
 	return cmd.Run()
 }
 
+// fileExists reports whether path exists and refers to a regular file (not a directory).
 func fileExists(path string) bool {
 	if path == "" {
 		return false
@@ -974,6 +1001,8 @@ func fileExists(path string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// findRepoRoot walks upward from the current working directory looking for src/go.mod.
+// Returns an empty string when invoked outside the repository checkout.
 func findRepoRoot() string {
 	// Start from current directory and walk upwards
 	dir, err := os.Getwd()
@@ -993,6 +1022,7 @@ func findRepoRoot() string {
 	return ""
 }
 
+// envOrDefault returns the environment variable value for key, or fallback if unset or empty.
 func envOrDefault(key, fallback string) string {
 	if val := os.Getenv(key); val != "" {
 		return val
@@ -1000,6 +1030,8 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
+// envIntOrDefault parses the trimmed environment variable key as an integer,
+// returning fallback if unset, empty, or invalid.
 func envIntOrDefault(key string, fallback int) int {
 	val := strings.TrimSpace(os.Getenv(key))
 	if val == "" {
@@ -1012,22 +1044,27 @@ func envIntOrDefault(key string, fallback int) int {
 	return parsed
 }
 
+// logInfo writes a green [INFO] line to stdout.
 func logInfo(msg string) {
 	fmt.Printf("\033[0;32m[INFO]\033[0m %s\n", msg)
 }
 
+// logWarn writes a yellow [WARN] line to stdout.
 func logWarn(msg string) {
 	fmt.Printf("\033[1;33m[WARN]\033[0m %s\n", msg)
 }
 
+// logErr writes a red [ERROR] line to stdout.
 func logErr(msg string) {
 	fmt.Printf("\033[0;31m[ERROR]\033[0m %s\n", msg)
 }
 
+// logStep writes a bold cyan step header to stdout.
 func logStep(msg string) {
 	fmt.Printf("\n\033[0;36m\033[1m===> %s\033[0m\n", msg)
 }
 
+// emptyFallback returns fallback when val is empty or whitespace-only.
 func emptyFallback(val, fallback string) string {
 	if strings.TrimSpace(val) == "" {
 		return fallback
@@ -1035,6 +1072,7 @@ func emptyFallback(val, fallback string) string {
 	return val
 }
 
+// handleModel dispatches `oscar-im model` subcommands (add, remove, list).
 func handleModel(args []string) {
 	if len(args) == 0 || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
 		printModelUsage()
@@ -1057,6 +1095,7 @@ func handleModel(args []string) {
 	}
 }
 
+// printModelUsage writes usage instructions for `oscar-im model` subcommands.
 func printModelUsage() {
 	fmt.Println("Usage: oscar-im model <subcommand> [model-name] [options]")
 	fmt.Println()
@@ -1066,6 +1105,8 @@ func printModelUsage() {
 	fmt.Println("  list     List connected models and unconnected OSCAR/KServe models (alias: ls)")
 }
 
+// buildCLISettings starts from config.FromEnv and applies explicit CLI overrides,
+// loading credentials from the selected cluster profile when oscarClusterID differs from current_cluster.
 func buildCLISettings(
 	fileCfg *config.FileConfig,
 	oscarEndpoint string,
@@ -1109,6 +1150,7 @@ func buildCLISettings(
 	return settings
 }
 
+// loadModelDefaults returns default namespace, model, OSCAR endpoint, and cluster ID from file config.
 func loadModelDefaults() (namespace, model, endpoint, cluster string) {
 	namespace = "oscar-svc"
 	model = "qwen2-5-05b-instruct"
@@ -1131,6 +1173,8 @@ func loadModelDefaults() (namespace, model, endpoint, cluster string) {
 	return namespace, model, endpoint, cluster
 }
 
+// reorderFlagArgs separates flags (and their values) from positional arguments so Go's
+// flag package accepts options placed after the positional model name.
 func reorderFlagArgs(args []string) ([]string, []string) {
 	var flags, positional []string
 	for i := 0; i < len(args); i++ {
@@ -1150,6 +1194,8 @@ func reorderFlagArgs(args []string) ([]string, []string) {
 	return flags, positional
 }
 
+// handleModelConnect connects an existing OSCAR/KServe model to Envoy Gateway via InferencePool routes
+// and removes any legacy gateway-wide EnvoyExtensionPolicy.
 func handleModelConnect(args []string) {
 	defaultNS, defaultModel, defaultEndpoint, defaultCluster := loadModelDefaults()
 	fs := flag.NewFlagSet("model add", flag.ExitOnError)
@@ -1236,6 +1282,7 @@ func handleModelConnect(args []string) {
 	fmt.Println()
 }
 
+// handleModelDisconnect removes a model's Envoy Gateway route and backend resources.
 func handleModelDisconnect(args []string) {
 	defaultNS, defaultModel, _, _ := loadModelDefaults()
 	fs := flag.NewFlagSet("model remove", flag.ExitOnError)
@@ -1263,6 +1310,7 @@ func handleModelDisconnect(args []string) {
 	logInfo(fmt.Sprintf("Disconnected route and backends for model '%s'.", opts.ModelName))
 }
 
+// handleModelList inspects and prints connected models alongside unconnected OSCAR/KServe models.
 func handleModelList(args []string) {
 	defaultNS, defaultModel, defaultEndpoint, defaultCluster := loadModelDefaults()
 	fileCfg, _ := config.LoadOrCreateFileConfig("")

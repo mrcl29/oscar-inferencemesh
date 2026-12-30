@@ -24,16 +24,24 @@ import (
 )
 
 const (
-	oscarAuthSecretName      = "oscar-inferencemesh-epp-oscar-auth"
-	federationSecretName     = "oscar-inferencemesh-epp-federation"
-	federationMountPath      = "/etc/oscar-im/federation"
+	// oscarAuthSecretName stores OSCAR control-plane credentials mounted into the EPP pod.
+	oscarAuthSecretName = "oscar-inferencemesh-epp-oscar-auth"
+	// federationSecretName stores remote cluster CA/token files and federated-clusters.yaml.
+	federationSecretName = "oscar-inferencemesh-epp-federation"
+	// federationMountPath is the in-container directory where federationSecretName is mounted.
+	federationMountPath = "/etc/oscar-im/federation"
+	// federationConfigFilename is the YAML config filename inside federationSecretName.
 	federationConfigFilename = "federated-clusters.yaml"
-	eppLeaderLeaseName       = "oscar-inferencemesh-epp-leader"
-	eppPDBName               = "oscar-inferencemesh-epp"
+	// eppLeaderLeaseName is the coordination.k8s.io/v1 Lease name used for EPP leader election.
+	eppLeaderLeaseName = "oscar-inferencemesh-epp-leader"
+	// eppPDBName is the PodDisruptionBudget name created when EPP runs with 2+ replicas.
+	eppPDBName = "oscar-inferencemesh-epp"
 )
 
 var (
-	safeSecretKeySanitizer      = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
+	// safeSecretKeySanitizer replaces characters invalid in Kubernetes Secret keys with "-".
+	safeSecretKeySanitizer = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
+	// serviceConvergePollInterval controls the delay between Envoy Service convergence polls.
 	serviceConvergePollInterval = time.Second
 )
 
@@ -156,13 +164,19 @@ func NewDefaultKubeDeployer() *DefaultKubeDeployer {
 	}
 }
 
+// requiredAIGatewayCRDs lists the Envoy AI Gateway CRDs that must be Established before
+// deploying the controller or attaching AIGatewayRoute resources.
 var requiredAIGatewayCRDs = []string{
 	"aigatewayroutes.aigateway.envoyproxy.io",
 	"aiservicebackends.aigateway.envoyproxy.io",
 }
 
+// envoyGatewayInferencePoolRBACName names the ClusterRole/ClusterRoleBinding granting
+// Envoy Gateway read access to Gateway API Inference Extension InferencePool resources.
 const envoyGatewayInferencePoolRBACName = "envoy-gateway-inferencepool-reader"
 
+// envoyGatewayInferencePoolRBAC defines the ClusterRole and ClusterRoleBinding manifest
+// applied ahead of the Envoy Gateway Helm release to avoid cache-sync 403 errors.
 const envoyGatewayInferencePoolRBAC = `apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -192,6 +206,8 @@ subjects:
     namespace: envoy-gateway-system
 `
 
+// envoyGatewayHelmValues configures Envoy Gateway with Backend API, EnvoyPatchPolicy,
+// and InferencePool extensionManager hooks pointing to ai-gateway-controller.
 const envoyGatewayHelmValues = `config:
   envoyGateway:
     gateway:
@@ -242,6 +258,7 @@ func helmSupportsForceConflicts(versionOutput string) bool {
 	return err == nil && major >= 4
 }
 
+// helmExtraUpgradeArgs returns --force-conflicts when running under Helm v4 or newer.
 func (d *DefaultKubeDeployer) helmExtraUpgradeArgs(ctx context.Context) []string {
 	out, err := d.CommandRunner(ctx, nil, "helm", "version", "--short")
 	if err == nil && helmSupportsForceConflicts(string(out)) {
@@ -371,6 +388,8 @@ func (d *DefaultKubeDeployer) DeployGatewayDataPlane(ctx context.Context, opts G
 	return d.waitForEnvoyServiceConverged(ctx, gwName, gwNS, gwPort, svcType, gwNodePort)
 }
 
+// waitForEnvoyServiceConverged polls the Envoy proxy Service until its type (and explicit
+// NodePort, when requested) matches the desired GatewayDataPlaneOptions.
 func (d *DefaultKubeDeployer) waitForEnvoyServiceConverged(ctx context.Context, gwName, gwNS string, gwPort int, svcType string, gwNodePort int) error {
 	label := fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", gwName)
 	var lastObserved string
@@ -431,6 +450,8 @@ func (d *DefaultKubeDeployer) waitForEnvoyServiceConverged(ctx context.Context, 
 	return fmt.Errorf("timed out waiting for Envoy proxy Service for gateway '%s/%s' to converge (expected %s; last observed %s)", gwNS, gwName, expected, lastObserved)
 }
 
+// waitForEnvoyDataPlane waits for the Gateway-owned Envoy proxy Deployment to appear
+// in envoy-gateway-system and report condition=Available.
 func (d *DefaultKubeDeployer) waitForEnvoyDataPlane(ctx context.Context, gwName string) error {
 	label := fmt.Sprintf("gateway.envoyproxy.io/owning-gateway-name=%s", gwName)
 	var deployName string
@@ -534,6 +555,7 @@ func (d *DefaultKubeDeployer) DisconnectModelRoute(ctx context.Context, opts Mod
 	return nil
 }
 
+// normalizeGatewayDataPlaneOpts applies defaults for Gateway name, namespace, port, and Service type.
 func normalizeGatewayDataPlaneOpts(opts GatewayDataPlaneOptions) (name, ns string, port int, svcType string, nodePort int) {
 	name = opts.GatewayName
 	if name == "" {
@@ -571,6 +593,8 @@ func ValidateGatewayDataPlaneOptions(opts GatewayDataPlaneOptions) error {
 	return nil
 }
 
+// renderGatewayServicePatch returns the optional StrategicMerge YAML fragment pinning
+// a specific NodePort on the Envoy proxy Service, or "" when not applicable.
 func renderGatewayServicePatch(svcType string, gwPort, gwNodePort int) string {
 	if svcType != "NodePort" || gwNodePort <= 0 {
 		return ""
@@ -588,6 +612,8 @@ func renderGatewayServicePatch(svcType string, gwPort, gwNodePort int) string {
                   protocol: TCP`, gwPort, gwPort, gwPort, gwNodePort)
 }
 
+// normalizeModelRouteOpts fills default namespace, gateway, backend host/port, and EPP
+// service fields on ModelRouteOptions.
 func normalizeModelRouteOpts(opts ModelRouteOptions) ModelRouteOptions {
 	if opts.Namespace == "" {
 		opts.Namespace = "oscar-svc"
@@ -746,34 +772,34 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 	}
 
 	vars := map[string]string{
-		"NAMESPACE":                      ns,
-		"MODEL_NAME":                     opts.ModelName,
-		"EPP_IMAGE":                      opts.EPPImage,
-		"EPP_HTTP_PORT":                  strconv.Itoa(httpPort),
-		"EPP_GRPC_PORT":                  strconv.Itoa(grpcPort),
-		"EPP_REPLICAS":                   strconv.Itoa(replicas),
-		"EPP_LEADER_ELECTION":            leaderElection,
-		"EPP_FEDERATED_CLUSTERS_FILE":    federatedClustersFile,
-		"EPP_AUTH_SECRET_SHA256":         authChecksum,
-		"EPP_FEDERATION_SECRET_SHA256":   federationChecksum,
-		"OSCAR_ENDPOINT":                 oscarEndpoint,
-		"OSCAR_CLUSTER_ID":               opts.OscarClusterID,
-		"OSCAR_VERIFY_SSL":               opts.OscarVerifySSL,
-		"EPP_ROUTING_MODE":               routingMode,
-		"EPP_WEIGHT_KV":                  weightKV,
-		"EPP_WEIGHT_WAITING":             weightWaiting,
-		"EPP_WEIGHT_RUNNING":             weightRunning,
-		"EPP_METRICS_TIMEOUT_SEC":        metricsTimeoutSec,
-		"EPP_METRICS_MAX_AGE_SEC":        metricsMaxAgeSec,
-		"EPP_AUTOSCALER_MODE":            autoscalerMode,
-		"EPP_KV_CACHE_THRESHOLD":         kvCacheThreshold,
+		"NAMESPACE":                        ns,
+		"MODEL_NAME":                       opts.ModelName,
+		"EPP_IMAGE":                        opts.EPPImage,
+		"EPP_HTTP_PORT":                    strconv.Itoa(httpPort),
+		"EPP_GRPC_PORT":                    strconv.Itoa(grpcPort),
+		"EPP_REPLICAS":                     strconv.Itoa(replicas),
+		"EPP_LEADER_ELECTION":              leaderElection,
+		"EPP_FEDERATED_CLUSTERS_FILE":      federatedClustersFile,
+		"EPP_AUTH_SECRET_SHA256":           authChecksum,
+		"EPP_FEDERATION_SECRET_SHA256":     federationChecksum,
+		"OSCAR_ENDPOINT":                   oscarEndpoint,
+		"OSCAR_CLUSTER_ID":                 opts.OscarClusterID,
+		"OSCAR_VERIFY_SSL":                 opts.OscarVerifySSL,
+		"EPP_ROUTING_MODE":                 routingMode,
+		"EPP_WEIGHT_KV":                    weightKV,
+		"EPP_WEIGHT_WAITING":               weightWaiting,
+		"EPP_WEIGHT_RUNNING":               weightRunning,
+		"EPP_METRICS_TIMEOUT_SEC":          metricsTimeoutSec,
+		"EPP_METRICS_MAX_AGE_SEC":          metricsMaxAgeSec,
+		"EPP_AUTOSCALER_MODE":              autoscalerMode,
+		"EPP_KV_CACHE_THRESHOLD":           kvCacheThreshold,
 		"EPP_KV_CACHE_DOWNSCALE_THRESHOLD": kvCacheDownThreshold,
-		"EPP_QUEUE_THRESHOLD":            queueThreshold,
-		"EPP_QUEUE_DOWNSCALE_THRESHOLD":  queueDownThreshold,
-		"EPP_SCALE_UP_COOLDOWN_SEC":      scaleUpCooldownSec,
-		"EPP_SCALE_DOWN_COOLDOWN_SEC":    scaleDownCooldownSec,
-		"EPP_RECONCILE_INTERVAL_SEC":     reconcileIntervalSec,
-		"EPP_WORKER_WAIT_TIMEOUT_SEC":    opts.WorkerWaitTimeout,
+		"EPP_QUEUE_THRESHOLD":              queueThreshold,
+		"EPP_QUEUE_DOWNSCALE_THRESHOLD":    queueDownThreshold,
+		"EPP_SCALE_UP_COOLDOWN_SEC":        scaleUpCooldownSec,
+		"EPP_SCALE_DOWN_COOLDOWN_SEC":      scaleDownCooldownSec,
+		"EPP_RECONCILE_INTERVAL_SEC":       reconcileIntervalSec,
+		"EPP_WORKER_WAIT_TIMEOUT_SEC":      opts.WorkerWaitTimeout,
 	}
 	rendered := manifests.RenderManifest(rawYAML, vars)
 
@@ -827,6 +853,8 @@ func (d *DefaultKubeDeployer) BuildAndLoadEPPImage(ctx context.Context, image, r
 	return kindCluster, nil
 }
 
+// detectCurrentKindCluster returns the Kind cluster name if the active kubectl context
+// starts with "kind-" and exists in `kind get clusters`, or "" otherwise.
 func (d *DefaultKubeDeployer) detectCurrentKindCluster(ctx context.Context) string {
 	ctxOut, err := d.CommandRunner(ctx, nil, "kubectl", "config", "current-context")
 	if err != nil {
@@ -922,10 +950,13 @@ func BuildFederationSecretData(clusters []config.FederatedClusterConfig) (map[st
 	return data, nil
 }
 
+// sanitizeSecretKeyPart normalizes a cluster ID into a Kubernetes Secret-key-safe token.
 func sanitizeSecretKeyPart(id string) string {
 	return strings.Trim(safeSecretKeySanitizer.ReplaceAllString(strings.TrimSpace(id), "-"), ".-")
 }
 
+// computeSecretDataSHA256 computes a deterministic SHA-256 hex digest over Secret keys
+// and values (using NUL delimiters), returning "none" for empty maps.
 func computeSecretDataSHA256(data map[string][]byte) string {
 	if len(data) == 0 {
 		return "none"
@@ -945,6 +976,7 @@ func computeSecretDataSHA256(data map[string][]byte) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// applyFederationSecret encodes data as base64 and applies the federation Opaque Secret via kubectl.
 func (d *DefaultKubeDeployer) applyFederationSecret(ctx context.Context, ns string, data map[string][]byte) error {
 	b64Data := make(map[string]string, len(data))
 	for k, v := range data {
@@ -974,6 +1006,8 @@ func (d *DefaultKubeDeployer) applyFederationSecret(ctx context.Context, ns stri
 	return nil
 }
 
+// reconcileEPPPDB creates/updates a minAvailable=1 PodDisruptionBudget when replicas >= 2
+// and removes it for single-replica deployments so drains are never blocked.
 func (d *DefaultKubeDeployer) reconcileEPPPDB(ctx context.Context, ns string, replicas int) error {
 	if replicas < 2 {
 		out, err := d.CommandRunner(ctx, nil, "kubectl", "delete", "poddisruptionbudget", eppPDBName,
@@ -1143,6 +1177,7 @@ func (d *DefaultKubeDeployer) RemoveGateway(ctx context.Context) error {
 	return nil
 }
 
+// applyOscarAuthSecret base64-encodes OSCAR credentials and applies oscarAuthSecretName via kubectl.
 func (d *DefaultKubeDeployer) applyOscarAuthSecret(ctx context.Context, ns, user, password, token string) error {
 	data := map[string]string{
 		"auth_user":     base64.StdEncoding.EncodeToString([]byte(user)),
@@ -1173,18 +1208,22 @@ func (d *DefaultKubeDeployer) applyOscarAuthSecret(ctx context.Context, ns, user
 	return nil
 }
 
+// isDeploymentAvailable reports whether deployment in ns currently satisfies condition=Available.
 func (d *DefaultKubeDeployer) isDeploymentAvailable(ctx context.Context, ns, deployment string) bool {
 	out, err := d.CommandRunner(ctx, nil, "kubectl", "-n", ns, "wait",
 		"--for=condition=Available", fmt.Sprintf("deployment/%s", deployment), "--timeout=2s")
 	return err == nil && !strings.Contains(strings.ToLower(string(out)), "error")
 }
 
+// isBackendAPIEnabled checks whether Envoy Gateway's ConfigMap enables extensionApis.enableBackend.
 func (d *DefaultKubeDeployer) isBackendAPIEnabled(ctx context.Context) bool {
 	out, err := d.CommandRunner(ctx, nil, "kubectl", "-n", "envoy-gateway-system", "get", "configmap",
 		"envoy-gateway-config", "-o", "jsonpath={.data.envoy-gateway\\.yaml}")
 	return err == nil && strings.Contains(string(out), "enableBackend: true")
 }
 
+// isInferencePoolExtensionEnabled checks whether Envoy Gateway's ConfigMap registers
+// InferencePool with ai-gateway-controller.
 func (d *DefaultKubeDeployer) isInferencePoolExtensionEnabled(ctx context.Context) bool {
 	out, err := d.CommandRunner(ctx, nil, "kubectl", "-n", "envoy-gateway-system", "get", "configmap",
 		"envoy-gateway-config", "-o", "jsonpath={.data.envoy-gateway\\.yaml}")
@@ -1192,6 +1231,7 @@ func (d *DefaultKubeDeployer) isInferencePoolExtensionEnabled(ctx context.Contex
 	return err == nil && strings.Contains(cfg, "InferencePool") && strings.Contains(cfg, "ai-gateway-controller")
 }
 
+// isInferencePoolRBACReady reports whether the envoy-gateway ServiceAccount can list InferencePools.
 func (d *DefaultKubeDeployer) isInferencePoolRBACReady(ctx context.Context) bool {
 	out, err := d.CommandRunner(ctx, nil, "kubectl", "auth", "can-i",
 		"list", "inferencepools.inference.networking.k8s.io",
@@ -1199,6 +1239,8 @@ func (d *DefaultKubeDeployer) isInferencePoolRBACReady(ctx context.Context) bool
 	return err == nil && strings.EqualFold(strings.TrimSpace(string(out)), "yes")
 }
 
+// applyEnvoyGatewayInferencePoolRBAC applies the ClusterRole and ClusterRoleBinding
+// allowing Envoy Gateway to watch InferencePool resources.
 func (d *DefaultKubeDeployer) applyEnvoyGatewayInferencePoolRBAC(ctx context.Context) error {
 	out, err := d.CommandRunner(ctx, []byte(envoyGatewayInferencePoolRBAC), "kubectl", "apply", "-f", "-")
 	if err != nil {
@@ -1207,10 +1249,13 @@ func (d *DefaultKubeDeployer) applyEnvoyGatewayInferencePoolRBAC(ctx context.Con
 	return nil
 }
 
+// areAIGatewayCRDsEstablished checks whether all required Envoy AI Gateway CRDs are Established.
 func (d *DefaultKubeDeployer) areAIGatewayCRDsEstablished(ctx context.Context) bool {
 	return d.waitForAIGatewayCRDsEstablished(ctx, "1s") == nil
 }
 
+// waitForAIGatewayCRDsEstablished waits up to timeout for all required AI Gateway CRDs
+// to reach condition=Established.
 func (d *DefaultKubeDeployer) waitForAIGatewayCRDsEstablished(ctx context.Context, timeout string) error {
 	args := []string{"wait", "--for=condition=Established"}
 	for _, crd := range requiredAIGatewayCRDs {
@@ -1224,6 +1269,8 @@ func (d *DefaultKubeDeployer) waitForAIGatewayCRDsEstablished(ctx context.Contex
 	return nil
 }
 
+// waitForTerminatingCRDs waits for any CRD with a deletionTimestamp to finish deleting
+// before Helm attempts server-side apply.
 func (d *DefaultKubeDeployer) waitForTerminatingCRDs(ctx context.Context, crds []string) {
 	for _, crd := range crds {
 		out, err := d.CommandRunner(ctx, nil, "kubectl", "get", "crd", crd, "-o", "jsonpath={.metadata.deletionTimestamp}")
@@ -1233,6 +1280,8 @@ func (d *DefaultKubeDeployer) waitForTerminatingCRDs(ctx context.Context, crds [
 	}
 }
 
+// isMissingAIGatewayCRDError reports whether kubectl output indicates missing
+// aigatewayroutes or aiservicebackends CRDs.
 func isMissingAIGatewayCRDError(out string) bool {
 	lower := strings.ToLower(out)
 	return strings.Contains(lower, "could not find the requested resource") &&

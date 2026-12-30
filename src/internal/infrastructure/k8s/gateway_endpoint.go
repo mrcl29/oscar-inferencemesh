@@ -116,6 +116,8 @@ func (d *DefaultKubeDeployer) ResolveGatewayEndpoint(ctx context.Context, opts G
 	return info, nil
 }
 
+// selectGatewayServicePort returns the Service port matching gatewayPort, falling back
+// to the first declared port or a zero value if ports is empty.
 func selectGatewayServicePort(ports []gatewayServicePort, gatewayPort int) gatewayServicePort {
 	if len(ports) == 0 {
 		return gatewayServicePort{}
@@ -128,6 +130,8 @@ func selectGatewayServicePort(ports []gatewayServicePort, gatewayPort int) gatew
 	return ports[0]
 }
 
+// firstLoadBalancerAddress returns the first non-empty IP or hostname from a Service's
+// LoadBalancer ingress status, or "" if none is assigned yet.
 func firstLoadBalancerAddress(svc gatewayServiceItem) string {
 	for _, ing := range svc.Status.LoadBalancer.Ingress {
 		if ip := strings.TrimSpace(ing.IP); ip != "" {
@@ -140,6 +144,8 @@ func firstLoadBalancerAddress(svc gatewayServiceItem) string {
 	return ""
 }
 
+// populateNodePortURL resolves a callable URL for a NodePort Service, preferring a Kind
+// Docker host port mapping and falling back to the Gateway status or cluster node address.
 func (d *DefaultKubeDeployer) populateNodePortURL(ctx context.Context, gwName, gwNS string, nodePort int, info *GatewayEndpointInfo) {
 	if kindCluster := d.detectCurrentKindCluster(ctx); kindCluster != "" {
 		if host, hostPort, ok := d.resolveKindHostPortMapping(ctx, kindCluster, nodePort); ok {
@@ -158,6 +164,8 @@ func (d *DefaultKubeDeployer) populateNodePortURL(ctx context.Context, gwName, g
 	}
 }
 
+// resolveKindHostPortMapping inspects Kind node containers via `docker port` to find the
+// host address and port forwarding to nodePort.
 func (d *DefaultKubeDeployer) resolveKindHostPortMapping(ctx context.Context, kindCluster string, nodePort int) (host, hostPort string, ok bool) {
 	var nodes []string
 	if out, err := d.CommandRunner(ctx, nil, "kind", "get", "nodes", "--name", kindCluster); err == nil {
@@ -184,6 +192,8 @@ func (d *DefaultKubeDeployer) resolveKindHostPortMapping(ctx context.Context, ki
 	return "", "", false
 }
 
+// parseDockerPortHostAddr parses `docker port` output, normalizing wildcard binds to
+// 127.0.0.1 and preferring IPv4 or hostname entries over IPv6.
 func parseDockerPortHostAddr(out string) (host, port string, ok bool) {
 	var ipv6Host, ipv6Port string
 	for _, line := range strings.Split(out, "\n") {
@@ -212,6 +222,7 @@ func parseDockerPortHostAddr(out string) (host, port string, ok bool) {
 	return "", "", false
 }
 
+// getGatewayStatusAddress returns the first non-empty address from Gateway.status.addresses.
 func (d *DefaultKubeDeployer) getGatewayStatusAddress(ctx context.Context, gwName, gwNS string) string {
 	out, err := d.CommandRunner(ctx, nil, "kubectl", "get", "gateway", gwName, "-n", gwNS, "-o", "json")
 	if err != nil {
@@ -235,6 +246,8 @@ func (d *DefaultKubeDeployer) getGatewayStatusAddress(ctx context.Context, gwNam
 	return ""
 }
 
+// getClusterNodeAddress selects the best reachable node address, preferring a Ready
+// node's ExternalIP, then Ready InternalIP, then any ExternalIP, InternalIP, or Hostname.
 func (d *DefaultKubeDeployer) getClusterNodeAddress(ctx context.Context) string {
 	out, err := d.CommandRunner(ctx, nil, "kubectl", "get", "nodes", "-o", "json")
 	if err != nil {

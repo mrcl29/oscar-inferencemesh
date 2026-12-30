@@ -13,6 +13,7 @@ import (
 	"github.com/grycap/oscar-inferencemesh/src/internal/domain"
 )
 
+// defaultMultiClusterConcurrency caps simultaneous per-cluster discovery requests.
 const defaultMultiClusterConcurrency = 8
 
 // ClusterAdapterEntry binds a cluster ID to an isolated single-cluster discovery adapter.
@@ -158,6 +159,8 @@ func (m *MultiClusterDiscoveryAdapter) DiscoverFederated(
 		return result.Endpoints[i].SocketAddress() < result.Endpoints[j].SocketAddress()
 	})
 
+	// Partial-failure tolerance: healthy clusters still contribute endpoints as long as
+	// at least one cluster succeeded. Only return an error when AllFailed() is true.
 	if err := ctx.Err(); err != nil {
 		return result, err
 	}
@@ -228,6 +231,8 @@ func (m *MultiClusterDiscoveryAdapter) ObserveLifecycle(
 				outcomes[idx] = lcOutcome{clusterID: e.ClusterID, snap: snap, err: err}
 				return
 			}
+			// Fallback for adapters that do not implement WorkerLifecycleObserverPort:
+			// derive a coarse ready/absent snapshot from ListEndpoints.
 			eps, err := e.Adapter.ListEndpoints(ctx, modelName)
 			if err != nil {
 				outcomes[idx] = lcOutcome{clusterID: e.ClusterID, err: err}

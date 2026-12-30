@@ -21,31 +21,36 @@ import (
 )
 
 const (
+	// serviceAccountTokenPath is the mounted in-cluster pod Bearer token file.
 	serviceAccountTokenPath = "/var/run/secrets/kubernetes.io/serviceaccount/token"
-	serviceAccountCAPath    = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
+	// serviceAccountCAPath is the mounted in-cluster Kubernetes API CA bundle.
+	serviceAccountCAPath = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 )
 
 // EndpointDiscoveryAdapter discovers ready vLLM worker pods in a Kubernetes cluster.
 type EndpointDiscoveryAdapter struct {
-	settings        config.Settings
-	clusterID       string
-	apiServerURL    string
-	kubeContext     string
-	kubeconfigPath  string
-	routableAddress string
-	routablePort    int
-	forceAPIServer  bool
-	readToken       func() ([]byte, error)
-	readCACert      func() ([]byte, error)
+	settings             config.Settings
+	clusterID            string
+	apiServerURL         string
+	kubeContext          string
+	kubeconfigPath       string
+	routableAddress      string
+	routablePort         int
+	forceAPIServer       bool
+	readToken            func() ([]byte, error)
+	readCACert           func() ([]byte, error)
 	inClusterFetch       func(ctx context.Context, url, token string) ([]byte, error)
 	kubectlFetch         func(ctx context.Context, namespace string) ([]byte, error)
 	kubectlResourceFetch func(ctx context.Context, resource, namespace string) ([]byte, error)
 }
 
+// k8sHTTPStatusError wraps a non-200 HTTP status returned by the Kubernetes API so
+// callers can distinguish missing CRDs (404) from RBAC or transport failures.
 type k8sHTTPStatusError struct {
 	StatusCode int
 }
 
+// Error formats the HTTP status code as an error message.
 func (e *k8sHTTPStatusError) Error() string {
 	return fmt.Sprintf("kubernetes API returned HTTP %d", e.StatusCode)
 }
@@ -141,10 +146,12 @@ func NewClusterEndpointDiscoveryAdapter(
 	return adapter
 }
 
+// k8sPodList models a Kubernetes v1 PodList JSON response.
 type k8sPodList struct {
 	Items []k8sPodItem `json:"items"`
 }
 
+// k8sPodItem models the pod metadata and status fields inspected during discovery and lifecycle checks.
 type k8sPodItem struct {
 	Metadata struct {
 		Name              string            `json:"name"`
@@ -159,6 +166,7 @@ type k8sPodItem struct {
 	} `json:"status"`
 }
 
+// k8sContainerStatus models per-container readiness and waiting/terminated state reasons.
 type k8sContainerStatus struct {
 	Name  string `json:"name"`
 	Ready bool   `json:"ready"`
@@ -173,6 +181,7 @@ type k8sContainerStatus struct {
 	} `json:"state"`
 }
 
+// k8sPodCondition models a single entry from Pod.status.conditions.
 type k8sPodCondition struct {
 	Type   string `json:"type"`
 	Status string `json:"status"`
@@ -229,6 +238,7 @@ func (a *EndpointDiscoveryAdapter) ListEndpoints(
 	return a.parsePodsJSON(data, targetModel)
 }
 
+// buildInClusterTLSConfig constructs a TLS 1.2+ config trusting the provided Kubernetes CA PEM.
 func buildInClusterTLSConfig(caPEM []byte) (*tls.Config, error) {
 	pool := x509.NewCertPool()
 	if !pool.AppendCertsFromPEM(caPEM) {
@@ -240,6 +250,8 @@ func buildInClusterTLSConfig(caPEM []byte) (*tls.Config, error) {
 	}, nil
 }
 
+// defaultInClusterFetch issues an authenticated GET request against the Kubernetes API
+// server using the configured CA certificate and Bearer token.
 func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 	ctx context.Context,
 	url, token string,
@@ -284,6 +296,7 @@ func (a *EndpointDiscoveryAdapter) defaultInClusterFetch(
 	return io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
 }
 
+// defaultKubectlFetch retrieves pods JSON in namespace via kubectl.
 func (a *EndpointDiscoveryAdapter) defaultKubectlFetch(
 	ctx context.Context,
 	namespace string,
@@ -291,6 +304,8 @@ func (a *EndpointDiscoveryAdapter) defaultKubectlFetch(
 	return a.defaultKubectlResourceFetch(ctx, "pods", namespace)
 }
 
+// defaultKubectlResourceFetch executes `kubectl get <resource> -n <namespace> -o json`
+// honoring any configured kubeconfig path and context.
 func (a *EndpointDiscoveryAdapter) defaultKubectlResourceFetch(
 	ctx context.Context,
 	resource string,
@@ -375,6 +390,8 @@ func (a *EndpointDiscoveryAdapter) ListConnectedModels(ctx context.Context) ([]s
 	return result, nil
 }
 
+// fetchNamespacedResource fetches a namespaced Kubernetes resource using the API server
+// when bound in-cluster or via kubectl otherwise.
 func (a *EndpointDiscoveryAdapter) fetchNamespacedResource(
 	ctx context.Context,
 	apiPath string,
@@ -407,6 +424,8 @@ func (a *EndpointDiscoveryAdapter) fetchNamespacedResource(
 	return a.kubectlResourceFetch(ctx, kubectlResource, a.settings.Namespace)
 }
 
+// isMissingCRDError reports whether err indicates an absent CRD (HTTP 404 or kubectl
+// "doesn't have a resource type" / "could not find the requested resource").
 func isMissingCRDError(err error) bool {
 	if err == nil {
 		return false
@@ -420,6 +439,8 @@ func isMissingCRDError(err error) bool {
 		strings.Contains(lower, "could not find the requested resource")
 }
 
+// parseAIGatewayRouteModelsJSON extracts non-terminating model names from an
+// AIGatewayRoute list JSON payload.
 func parseAIGatewayRouteModelsJSON(data []byte) ([]string, error) {
 	var routeList struct {
 		Items []struct {
@@ -460,6 +481,8 @@ func parseAIGatewayRouteModelsJSON(data []byte) ([]string, error) {
 				}
 			}
 		}
+		// Fall back to the oscar-inferencemesh.io/model label only when no x-ai-eg-model
+		// header match rules exist on the route.
 		if len(itemModels) == 0 {
 			if labelModel := strings.TrimSpace(item.Metadata.Labels["oscar-inferencemesh.io/model"]); labelModel != "" {
 				itemModels = append(itemModels, labelModel)
@@ -470,6 +493,8 @@ func parseAIGatewayRouteModelsJSON(data []byte) ([]string, error) {
 	return models, nil
 }
 
+// parseInferencePoolModelsJSON extracts model names from non-terminating InferencePool
+// objects managed by or targeting OSCAR InferenceMesh's shared EPP.
 func parseInferencePoolModelsJSON(data []byte) ([]string, error) {
 	var poolList struct {
 		Items []struct {
@@ -496,6 +521,8 @@ func parseInferencePoolModelsJSON(data []byte) ([]string, error) {
 		if item.Metadata.DeletionTimestamp != "" {
 			continue
 		}
+		// Ownership filter: only include pools labeled as part of oscar-inferencemesh or
+		// explicitly referencing the shared oscar-inferencemesh-epp Service.
 		managed := item.Metadata.Labels["app.kubernetes.io/part-of"] == "oscar-inferencemesh"
 		targetsSharedEPP := item.Spec.EndpointPickerRef != nil &&
 			strings.TrimSpace(item.Spec.EndpointPickerRef.Name) == "oscar-inferencemesh-epp"
@@ -513,6 +540,7 @@ func parseInferencePoolModelsJSON(data []byte) ([]string, error) {
 	return models, nil
 }
 
+// parsePodsJSON decodes a PodList JSON payload and returns ready WorkerEndpoints for modelName.
 func (a *EndpointDiscoveryAdapter) parsePodsJSON(
 	data []byte,
 	modelName string,
@@ -634,6 +662,8 @@ func (a *EndpointDiscoveryAdapter) ObserveLifecycle(
 	return parseLifecycleJSON(data, targetModel)
 }
 
+// parseLifecycleJSON decodes a PodList JSON payload and aggregates per-pod counts into
+// a single WorkerLifecycleSnapshot state.
 func parseLifecycleJSON(data []byte, modelName string) (domain.WorkerLifecycleSnapshot, error) {
 	var podList k8sPodList
 	if err := json.Unmarshal(data, &podList); err != nil {
@@ -667,6 +697,7 @@ func parseLifecycleJSON(data []byte, modelName string) (domain.WorkerLifecycleSn
 		}
 	}
 
+	// Lifecycle state priority cascade: ready > model_loading > provisioning > failed > absent.
 	switch {
 	case snap.ReadyCount > 0:
 		snap.State = domain.WorkerLifecycleReady
@@ -682,6 +713,8 @@ func parseLifecycleJSON(data []byte, modelName string) (domain.WorkerLifecycleSn
 	return snap, nil
 }
 
+// isPodFailed reports whether a pod is in Failed phase or has a container stuck in a
+// terminal/backoff error waiting reason or non-zero exit code.
 func isPodFailed(item k8sPodItem) bool {
 	if item.Status.Phase == "Failed" {
 		return true
@@ -700,6 +733,7 @@ func isPodFailed(item k8sPodItem) bool {
 	return false
 }
 
+// hasPodReadyCondition reports whether conditions includes Ready=True.
 func hasPodReadyCondition(conditions []k8sPodCondition) bool {
 	for _, cond := range conditions {
 		if cond.Type == "Ready" && cond.Status == "True" {

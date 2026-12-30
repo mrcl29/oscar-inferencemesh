@@ -6,6 +6,7 @@ import (
 	"time"
 )
 
+// defaultReconcileInterval is used when NewReconciliationController receives a non-positive interval.
 const defaultReconcileInterval = 10 * time.Second
 
 // LeaderElector coordinates active-passive leadership for background reconciliation.
@@ -15,6 +16,8 @@ type LeaderElector interface {
 	Run(ctx context.Context)
 }
 
+// leaderHolderReporter is an optional extension allowing diagnostics to report the
+// current lease holder's identity even when this instance is a standby replica.
 type leaderHolderReporter interface {
 	HolderIdentity() string
 }
@@ -60,6 +63,8 @@ func (c *ReconciliationController) SetLeaderElector(elector LeaderElector) {
 	c.elector = elector
 }
 
+// currentLeaderIdentity returns the known lease holder identity from elector,
+// falling back to elector.Identity when this instance holds leadership.
 func (c *ReconciliationController) currentLeaderIdentity(elector LeaderElector, isLeader bool) string {
 	if elector == nil {
 		return ""
@@ -110,6 +115,8 @@ func (c *ReconciliationController) Start(ctx context.Context) {
 	go func() {
 		defer close(done)
 		defer c.orchestrator.SetControllerRunning(false)
+		// Wait for the elector goroutine to exit before closing done so that Stop()
+		// does not return while lease release or shutdown cleanup is still in flight.
 		defer func() {
 			if electorDone != nil {
 				<-electorDone

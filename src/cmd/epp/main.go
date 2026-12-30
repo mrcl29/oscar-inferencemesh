@@ -1,5 +1,5 @@
 // Command epp is the main entrypoint and composition root for the OSCAR
-// InferenceMesh Endpoint Picker (EPP) and OSCAR Elastic Autoscaler skeleton.
+// InferenceMesh Endpoint Picker (EPP) and OSCAR Elastic Autoscaler.
 package main
 
 import (
@@ -20,6 +20,7 @@ import (
 	"github.com/grycap/oscar-inferencemesh/src/internal/infrastructure/oscar"
 )
 
+// buildSelector constructs the endpoint selection strategy configured by settings.
 func buildSelector(settings config.Settings) domain.EndpointSelectorPort {
 	mode := domain.RoutingMode(settings.RoutingMode)
 	if mode == domain.RoutingModePassThrough {
@@ -36,6 +37,7 @@ func buildSelector(settings config.Settings) domain.EndpointSelectorPort {
 	)
 }
 
+// buildAutoscalerPolicy constructs the autoscaling policy configured by settings.
 func buildAutoscalerPolicy(settings config.Settings) domain.AutoscalerPolicyPort {
 	if settings.AutoscalerMode == "no_op" {
 		return application.NewNoOpAutoscalerPolicy()
@@ -51,7 +53,12 @@ func buildAutoscalerPolicy(settings config.Settings) domain.AutoscalerPolicyPort
 	})
 }
 
+// buildServer wires all infrastructure adapters, application services, and the
+// ext_proc/HTTP server, returning a cleanup callback for the metrics collector.
 func buildServer(settings config.Settings) (*extproc.Server, *application.AutoscalerOrchestrator, func()) {
+	// Keep the local discovery adapter separately because connected-model discovery
+	// reads AIGatewayRoute/InferencePool resources from the local cluster even when
+	// endpoint discovery itself is federated across multiple clusters.
 	localGatewayDiscovery := k8s.NewEndpointDiscoveryAdapter(settings)
 	var discovery domain.EndpointDiscoveryPort = localGatewayDiscovery
 	if len(settings.FederatedClusters) > 0 {
@@ -76,13 +83,18 @@ func buildServer(settings config.Settings) (*extproc.Server, *application.Autosc
 		autoscalerPolicy,
 		oscarClient,
 	)
+	// Always source connected models from the local gateway rather than the federated adapter.
 	autoscaler.SetConnectedModelDiscovery(localGatewayDiscovery)
 	autoscaler.SetWorkloadScaler(k8s.NewKServeWorkloadScaler(settings))
 
 	return extproc.NewServer(settings, pickerService, autoscaler), autoscaler, metricsCollector.Close
 }
 
+// main parses flags, validates settings, optionally runs a one-shot self-check,
+// configures optional in-cluster leader election, and starts the EPP server.
 func main() {
+	// Runs a one-shot reconciliation, verification report, and simulated routing
+	// check using the configured routing mode and autoscaler policy (not only pass-through).
 	selfCheck := flag.Bool(
 		"self-check",
 		false,
@@ -125,11 +137,13 @@ func main() {
 
 		encoded, err := json.MarshalIndent(report, "", "  ")
 		if err != nil {
+			// Explicitly cancel and close resources because log.Fatalf skips deferred calls.
 			cancel()
 			cleanup()
 			log.Fatalf("failed to serialize verification report: %v", err)
 		}
 		fmt.Println(string(encoded))
+		// Explicitly cancel and close resources because os.Exit skips deferred calls.
 		cancel()
 		cleanup()
 		os.Exit(0)
@@ -153,6 +167,7 @@ func main() {
 	}
 
 	if err := server.ListenAndServe(); err != nil {
+		// Explicitly run cleanup because log.Fatalf terminates without running defers.
 		cleanup()
 		log.Fatalf("[EPP] Server exited with error: %v", err)
 	}

@@ -11,14 +11,15 @@ import (
 
 // ClusterConfig holds connection and authentication details for an OSCAR cluster.
 type ClusterConfig struct {
-	Endpoint        string `yaml:"endpoint" json:"endpoint"`
-	AuthUser        string `yaml:"auth_user,omitempty" json:"auth_user,omitempty"`
-	AuthPassword    string `yaml:"auth_password,omitempty" json:"auth_password,omitempty"`
-	AuthToken       string `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
-	SSLVerify       bool   `yaml:"ssl_verify" json:"ssl_verify"`
-	KubeAPIServer   string `yaml:"kube_api_server,omitempty" json:"kube_api_server,omitempty"`
-	KubeContext     string `yaml:"kube_context,omitempty" json:"kube_context,omitempty"`
-	KubeconfigPath  string `yaml:"kubeconfig_path,omitempty" json:"kubeconfig_path,omitempty"`
+	Endpoint       string `yaml:"endpoint" json:"endpoint"`
+	AuthUser       string `yaml:"auth_user,omitempty" json:"auth_user,omitempty"`
+	AuthPassword   string `yaml:"auth_password,omitempty" json:"auth_password,omitempty"`
+	AuthToken      string `yaml:"auth_token,omitempty" json:"auth_token,omitempty"`
+	SSLVerify      bool   `yaml:"ssl_verify" json:"ssl_verify"`
+	KubeAPIServer  string `yaml:"kube_api_server,omitempty" json:"kube_api_server,omitempty"`
+	KubeContext    string `yaml:"kube_context,omitempty" json:"kube_context,omitempty"`
+	KubeconfigPath string `yaml:"kubeconfig_path,omitempty" json:"kubeconfig_path,omitempty"`
+	// KubeToken is omitted from JSON output to avoid leaking bearer tokens.
 	KubeToken       string `yaml:"kube_token,omitempty" json:"-"`
 	KubeTokenFile   string `yaml:"kube_token_file,omitempty" json:"kube_token_file,omitempty"`
 	KubeCAFile      string `yaml:"kube_ca_file,omitempty" json:"kube_ca_file,omitempty"`
@@ -28,16 +29,17 @@ type ClusterConfig struct {
 }
 
 // DefaultsConfig defines default parameters for EPP runtime and CLI initialization.
+// Optional numeric fields use pointers so an explicit zero value is distinguishable from unset.
 type DefaultsConfig struct {
-	Namespace                 string  `yaml:"namespace" json:"namespace"`
-	Model                     string  `yaml:"model" json:"model"`
-	HTTPPort                  int     `yaml:"http_port" json:"http_port"`
-	GRPCPort                  int     `yaml:"grpc_port" json:"grpc_port"`
-	WorkerWaitTimeout         int     `yaml:"worker_wait_timeout_sec" json:"worker_wait_timeout_sec"`
-	RoutingMode               string   `yaml:"routing_mode,omitempty" json:"routing_mode,omitempty"`
-	CompositeWeightKV         *float64 `yaml:"weight_kv,omitempty" json:"weight_kv,omitempty"`
-	CompositeWeightWaiting    *float64 `yaml:"weight_waiting,omitempty" json:"weight_waiting,omitempty"`
-	CompositeWeightRunning    *float64 `yaml:"weight_running,omitempty" json:"weight_running,omitempty"`
+	Namespace                   string   `yaml:"namespace" json:"namespace"`
+	Model                       string   `yaml:"model" json:"model"`
+	HTTPPort                    int      `yaml:"http_port" json:"http_port"`
+	GRPCPort                    int      `yaml:"grpc_port" json:"grpc_port"`
+	WorkerWaitTimeout           int      `yaml:"worker_wait_timeout_sec" json:"worker_wait_timeout_sec"`
+	RoutingMode                 string   `yaml:"routing_mode,omitempty" json:"routing_mode,omitempty"`
+	CompositeWeightKV           *float64 `yaml:"weight_kv,omitempty" json:"weight_kv,omitempty"`
+	CompositeWeightWaiting      *float64 `yaml:"weight_waiting,omitempty" json:"weight_waiting,omitempty"`
+	CompositeWeightRunning      *float64 `yaml:"weight_running,omitempty" json:"weight_running,omitempty"`
 	MetricsScrapeTimeoutSec     float64  `yaml:"metrics_scrape_timeout_sec,omitempty" json:"metrics_scrape_timeout_sec,omitempty"`
 	MetricsMaxAgeSec            float64  `yaml:"metrics_max_age_sec,omitempty" json:"metrics_max_age_sec,omitempty"`
 	AutoscalerMode              string   `yaml:"autoscaler_mode,omitempty" json:"autoscaler_mode,omitempty"`
@@ -51,19 +53,24 @@ type DefaultsConfig struct {
 	FederatedClusters           []string `yaml:"federated_clusters,omitempty" json:"federated_clusters,omitempty"`
 }
 
+// intPtr returns a pointer to v for optional integer config fields.
 func intPtr(v int) *int {
 	return &v
 }
 
+// float64Ptr returns a pointer to v for optional floating-point config fields.
 func float64Ptr(v float64) *float64 {
 	return &v
 }
 
-// FileConfig models the complete persistent configuration file (~/.config/inferencemesh/config.yaml).
+// FileConfig models the complete persistent configuration file (~/.config/oscar-im/config.yaml).
 type FileConfig struct {
-	CurrentCluster string                   `yaml:"current_cluster" json:"current_cluster"`
-	Clusters       map[string]ClusterConfig `yaml:"clusters" json:"clusters"`
-	Defaults       DefaultsConfig           `yaml:"defaults" json:"defaults"`
+	// CurrentCluster names the active key in Clusters.
+	CurrentCluster string `yaml:"current_cluster" json:"current_cluster"`
+	// Clusters maps cluster identifiers to their connection and auth profiles.
+	Clusters map[string]ClusterConfig `yaml:"clusters" json:"clusters"`
+	// Defaults stores baseline runtime and CLI values shared across commands.
+	Defaults DefaultsConfig `yaml:"defaults" json:"defaults"`
 }
 
 // GetConfigFilePath returns the canonical XDG path to oscar-im configuration.
@@ -112,15 +119,15 @@ func DefaultFileConfig() *FileConfig {
 			},
 		},
 		Defaults: DefaultsConfig{
-			Namespace:                 "oscar-svc",
-			Model:                     "qwen2-5-05b-instruct",
-			HTTPPort:                  9091,
-			GRPCPort:                  9002,
-			WorkerWaitTimeout:         30,
-			RoutingMode:               "composite_score",
-			CompositeWeightKV:         float64Ptr(1.0),
-			CompositeWeightWaiting:    float64Ptr(0.5),
-			CompositeWeightRunning:    float64Ptr(0.1),
+			Namespace:                   "oscar-svc",
+			Model:                       "qwen2-5-05b-instruct",
+			HTTPPort:                    9091,
+			GRPCPort:                    9002,
+			WorkerWaitTimeout:           30,
+			RoutingMode:                 "composite_score",
+			CompositeWeightKV:           float64Ptr(1.0),
+			CompositeWeightWaiting:      float64Ptr(0.5),
+			CompositeWeightRunning:      float64Ptr(0.1),
 			MetricsScrapeTimeoutSec:     1.5,
 			MetricsMaxAgeSec:            10.0,
 			AutoscalerMode:              "active",
@@ -215,6 +222,7 @@ func SaveFileConfig(path string, cfg *FileConfig) error {
 	return nil
 }
 
+// oscarCLIFile mirrors the top-level YAML layout of ~/.oscar-cli/config.yaml.
 type oscarCLIFile struct {
 	Oscar   map[string]ClusterConfig `yaml:"oscar"`
 	Default string                   `yaml:"default"`

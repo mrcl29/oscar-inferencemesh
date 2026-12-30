@@ -29,6 +29,8 @@ func WaitForReadyEndpoints(ctx context.Context, timeout, interval time.Duration,
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
+	// Track whether at least one discovery call succeeded so a timeout after empty
+	// results reports ErrNoReadyWorkers, whereas persistent errors report ErrDiscoveryFailed.
 	var sawSuccess bool
 	var lastErr error
 
@@ -78,6 +80,7 @@ func WaitForReadyEndpoints(ctx context.Context, timeout, interval time.Duration,
 	}
 }
 
+// filterReadyEndpoints returns only endpoints whose Ready flag is true.
 func filterReadyEndpoints(endpoints []domain.WorkerEndpoint) []domain.WorkerEndpoint {
 	ready := make([]domain.WorkerEndpoint, 0, len(endpoints))
 	for _, endpoint := range endpoints {
@@ -133,6 +136,7 @@ func (s *PassThroughSelector) SelectEndpoint(
 	}
 }
 
+// defaultMaxMetricsAge is used when NewActiveSelectorWithWeights receives a non-positive maxAge.
 const defaultMaxMetricsAge = 10 * time.Second
 
 // CompositeWeights configures the linear scoring weights used in composite_score mode.
@@ -151,6 +155,7 @@ func DefaultCompositeWeights() CompositeWeights {
 	}
 }
 
+// sanitizeCompositeWeights replaces negative, non-finite, or all-zero weights with defaults.
 func sanitizeCompositeWeights(w CompositeWeights) CompositeWeights {
 	if math.IsNaN(w.KV) || math.IsInf(w.KV, 0) || w.KV < 0 ||
 		math.IsNaN(w.Waiting) || math.IsInf(w.Waiting, 0) || w.Waiting < 0 ||
@@ -198,12 +203,16 @@ func NewActiveSelectorWithWeights(mode domain.RoutingMode, maxMetricsAge time.Du
 	}
 }
 
+// scoredEndpoint pairs a ready worker endpoint with its fresh metrics snapshot and computed score.
 type scoredEndpoint struct {
 	endpoint domain.WorkerEndpoint
 	metrics  domain.EndpointMetrics
 	score    float64
 }
 
+// lookupEndpointMetrics retrieves metrics for ep using its canonical ClusterID/Namespace/Name key.
+// The bare-name fallback is restricted to unclustered endpoints with unkeyed metric entries to
+// prevent cross-cluster collisions when distinct clusters share identical pod names.
 func lookupEndpointMetrics(metrics map[string]domain.EndpointMetrics, ep domain.WorkerEndpoint) (domain.EndpointMetrics, bool) {
 	if m, ok := metrics[ep.Key()]; ok {
 		return m, true
@@ -250,6 +259,8 @@ func (s *ActiveSelector) SelectEndpoint(
 		}
 	}
 
+	// Exclude endpoints with missing, invalid, or stale metrics so fresh telemetry
+	// drives selection whenever at least one worker has up-to-date metrics.
 	scored := make([]scoredEndpoint, 0, len(ready))
 	for _, ep := range ready {
 		m, ok := lookupEndpointMetrics(metrics, ep)
@@ -274,6 +285,7 @@ func (s *ActiveSelector) SelectEndpoint(
 				bestScore = item.score
 			}
 		}
+		// Treat floating-point scores within 1e-9 as ties and round-robin across them.
 		const scoreEpsilon = 1e-9
 		tied := make([]scoredEndpoint, 0, len(scored))
 		for _, item := range scored {
@@ -345,11 +357,13 @@ func (s *ActiveSelector) SelectEndpoint(
 	}
 }
 
+// isMetricValidAndFresh reports whether m is reachable, within maxAge, and contains valid non-negative values.
 func isMetricValidAndFresh(m domain.EndpointMetrics, now time.Time, maxAge time.Duration) bool {
 	if !m.Reachable || m.ScrapedAt.IsZero() {
 		return false
 	}
 	age := now.Sub(m.ScrapedAt)
+	// Allow up to 5 seconds of negative age to tolerate minor clock skew across nodes/scrapers.
 	if age < -5*time.Second || age > maxAge {
 		return false
 	}
@@ -362,6 +376,7 @@ func isMetricValidAndFresh(m domain.EndpointMetrics, now time.Time, maxAge time.
 	return true
 }
 
+// scoreEndpoint computes a lower-is-better saturation score according to mode and weights.
 func scoreEndpoint(mode domain.RoutingMode, m domain.EndpointMetrics, w CompositeWeights) float64 {
 	switch mode {
 	case domain.RoutingModeLeastKVCache:
@@ -409,6 +424,7 @@ func (s *EndpointPickerService) SetActivityRecorder(fn func(string)) {
 	s.activityRecorder = fn
 }
 
+// recordActivity invokes the registered activity callback for modelName outside s.mu.
 func (s *EndpointPickerService) recordActivity(modelName string) {
 	s.mu.RLock()
 	fn := s.activityRecorder
@@ -418,6 +434,7 @@ func (s *EndpointPickerService) recordActivity(modelName string) {
 	}
 }
 
+// triggerColdStart invokes the registered cold-start callback for modelName outside s.mu.
 func (s *EndpointPickerService) triggerColdStart(ctx context.Context, modelName string) {
 	s.mu.RLock()
 	fn := s.coldStartTrigger
@@ -461,6 +478,8 @@ func (s *EndpointPickerService) ProcessRequest(
 	var endpoints []domain.WorkerEndpoint
 	if s.waitTimeout > 0 {
 		var err error
+		// Guard with triggeredColdStart so each waiting request fires at most one cold-start
+		// trigger even across multiple polling iterations before workers become ready.
 		var triggeredColdStart bool
 		endpoints, err = WaitForReadyEndpoints(ctx, s.waitTimeout, 250*time.Millisecond, func(ctx context.Context) ([]domain.WorkerEndpoint, error) {
 			discovered, listErr := s.discovery.ListEndpoints(ctx, reqCtx.Model)

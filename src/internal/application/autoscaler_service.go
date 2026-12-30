@@ -75,6 +75,8 @@ type ActiveAutoscalerConfig struct {
 	MetricsMaxAge               time.Duration
 }
 
+// serviceCooldownState tracks per-service timestamps used to enforce scale-up cooldown
+// and scale-down cooldown/idle-grace periods.
 type serviceCooldownState struct {
 	lastScaleUpAt   time.Time
 	lastScaleDownAt time.Time
@@ -266,6 +268,9 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 			return base
 		}
 		if avgKV <= p.cfg.KVCacheDownscaleThreshold && totalWaiting <= p.cfg.WaitingQueueDownscaleThresh && totalRunning == 0 {
+			// Enforce ScaleDownCooldown against three distinct timers so a pool only scales down
+			// after staying idle for a full cooldown window following the last scale-down,
+			// scale-up, or readiness/traffic activity event.
 			if !lastDown.IsZero() && p.cfg.ScaleDownCooldown > 0 && now.Sub(lastDown) < p.cfg.ScaleDownCooldown {
 				base.Reason = fmt.Sprintf("scale_down suppressed by cooldown (%s remaining)", (p.cfg.ScaleDownCooldown - now.Sub(lastDown)).Round(time.Second))
 				return base
@@ -289,18 +294,22 @@ func (p *ActiveAutoscalerPolicy) Evaluate(
 	return base
 }
 
+// appliedDecisionRecorder is an optional policy hook notified when a single-service mutation succeeds.
 type appliedDecisionRecorder interface {
 	RecordApplied(action domain.ScalingAction, at time.Time)
 }
 
+// perServiceDecisionRecorder is an optional policy hook notified per service when a mutation succeeds.
 type perServiceDecisionRecorder interface {
 	RecordServiceApplied(serviceName string, action domain.ScalingAction, at time.Time)
 }
 
+// serviceActivityRecorder is an optional policy hook notified on worker readiness or request activity.
 type serviceActivityRecorder interface {
 	RecordServiceActivity(serviceName string, at time.Time)
 }
 
+// servicePruner is an optional policy hook that drops state for disconnected services.
 type servicePruner interface {
 	PruneServices(active map[string]bool)
 }
@@ -319,6 +328,7 @@ type ModelAutoscalerState struct {
 	ClusterDiscovery       []domain.ClusterDiscoveryStatus `json:"cluster_discovery,omitempty"`
 }
 
+// managedModelState holds isolated per-model reconciliation, lifecycle, and cold-start state.
 type managedModelState struct {
 	coldStart           *ColdStartCoordinator
 	evaluations         int
@@ -417,6 +427,8 @@ func (o *AutoscalerOrchestrator) SetWorkloadScaler(scaler domain.WorkloadScalerP
 	o.workloadScaler = scaler
 }
 
+// applyScalingMutation executes decision via the configured workloadScaler when present
+// (enforcing live OSCAR bounds strictly), or falls back to oscarClient.ApplyScalingDecision.
 func (o *AutoscalerOrchestrator) applyScalingMutation(
 	ctx context.Context,
 	decision domain.ScalingDecision,
@@ -469,6 +481,8 @@ func (o *AutoscalerOrchestrator) SetColdStartCoordinator(c *ColdStartCoordinator
 	}
 }
 
+// getOrCreateModelStateLocked returns the state record for serviceName, initializing an
+// isolated ColdStartCoordinator if missing. Caller must hold o.mu.
 func (o *AutoscalerOrchestrator) getOrCreateModelStateLocked(serviceName string) *managedModelState {
 	if o.models == nil {
 		o.models = make(map[string]*managedModelState)
@@ -489,6 +503,8 @@ func (o *AutoscalerOrchestrator) getOrCreateModelStateLocked(serviceName string)
 	return st
 }
 
+// pruneDisconnectedModels updates the connected-models snapshot and removes state for
+// models no longer attached to the Gateway, except those with an in-flight cold start.
 func (o *AutoscalerOrchestrator) pruneDisconnectedModels(connected []string) {
 	active := make(map[string]bool, len(connected))
 	for _, m := range connected {
@@ -504,6 +520,8 @@ func (o *AutoscalerOrchestrator) pruneDisconnectedModels(connected []string) {
 		if active[name] {
 			continue
 		}
+		// Retain models with an in-flight cold-start call so completion callbacks still
+		// update the existing state entry rather than racing with a pruned map slot.
 		if st != nil && st.coldStart != nil && st.coldStart.isInFlight() {
 			continue
 		}
@@ -516,6 +534,7 @@ func (o *AutoscalerOrchestrator) pruneDisconnectedModels(connected []string) {
 	}
 }
 
+// recordModelOutcome stores the latest evaluation result and error for serviceName.
 func (o *AutoscalerOrchestrator) recordModelOutcome(serviceName string, decision domain.ScalingDecision, errMsg string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -529,6 +548,7 @@ func (o *AutoscalerOrchestrator) recordModelOutcome(serviceName string, decision
 	}
 }
 
+// recordApplied notifies the policy of a successfully applied scaling mutation.
 func (o *AutoscalerOrchestrator) recordApplied(serviceName string, action domain.ScalingAction, at time.Time) {
 	if rec, ok := o.policy.(perServiceDecisionRecorder); ok {
 		rec.RecordServiceApplied(serviceName, action, at)
@@ -539,6 +559,7 @@ func (o *AutoscalerOrchestrator) recordApplied(serviceName string, action domain
 	}
 }
 
+// recordActivity forwards readiness or traffic activity to the policy if supported.
 func (o *AutoscalerOrchestrator) recordActivity(serviceName string, at time.Time) {
 	if rec, ok := o.policy.(serviceActivityRecorder); ok {
 		rec.RecordServiceActivity(serviceName, at)
@@ -625,6 +646,8 @@ func (o *AutoscalerOrchestrator) ReconcileOnce(ctx context.Context) domain.Scali
 	return summaryDecision
 }
 
+// reconcileServiceOnce performs discovery, lifecycle observation, metrics collection,
+// OSCAR bounds lookup, policy evaluation, and scaling mutation for a single service.
 func (o *AutoscalerOrchestrator) reconcileServiceOnce(
 	ctx context.Context,
 	now time.Time,
@@ -692,6 +715,8 @@ func (o *AutoscalerOrchestrator) reconcileServiceOnce(
 			return decision, errMsg
 		}
 		if fedRes.HasPartialFailure() {
+			// Pause scaling during partial cluster outages so missing capacity from an
+			// unreachable cluster is never mistaken for low load or safe to mutate against.
 			summary := fedRes.FailedClusterSummary()
 			readyCount := len(filterReadyEndpoints(fedRes.Endpoints))
 			decision := domain.ScalingDecision{
@@ -745,6 +770,8 @@ func (o *AutoscalerOrchestrator) reconcileServiceOnce(
 
 	var bounds domain.ScaleBounds
 	svc, svcErr := o.oscarClient.GetService(ctx, serviceName)
+	// Bypass OSCAR bounds errors for NoOpAutoscalerPolicy so observe-only deployments
+	// still report telemetry and evaluate without pausing on missing or unreachable bounds.
 	if _, isNoOp := o.policy.(*NoOpAutoscalerPolicy); !isNoOp {
 		readyCount := len(filterReadyEndpoints(endpoints))
 		if svcErr != nil {
@@ -823,6 +850,7 @@ func (o *AutoscalerOrchestrator) reconcileServiceOnce(
 	return decision, ""
 }
 
+// recordDecision appends decision to the bounded history buffer and updates aggregate state.
 func (o *AutoscalerOrchestrator) recordDecision(decision domain.ScalingDecision, errMsg string) {
 	o.mu.Lock()
 	defer o.mu.Unlock()

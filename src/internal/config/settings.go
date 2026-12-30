@@ -20,38 +20,47 @@ const DefaultInClusterOscarEndpoint = "http://oscar.oscar.svc.cluster.local:8080
 // FederatedClusterConfig defines explicit per-cluster Kubernetes access and routable
 // endpoint addressing for cross-cluster discovery. Credentials are redacted from JSON.
 type FederatedClusterConfig struct {
-	ClusterID       string `json:"cluster_id" yaml:"cluster_id"`
-	Namespace       string `json:"namespace,omitempty" yaml:"namespace,omitempty"`
-	KubeAPIServer   string `json:"kube_api_server,omitempty" yaml:"kube_api_server,omitempty"`
-	KubeContext     string `json:"kube_context,omitempty" yaml:"kube_context,omitempty"`
-	KubeconfigPath  string `json:"kubeconfig_path,omitempty" yaml:"kubeconfig_path,omitempty"`
-	KubeToken       string `json:"-" yaml:"kube_token,omitempty"`
-	KubeTokenFile   string `json:"kube_token_file,omitempty" yaml:"kube_token_file,omitempty"`
-	KubeCAFile      string `json:"kube_ca_file,omitempty" yaml:"kube_ca_file,omitempty"`
+	// ClusterID is the unique identifier assigned to endpoints discovered from this cluster.
+	ClusterID string `json:"cluster_id" yaml:"cluster_id"`
+	// Namespace overrides the default Kubernetes namespace queried in this cluster.
+	Namespace      string `json:"namespace,omitempty" yaml:"namespace,omitempty"`
+	KubeAPIServer  string `json:"kube_api_server,omitempty" yaml:"kube_api_server,omitempty"`
+	KubeContext    string `json:"kube_context,omitempty" yaml:"kube_context,omitempty"`
+	KubeconfigPath string `json:"kubeconfig_path,omitempty" yaml:"kubeconfig_path,omitempty"`
+	// KubeToken is excluded from JSON serialization to prevent leaking bearer credentials.
+	KubeToken     string `json:"-" yaml:"kube_token,omitempty"`
+	KubeTokenFile string `json:"kube_token_file,omitempty" yaml:"kube_token_file,omitempty"`
+	KubeCAFile    string `json:"kube_ca_file,omitempty" yaml:"kube_ca_file,omitempty"`
+	// RoutableAddress overrides pod IPs for cross-cluster routing (or "pod_ip" on flat networks).
 	RoutableAddress string `json:"routable_address,omitempty" yaml:"routable_address,omitempty"`
-	RoutablePort    int    `json:"routable_port,omitempty" yaml:"routable_port,omitempty"`
-	Local           bool   `json:"local,omitempty" yaml:"local,omitempty"`
+	// RoutablePort overrides the worker port exposed by the remote cluster endpoint.
+	RoutablePort int `json:"routable_port,omitempty" yaml:"routable_port,omitempty"`
+	// Local marks the cluster hosting the EPP itself so in-cluster discovery is reused.
+	Local bool `json:"local,omitempty" yaml:"local,omitempty"`
 }
 
 // Settings holds immutable runtime configuration for the Endpoint Picker and OSCAR connector.
 type Settings struct {
-	HTTPHost                    string                   `json:"http_host"`
-	HTTPPort                    int                      `json:"http_port"`
-	GRPCExtProcPort             int                      `json:"grpc_ext_proc_port"`
-	ModelName                   string                   `json:"model_name"`
-	Namespace                   string                   `json:"namespace"`
-	DefaultBackendFQDN          string                   `json:"default_backend_fqdn"`
-	DefaultBackendPort          int                      `json:"default_backend_port"`
-	RoutingMode                 string                   `json:"routing_mode"`
-	CompositeWeightKV           float64                  `json:"composite_weight_kv"`
-	CompositeWeightWaiting      float64                  `json:"composite_weight_waiting"`
-	CompositeWeightRunning      float64                  `json:"composite_weight_running"`
-	MetricsScrapeTimeout        time.Duration            `json:"metrics_scrape_timeout"`
-	MetricsMaxAge               time.Duration            `json:"metrics_max_age"`
-	WorkerWaitTimeout           time.Duration            `json:"worker_wait_timeout"`
-	OscarEndpoint               string                   `json:"oscar_endpoint"`
-	OscarClusterID              string                   `json:"oscar_cluster_id"`
-	OscarVerifySSL              bool                     `json:"oscar_verify_ssl"`
+	HTTPHost               string        `json:"http_host"`
+	HTTPPort               int           `json:"http_port"`
+	GRPCExtProcPort        int           `json:"grpc_ext_proc_port"`
+	ModelName              string        `json:"model_name"`
+	Namespace              string        `json:"namespace"`
+	DefaultBackendFQDN     string        `json:"default_backend_fqdn"`
+	DefaultBackendPort     int           `json:"default_backend_port"`
+	RoutingMode            string        `json:"routing_mode"`
+	CompositeWeightKV      float64       `json:"composite_weight_kv"`
+	CompositeWeightWaiting float64       `json:"composite_weight_waiting"`
+	CompositeWeightRunning float64       `json:"composite_weight_running"`
+	MetricsScrapeTimeout   time.Duration `json:"metrics_scrape_timeout"`
+	// MetricsMaxAge defines the staleness threshold beyond which scraped telemetry is ignored.
+	MetricsMaxAge time.Duration `json:"metrics_max_age"`
+	// WorkerWaitTimeout bounds how long requests wait for a ready worker during cold starts.
+	WorkerWaitTimeout time.Duration `json:"worker_wait_timeout"`
+	OscarEndpoint     string        `json:"oscar_endpoint"`
+	OscarClusterID    string        `json:"oscar_cluster_id"`
+	OscarVerifySSL    bool          `json:"oscar_verify_ssl"`
+	// OscarAuthUser, OscarAuthPassword, and OscarAuthToken are redacted from JSON output.
 	OscarAuthUser               string                   `json:"-"`
 	OscarAuthPassword           string                   `json:"-"`
 	OscarAuthToken              string                   `json:"-"`
@@ -67,7 +76,8 @@ type Settings struct {
 	LeaderElectionLeaseName     string                   `json:"leader_election_lease_name,omitempty"`
 	PodName                     string                   `json:"pod_name,omitempty"`
 	FederatedClusters           []FederatedClusterConfig `json:"federated_clusters,omitempty"`
-	federatedConfigErr          error
+	// federatedConfigErr defers federated config parse errors until Validate is called.
+	federatedConfigErr error
 }
 
 // NormalizeInClusterOscarEndpoint maps host-local loopback or Kind ingress aliases
@@ -169,6 +179,8 @@ func (s Settings) Validate() error {
 	return nil
 }
 
+// validateFederatedClusters enforces unique cluster IDs, valid ports, explicit remote
+// Kubernetes auth/TLS settings, and routable endpoint addressing for non-local clusters.
 func validateFederatedClusters(clusters []FederatedClusterConfig) error {
 	if len(clusters) == 0 {
 		return nil
@@ -412,26 +424,26 @@ func FromEnv() Settings {
 	}
 
 	return Settings{
-		HTTPHost:                  envOrDefault("EPP_HTTP_HOST", "0.0.0.0"),
-		HTTPPort:                  envIntOrDefault("EPP_HTTP_PORT", httpPort),
-		GRPCExtProcPort:           envIntOrDefault("EPP_GRPC_PORT", grpcPort),
-		ModelName:                 model,
-		Namespace:                 namespace,
-		DefaultBackendFQDN:        defaultFQDN,
-		DefaultBackendPort:        envIntOrDefault("EPP_DEFAULT_BACKEND_PORT", 8000),
-		RoutingMode:               routingMode,
-		CompositeWeightKV:         envFloatOrDefault("EPP_WEIGHT_KV", weightKV),
-		CompositeWeightWaiting:    envFloatOrDefault("EPP_WEIGHT_WAITING", weightWaiting),
-		CompositeWeightRunning:    envFloatOrDefault("EPP_WEIGHT_RUNNING", weightRunning),
-		MetricsScrapeTimeout:      secondsToDuration(timeoutSec),
-		MetricsMaxAge:             secondsToDuration(metricsMaxAgeSec),
-		WorkerWaitTimeout:         time.Duration(envIntOrDefault("EPP_WORKER_WAIT_TIMEOUT_SEC", workerWaitTimeout)) * time.Second,
-		OscarEndpoint:             envOrDefault("OSCAR_ENDPOINT", oscarEndpoint),
-		OscarClusterID:            envOrDefault("OSCAR_CLUSTER_ID", oscarClusterID),
-		OscarVerifySSL:            envBoolOrDefault("OSCAR_VERIFY_SSL", oscarVerifySSL),
-		OscarAuthUser:             envOrDefault("OSCAR_AUTH_USER", oscarAuthUser),
-		OscarAuthPassword:         envOrDefault("OSCAR_AUTH_PASSWORD", oscarAuthPassword),
-		OscarAuthToken:            envOrDefault("OSCAR_AUTH_TOKEN", oscarAuthToken),
+		HTTPHost:                    envOrDefault("EPP_HTTP_HOST", "0.0.0.0"),
+		HTTPPort:                    envIntOrDefault("EPP_HTTP_PORT", httpPort),
+		GRPCExtProcPort:             envIntOrDefault("EPP_GRPC_PORT", grpcPort),
+		ModelName:                   model,
+		Namespace:                   namespace,
+		DefaultBackendFQDN:          defaultFQDN,
+		DefaultBackendPort:          envIntOrDefault("EPP_DEFAULT_BACKEND_PORT", 8000),
+		RoutingMode:                 routingMode,
+		CompositeWeightKV:           envFloatOrDefault("EPP_WEIGHT_KV", weightKV),
+		CompositeWeightWaiting:      envFloatOrDefault("EPP_WEIGHT_WAITING", weightWaiting),
+		CompositeWeightRunning:      envFloatOrDefault("EPP_WEIGHT_RUNNING", weightRunning),
+		MetricsScrapeTimeout:        secondsToDuration(timeoutSec),
+		MetricsMaxAge:               secondsToDuration(metricsMaxAgeSec),
+		WorkerWaitTimeout:           time.Duration(envIntOrDefault("EPP_WORKER_WAIT_TIMEOUT_SEC", workerWaitTimeout)) * time.Second,
+		OscarEndpoint:               envOrDefault("OSCAR_ENDPOINT", oscarEndpoint),
+		OscarClusterID:              envOrDefault("OSCAR_CLUSTER_ID", oscarClusterID),
+		OscarVerifySSL:              envBoolOrDefault("OSCAR_VERIFY_SSL", oscarVerifySSL),
+		OscarAuthUser:               envOrDefault("OSCAR_AUTH_USER", oscarAuthUser),
+		OscarAuthPassword:           envOrDefault("OSCAR_AUTH_PASSWORD", oscarAuthPassword),
+		OscarAuthToken:              envOrDefault("OSCAR_AUTH_TOKEN", oscarAuthToken),
 		AutoscalerMode:              envOrDefault("EPP_AUTOSCALER_MODE", autoscalerMode),
 		KVCacheUpscaleThreshold:     envFloatOrDefault("EPP_KV_CACHE_THRESHOLD", kvThreshold),
 		KVCacheDownscaleThreshold:   envFloatOrDefault("EPP_KV_CACHE_DOWNSCALE_THRESHOLD", kvDownThreshold),
@@ -448,6 +460,7 @@ func FromEnv() Settings {
 	}
 }
 
+// validateNonNegativeFinite verifies that a named floating-point setting is finite and >= 0.
 func validateNonNegativeFinite(name string, v float64) error {
 	if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
 		return fmt.Errorf("%s must be finite and non-negative, got %v", name, v)
@@ -455,6 +468,8 @@ func validateNonNegativeFinite(name string, v float64) error {
 	return nil
 }
 
+// secondsToDuration converts a positive finite number of seconds into a time.Duration,
+// returning -1 as a sentinel for invalid values so Validate can reject them cleanly.
 func secondsToDuration(sec float64) time.Duration {
 	if math.IsNaN(sec) || math.IsInf(sec, 0) || sec <= 0 {
 		return -1
@@ -462,6 +477,8 @@ func secondsToDuration(sec float64) time.Duration {
 	return time.Duration(sec * float64(time.Second))
 }
 
+// envBoolOrDefault reads key as a boolean ("true" or "1" evaluates to true),
+// returning fallback when unset or empty.
 func envBoolOrDefault(key string, fallback bool) bool {
 	val, ok := os.LookupEnv(key)
 	if !ok || val == "" {
@@ -470,6 +487,7 @@ func envBoolOrDefault(key string, fallback bool) bool {
 	return val == "true" || val == "1"
 }
 
+// envOrDefault returns the value of environment variable key, or fallback when unset or empty.
 func envOrDefault(key, fallback string) string {
 	if val, ok := os.LookupEnv(key); ok && val != "" {
 		return val
@@ -477,6 +495,8 @@ func envOrDefault(key, fallback string) string {
 	return fallback
 }
 
+// envIntOrDefault parses environment variable key as an integer,
+// returning fallback when unset, empty, or malformed.
 func envIntOrDefault(key string, fallback int) int {
 	val, ok := os.LookupEnv(key)
 	if !ok || val == "" {
@@ -489,6 +509,8 @@ func envIntOrDefault(key string, fallback int) int {
 	return parsed
 }
 
+// envFloatOrDefault parses environment variable key as a float64,
+// returning fallback when unset, empty, or malformed.
 func envFloatOrDefault(key string, fallback float64) float64 {
 	val, ok := os.LookupEnv(key)
 	if !ok || val == "" {

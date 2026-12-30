@@ -20,14 +20,24 @@ import (
 )
 
 const (
+	// defaultRequestTimeout bounds mutating/service-level OSCAR REST requests.
 	defaultRequestTimeout = 10 * time.Second
-	defaultInfoTimeout    = 5 * time.Second
-	maxResponseBodyBytes  = 2 * 1024 * 1024
-	maxErrorBodyBytes     = 512
-	adapterModeREST               = "oscar-rest"
-	adapterModeRESTErr            = "oscar-rest-error"
-	adapterModeMismatch           = "oscar-rest-cluster-mismatch"
-	annotationBaseMinScale        = "oscar-inferencemesh.io/base-min-scale"
+	// defaultInfoTimeout bounds read-only discovery/health OSCAR REST requests.
+	defaultInfoTimeout = 5 * time.Second
+	// maxResponseBodyBytes caps the response body read from OSCAR REST calls.
+	maxResponseBodyBytes = 2 * 1024 * 1024
+	// maxErrorBodyBytes truncates error response snippets included in returned errors.
+	maxErrorBodyBytes = 512
+	// adapterModeREST identifies a healthy OSCAR REST connection.
+	adapterModeREST = "oscar-rest"
+	// adapterModeRESTErr identifies an OSCAR REST connectivity or decode failure.
+	adapterModeRESTErr = "oscar-rest-error"
+	// adapterModeMismatch identifies a remote cluster_id mismatch against configuration.
+	adapterModeMismatch = "oscar-rest-cluster-mismatch"
+	// annotationBaseMinScale stores the user's original min_scale while the autoscaler overrides it.
+	annotationBaseMinScale = "oscar-inferencemesh.io/base-min-scale"
+	// annotationLastAppliedMinScale records the last min_scale written by the autoscaler so
+	// external user edits to min_scale are detected instead of clobbered.
 	annotationLastAppliedMinScale = "oscar-inferencemesh.io/last-applied-min-scale"
 )
 
@@ -38,6 +48,7 @@ type ControlPlaneAdapter struct {
 	httpClient *http.Client
 }
 
+// oscarSystemInfo models the JSON payload returned by GET /system/info.
 type oscarSystemInfo struct {
 	Version           string `json:"version"`
 	GitCommit         string `json:"git_commit"`
@@ -45,6 +56,7 @@ type oscarSystemInfo struct {
 	KubernetesVersion string `json:"kubernetes_version"`
 }
 
+// oscarServiceDTO models the summary fields decoded from OSCAR /system/services responses.
 type oscarServiceDTO struct {
 	Name      string `json:"name"`
 	ClusterID string `json:"cluster_id"`
@@ -79,6 +91,7 @@ func NewControlPlaneAdapterWithHTTPClient(settings config.Settings, client *http
 	}
 }
 
+// applyAuth attaches OSCAR credentials to req. Bearer token takes precedence over Basic auth.
 func (a *ControlPlaneAdapter) applyAuth(req *http.Request) {
 	if token := strings.TrimSpace(a.settings.OscarAuthToken); token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -89,6 +102,8 @@ func (a *ControlPlaneAdapter) applyAuth(req *http.Request) {
 	}
 }
 
+// doJSON executes an authenticated JSON HTTP request against the OSCAR API and returns
+// the HTTP status code and capped response bytes.
 func (a *ControlPlaneAdapter) doJSON(
 	ctx context.Context,
 	method string,
@@ -140,6 +155,7 @@ func (a *ControlPlaneAdapter) doJSON(
 	return resp.StatusCode, data, nil
 }
 
+// formatErrorSnippet trims and truncates an HTTP error response body for error messages.
 func formatErrorSnippet(body []byte) string {
 	trimmed := strings.TrimSpace(string(body))
 	if len(trimmed) > maxErrorBodyBytes {
@@ -238,6 +254,8 @@ func (a *ControlPlaneAdapter) GetClusterInfo(ctx context.Context) domain.OscarCl
 		rows = append(rows, strings.TrimSpace(fmt.Sprintf("%s %s %s %s", svc.Name, svc.Image, svc.CPU, svc.Memory)))
 	}
 
+	// Fail with cluster mismatch only when expectedCluster is configured, no listed
+	// service matches it, and at least one service reports a foreign cluster_id.
 	if expectedCluster != "" && !matchedConfigured && seenForeign != "" {
 		return domain.OscarClusterStatus{
 			Connected:   false,
@@ -387,6 +405,8 @@ func (a *ControlPlaneAdapter) ApplyScalingDecision(
 	return nil
 }
 
+// parsedScaleBounds holds the resolved scaling target map and effective min/max bounds
+// extracted from an OSCAR service JSON document.
 type parsedScaleBounds struct {
 	target          map[string]any
 	source          string
@@ -396,6 +416,7 @@ type parsedScaleBounds struct {
 	configured      bool
 }
 
+// hasScaleKey reports whether m explicitly defines min_scale or max_scale.
 func hasScaleKey(m map[string]any) bool {
 	if m == nil {
 		return false
@@ -409,6 +430,7 @@ func hasScaleKey(m map[string]any) bool {
 	return false
 }
 
+// hasPositiveScale reports whether m sets min_scale or max_scale to a value greater than zero.
 func hasPositiveScale(m map[string]any) bool {
 	if m == nil {
 		return false
@@ -416,6 +438,8 @@ func hasPositiveScale(m map[string]any) bool {
 	return toInt(m["min_scale"]) > 0 || toInt(m["max_scale"]) > 0
 }
 
+// findScaleTarget locates the sub-object owning min_scale/max_scale inside a raw OSCAR
+// service definition, returning the target map, dotted source path, and whether one was found.
 func findScaleTarget(raw map[string]any) (map[string]any, string, bool) {
 	if raw == nil {
 		return nil, "", false
@@ -464,6 +488,7 @@ func findScaleTarget(raw map[string]any) (map[string]any, string, bool) {
 	return nil, "", false
 }
 
+// parseNonNegIntAnnotation parses a non-negative integer string from annotations[key].
 func parseNonNegIntAnnotation(annotations map[string]any, key string) (int, bool) {
 	if annotations == nil {
 		return 0, false
@@ -489,6 +514,8 @@ func parseNonNegIntAnnotation(annotations map[string]any, key string) (int, bool
 	return parsed, true
 }
 
+// extractServiceScaleBounds resolves the effective min/max replica bounds for a raw
+// OSCAR service definition, honoring implicit defaults and autoscaler tracking annotations.
 func extractServiceScaleBounds(raw map[string]any) parsedScaleBounds {
 	target, source, ok := findScaleTarget(raw)
 	if !ok {
@@ -502,12 +529,15 @@ func extractServiceScaleBounds(raw map[string]any) parsedScaleBounds {
 	if curMin < 0 {
 		curMin = 0
 	}
+	// OSCAR treats kserve llm_inference services without explicit min_scale/max_scale as 1/1.
 	if source == "kserve" && !hasMin && !hasMax {
 		if t, _ := target["type"].(string); strings.EqualFold(strings.TrimSpace(t), "llm_inference") {
 			curMin = 1
 		}
 	}
 
+	// Recover the user's original floor from annotations only when min_scale still matches
+	// last-applied-min-scale, preserving manual out-of-band min_scale changes.
 	effectiveMin := curMin
 	if annotations, ok := raw["annotations"].(map[string]any); ok {
 		baseMin, hasBase := parseNonNegIntAnnotation(annotations, annotationBaseMinScale)
@@ -543,6 +573,8 @@ func extractServiceScaleBounds(raw map[string]any) parsedScaleBounds {
 	}
 }
 
+// updateMinScaleAndAnnotations mutates target["min_scale"] to desired and keeps the
+// base-min-scale / last-applied-min-scale annotations in sync. It returns true when raw changed.
 func updateMinScaleAndAnnotations(raw, target map[string]any, desired, baseMin int) bool {
 	curMin := toInt(target["min_scale"])
 	_, hasMinKey := target["min_scale"]
@@ -551,6 +583,7 @@ func updateMinScaleAndAnnotations(raw, target map[string]any, desired, baseMin i
 	annotations, hasAnnMap := raw["annotations"].(map[string]any)
 
 	if desired == baseMin {
+		// Returning to the user's base floor clears autoscaler tracking annotations.
 		if hasAnnMap && annotations != nil {
 			if _, exists := annotations[annotationBaseMinScale]; exists {
 				delete(annotations, annotationBaseMinScale)
@@ -562,6 +595,7 @@ func updateMinScaleAndAnnotations(raw, target map[string]any, desired, baseMin i
 			}
 		}
 	} else {
+		// Scaling away from baseMin records both the original floor and our applied value.
 		baseStr := strconv.Itoa(baseMin)
 		desiredStr := strconv.Itoa(desired)
 		if !hasAnnMap || annotations == nil {
@@ -583,6 +617,7 @@ func updateMinScaleAndAnnotations(raw, target map[string]any, desired, baseMin i
 	return changed
 }
 
+// toInt converts loosely typed JSON numbers or numeric strings to int, returning 0 on mismatch.
 func toInt(v any) int {
 	switch n := v.(type) {
 	case int:
@@ -607,6 +642,7 @@ func toInt(v any) int {
 	return 0
 }
 
+// defaultString returns fallback when val is empty or whitespace-only.
 func defaultString(val, fallback string) string {
 	if strings.TrimSpace(val) == "" {
 		return fallback

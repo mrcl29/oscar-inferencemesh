@@ -16,10 +16,15 @@ import (
 )
 
 const (
+	// defaultLeaseDuration is the TTL written to Lease.spec.leaseDurationSeconds when unset.
 	defaultLeaseDuration = 15 * time.Second
+	// defaultRenewInterval is how often the active leader renews its Lease.
 	defaultRenewInterval = 5 * time.Second
+	// defaultRetryInterval is how often standby replicas poll to acquire or observe the Lease.
 	defaultRetryInterval = 2 * time.Second
-	rfc3339MicroFormat   = "2006-01-02T15:04:05.000000Z"
+	// rfc3339MicroFormat formats timestamps with exact 6-digit microsecond precision,
+	// matching Kubernetes coordination.k8s.io/v1 metav1.MicroTime serialization.
+	rfc3339MicroFormat = "2006-01-02T15:04:05.000000Z"
 )
 
 // LeaseElectorConfig configures a zero-client-go Kubernetes coordination.k8s.io/v1 Lease elector.
@@ -36,19 +41,22 @@ type LeaseElectorConfig struct {
 	Now           func() time.Time
 }
 
+// k8sLease models a coordination.k8s.io/v1 Lease resource exchanged with the API server.
 type k8sLease struct {
-	APIVersion string          `json:"apiVersion"`
-	Kind       string          `json:"kind"`
-	Metadata   k8sLeaseMeta    `json:"metadata"`
-	Spec       k8sLeaseSpec    `json:"spec"`
+	APIVersion string       `json:"apiVersion"`
+	Kind       string       `json:"kind"`
+	Metadata   k8sLeaseMeta `json:"metadata"`
+	Spec       k8sLeaseSpec `json:"spec"`
 }
 
+// k8sLeaseMeta models Lease object metadata including resourceVersion for optimistic locking.
 type k8sLeaseMeta struct {
 	Name            string `json:"name"`
 	Namespace       string `json:"namespace"`
 	ResourceVersion string `json:"resourceVersion,omitempty"`
 }
 
+// k8sLeaseSpec models the holder and timing fields of a Kubernetes Lease.
 type k8sLeaseSpec struct {
 	HolderIdentity       string `json:"holderIdentity,omitempty"`
 	LeaseDurationSeconds int32  `json:"leaseDurationSeconds,omitempty"`
@@ -64,9 +72,9 @@ type K8sLeaseElector struct {
 	collectionURL string
 	isLeader      atomic.Bool
 
-	mu              sync.RWMutex
-	holderIdentity  string
-	lastRenewedAt   time.Time
+	mu             sync.RWMutex
+	holderIdentity string
+	lastRenewedAt  time.Time
 }
 
 // NewK8sLeaseElector validates cfg and builds a K8sLeaseElector.
@@ -134,6 +142,7 @@ func NewInClusterLeaseElector(namespace, leaseName, identity string) (*K8sLeaseE
 		return nil, false, err
 	}
 	apiServer := fmt.Sprintf("https://%s:%s", host, port)
+	// Bracket bare IPv6 literals so the resulting HTTPS URL is valid.
 	if strings.Contains(host, ":") && !strings.HasPrefix(host, "[") {
 		apiServer = fmt.Sprintf("https://[%s]:%s", host, port)
 	}
@@ -171,6 +180,8 @@ func (e *K8sLeaseElector) HolderIdentity() string {
 	return e.holderIdentity
 }
 
+// setLeadership updates the local leadership flag, observed holder, and renewal timestamp,
+// logging transitions only when leadership state actually changes.
 func (e *K8sLeaseElector) setLeadership(leader bool, holder string, renewedAt time.Time) {
 	prev := e.isLeader.Swap(leader)
 	e.mu.Lock()
@@ -207,6 +218,8 @@ func (e *K8sLeaseElector) Run(ctx context.Context) {
 			e.mu.RLock()
 			last := e.lastRenewedAt
 			e.mu.RUnlock()
+			// Local expiration safety net: step down if renewal errors persist past
+			// LeaseDuration so a partitioned former leader stops reconciling autonomously.
 			if e.IsLeader() && !last.IsZero() && e.cfg.Now().Sub(last) >= e.cfg.LeaseDuration {
 				e.setLeadership(false, "", time.Time{})
 			}
@@ -226,6 +239,9 @@ func (e *K8sLeaseElector) Run(ctx context.Context) {
 	}
 }
 
+// tryAcquireOrRenew performs one leader-election cycle: creating a missing Lease,
+// renewing a Lease held by this identity, observing an active foreign holder, or
+// attempting optimistic takeover of an empty or expired Lease.
 func (e *K8sLeaseElector) tryAcquireOrRenew(ctx context.Context) error {
 	now := e.cfg.Now().UTC()
 	nowStr := now.Format(rfc3339MicroFormat)
@@ -256,6 +272,7 @@ func (e *K8sLeaseElector) tryAcquireOrRenew(ctx context.Context) error {
 		}
 		code, err := e.writeLease(ctx, http.MethodPost, e.collectionURL, newLease)
 		if err != nil {
+			// 409 Conflict indicates another replica won the optimistic race; step down cleanly.
 			if code == http.StatusConflict {
 				e.setLeadership(false, "", time.Time{})
 				return nil
@@ -277,6 +294,7 @@ func (e *K8sLeaseElector) tryAcquireOrRenew(ctx context.Context) error {
 		}
 		code, err := e.writeLease(ctx, http.MethodPut, e.leaseURL, *lease)
 		if err != nil {
+			// 409 Conflict means resourceVersion moved externally; cede leadership and retry next tick.
 			if code == http.StatusConflict {
 				e.setLeadership(false, "", time.Time{})
 				return nil
@@ -303,6 +321,7 @@ func (e *K8sLeaseElector) tryAcquireOrRenew(ctx context.Context) error {
 
 	code, err := e.writeLease(ctx, http.MethodPut, e.leaseURL, *lease)
 	if err != nil {
+		// 409 Conflict means another replica claimed the expired Lease first.
 		if code == http.StatusConflict {
 			e.setLeadership(false, holder, time.Time{})
 			return nil
@@ -313,6 +332,8 @@ func (e *K8sLeaseElector) tryAcquireOrRenew(ctx context.Context) error {
 	return nil
 }
 
+// releaseBestEffort clears holderIdentity on the Lease during graceful shutdown if
+// this instance is still the active holder, ignoring transient API errors.
 func (e *K8sLeaseElector) releaseBestEffort(ctx context.Context) {
 	lease, status, err := e.getLease(ctx)
 	if err != nil || status != http.StatusOK || lease.Spec.HolderIdentity != e.cfg.Identity {
@@ -327,6 +348,8 @@ func (e *K8sLeaseElector) releaseBestEffort(ctx context.Context) {
 	e.setLeadership(false, "", time.Time{})
 }
 
+// getLease fetches the current Lease object from the Kubernetes API server, returning
+// (nil, 404, nil) when the Lease does not yet exist.
 func (e *K8sLeaseElector) getLease(ctx context.Context) (*k8sLease, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, e.leaseURL, nil)
 	if err != nil {
@@ -356,6 +379,7 @@ func (e *K8sLeaseElector) getLease(ctx context.Context) (*k8sLease, int, error) 
 	return &lease, http.StatusOK, nil
 }
 
+// writeLease creates (POST) or updates (PUT) the Lease JSON object and returns the HTTP status code.
 func (e *K8sLeaseElector) writeLease(ctx context.Context, method, url string, lease k8sLease) (int, error) {
 	encoded, err := json.Marshal(lease)
 	if err != nil {
@@ -380,12 +404,15 @@ func (e *K8sLeaseElector) writeLease(ctx context.Context, method, url string, le
 	return resp.StatusCode, nil
 }
 
+// setAuthHeader attaches the Bearer service-account token to req when configured.
 func (e *K8sLeaseElector) setAuthHeader(req *http.Request) {
 	if e.cfg.Token != "" {
 		req.Header.Set("Authorization", "Bearer "+e.cfg.Token)
 	}
 }
 
+// isLeaseExpired reports whether a Lease's renewal window has elapsed at now.
+// Missing or unparseable renewTime values are treated as expired so recovery can proceed.
 func isLeaseExpired(spec k8sLeaseSpec, now time.Time, defaultDuration time.Duration) bool {
 	if spec.RenewTime == "" {
 		return true
@@ -401,6 +428,7 @@ func isLeaseExpired(spec k8sLeaseSpec, now time.Time, defaultDuration time.Durat
 	return !renewed.Add(dur).After(now)
 }
 
+// parseLeaseTime parses Kubernetes Lease timestamps in RFC3339Nano or RFC3339 format.
 func parseLeaseTime(raw string) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339Nano, raw); err == nil {
 		return t, nil
