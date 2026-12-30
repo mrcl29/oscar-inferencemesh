@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -260,9 +261,30 @@ func TestDeployEPP_PropagatesExplicitRuntimeEnvVars(t *testing.T) {
 		t.Fatalf("expected 2 applied manifests (Secret + EPP), got %d", len(appliedManifests))
 	}
 	secretStr := appliedManifests[0]
-	if !strings.Contains(secretStr, "name: oscar-inferencemesh-epp-oscar-auth") ||
-		!strings.Contains(secretStr, "auth_password: secret-pass-value") {
-		t.Fatalf("unexpected OSCAR auth Secret YAML:\n%s", secretStr)
+	var parsedSecret struct {
+		Metadata struct {
+			Name string `yaml:"name"`
+		} `yaml:"metadata"`
+		Data       map[string]string `yaml:"data"`
+		StringData map[string]string `yaml:"stringData"`
+	}
+	if err := yaml.Unmarshal([]byte(secretStr), &parsedSecret); err != nil {
+		t.Fatalf("failed to parse OSCAR auth Secret YAML: %v\n%s", err, secretStr)
+	}
+	if parsedSecret.Metadata.Name != oscarAuthSecretName {
+		t.Fatalf("unexpected OSCAR auth Secret name %q", parsedSecret.Metadata.Name)
+	}
+	if len(parsedSecret.StringData) != 0 {
+		t.Fatalf("expected Secret to use base64 data instead of stringData:\n%s", secretStr)
+	}
+	if got := parsedSecret.Data["auth_user"]; got != base64.StdEncoding.EncodeToString([]byte("oscar")) {
+		t.Fatalf("unexpected data.auth_user: %q", got)
+	}
+	if got := parsedSecret.Data["auth_password"]; got != base64.StdEncoding.EncodeToString([]byte("secret-pass-value")) {
+		t.Fatalf("unexpected data.auth_password: %q", got)
+	}
+	if got, ok := parsedSecret.Data["auth_token"]; !ok || got != "" {
+		t.Fatalf("expected data.auth_token to be explicitly cleared, got ok=%v val=%q", ok, got)
 	}
 	for _, cmdLine := range cmdLines {
 		if strings.Contains(cmdLine, "secret-pass-value") {
@@ -1188,6 +1210,166 @@ func TestDeployEPP_SecretChecksumChangesOnCredentialRotation(t *testing.T) {
 	if sum1 != sum1Again {
 		t.Fatalf("expected deterministic auth-secret-sha256, got %s vs %s", sum1, sum1Again)
 	}
+}
+
+func TestDeployEPP_OscarAuthSecretRotationAndCleanup(t *testing.T) {
+	runDeploy := func(t *testing.T, opts EPPDeployOptions) (secretYAML, deployYAML string, cmds []string) {
+		t.Helper()
+		deployer := &DefaultKubeDeployer{
+			CommandRunner: func(ctx context.Context, stdin []byte, name string, args ...string) ([]byte, error) {
+				cmd := name + " " + strings.Join(args, " ")
+				cmds = append(cmds, cmd)
+				if strings.Contains(cmd, "apply -f -") {
+					manifest := string(stdin)
+					if strings.Contains(manifest, "kind: Secret") && strings.Contains(manifest, "name: "+oscarAuthSecretName) {
+						secretYAML = manifest
+					} else if strings.Contains(manifest, "kind: Deployment") {
+						deployYAML = manifest
+					}
+				}
+				return []byte("ok"), nil
+			},
+		}
+		if err := deployer.DeployEPP(context.Background(), opts); err != nil {
+			t.Fatalf("DeployEPP failed: %v", err)
+		}
+		return secretYAML, deployYAML, cmds
+	}
+
+	parseSecret := func(t *testing.T, raw string) (map[string]string, map[string]string) {
+		t.Helper()
+		var parsed struct {
+			Data       map[string]string `yaml:"data"`
+			StringData map[string]string `yaml:"stringData"`
+		}
+		if err := yaml.Unmarshal([]byte(raw), &parsed); err != nil {
+			t.Fatalf("failed to parse Secret YAML: %v\n%s", err, raw)
+		}
+		return parsed.Data, parsed.StringData
+	}
+
+	extractAuthChecksum := func(t *testing.T, deployYAML string) string {
+		t.Helper()
+		for _, line := range strings.Split(deployYAML, "\n") {
+			if strings.Contains(line, "oscar-inferencemesh.io/auth-secret-sha256:") {
+				return strings.TrimSpace(line)
+			}
+		}
+		t.Fatalf("missing auth-secret-sha256 annotation in:\n%s", deployYAML)
+		return ""
+	}
+
+	tests := []struct {
+		name     string
+		opts     EPPDeployOptions
+		wantData map[string]string
+		wantDel  bool
+	}{
+		{
+			name: "basic_auth_clears_auth_token_key",
+			opts: EPPDeployOptions{
+				Namespace:         "oscar-svc",
+				ModelName:         "m",
+				EPPImage:          "epp:v1",
+				OscarAuthUser:     "oscar",
+				OscarAuthPassword: "pass",
+				OscarAuthToken:    "",
+			},
+			wantData: map[string]string{
+				"auth_user":     base64.StdEncoding.EncodeToString([]byte("oscar")),
+				"auth_password": base64.StdEncoding.EncodeToString([]byte("pass")),
+				"auth_token":    "",
+			},
+		},
+		{
+			name: "bearer_auth_clears_basic_keys",
+			opts: EPPDeployOptions{
+				Namespace:      "oscar-svc",
+				ModelName:      "m",
+				EPPImage:       "epp:v1",
+				OscarAuthToken: "tok-123",
+			},
+			wantData: map[string]string{
+				"auth_user":     "",
+				"auth_password": "",
+				"auth_token":    base64.StdEncoding.EncodeToString([]byte("tok-123")),
+			},
+		},
+		{
+			name: "empty_auth_deletes_stale_secret",
+			opts: EPPDeployOptions{
+				Namespace: "oscar-svc",
+				ModelName: "m",
+				EPPImage:  "epp:v1",
+			},
+			wantDel: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			secretYAML, deployYAML, cmds := runDeploy(t, tt.opts)
+			if tt.wantDel {
+				if secretYAML != "" {
+					t.Fatalf("did not expect auth Secret to be applied when auth is empty:\n%s", secretYAML)
+				}
+				if !strings.Contains(strings.Join(cmds, "\n"), "delete secret "+oscarAuthSecretName+" -n oscar-svc --ignore-not-found=true") {
+					t.Fatalf("expected stale auth Secret deletion, got cmds: %v", cmds)
+				}
+				if !strings.Contains(deployYAML, `oscar-inferencemesh.io/auth-secret-sha256: "none"`) {
+					t.Fatalf("expected auth-secret-sha256 \"none\" when auth is empty:\n%s", deployYAML)
+				}
+				return
+			}
+			data, stringData := parseSecret(t, secretYAML)
+			if len(stringData) != 0 {
+				t.Fatalf("expected Secret to omit stringData so kubectl apply clears stale keys:\n%s", secretYAML)
+			}
+			if len(data) != len(tt.wantData) {
+				t.Fatalf("expected %d Secret data keys, got %v", len(tt.wantData), data)
+			}
+			for k, want := range tt.wantData {
+				got, ok := data[k]
+				if !ok {
+					t.Fatalf("missing key %q in Secret data: %v", k, data)
+				}
+				if got != want {
+					t.Fatalf("key %q: got %q, want %q", k, got, want)
+				}
+			}
+		})
+	}
+
+	t.Run("rotation_bearer_to_basic_changes_checksum_and_clears_token", func(t *testing.T) {
+		_, bearerDeploy, _ := runDeploy(t, EPPDeployOptions{
+			Namespace:         "oscar-svc",
+			ModelName:         "m",
+			EPPImage:          "epp:v1",
+			OscarAuthUser:     "oscar",
+			OscarAuthPassword: "pass",
+			OscarAuthToken:    "tok-old",
+		})
+		basicSecret, basicDeploy, _ := runDeploy(t, EPPDeployOptions{
+			Namespace:         "oscar-svc",
+			ModelName:         "m",
+			EPPImage:          "epp:v1",
+			OscarAuthUser:     "oscar",
+			OscarAuthPassword: "pass",
+			OscarAuthToken:    "",
+		})
+		bearerSum := extractAuthChecksum(t, bearerDeploy)
+		basicSum := extractAuthChecksum(t, basicDeploy)
+		if bearerSum == basicSum {
+			t.Fatalf("expected auth-secret-sha256 to change when rotating Bearer -> Basic, both were %s", basicSum)
+		}
+		data, stringData := parseSecret(t, basicSecret)
+		if len(stringData) != 0 {
+			t.Fatalf("expected basic Secret to use data instead of stringData:\n%s", basicSecret)
+		}
+		if got, ok := data["auth_token"]; !ok || got != "" {
+			t.Fatalf("expected rotation to Basic to clear auth_token, got ok=%v val=%q", ok, got)
+		}
+	})
 }
 
 func TestDeployEPP_FederationSecretBundlingAndStaleCleanup(t *testing.T) {

@@ -723,6 +723,9 @@ func (d *DefaultKubeDeployer) DeployEPP(ctx context.Context, opts EPPDeployOptio
 		if err := d.applyOscarAuthSecret(ctx, ns, opts.OscarAuthUser, opts.OscarAuthPassword, opts.OscarAuthToken); err != nil {
 			return err
 		}
+	} else {
+		_, _ = d.CommandRunner(ctx, nil, "kubectl", "delete", "secret", oscarAuthSecretName,
+			"-n", ns, "--ignore-not-found=true")
 	}
 
 	federationChecksum := "none"
@@ -1141,15 +1144,10 @@ func (d *DefaultKubeDeployer) RemoveGateway(ctx context.Context) error {
 }
 
 func (d *DefaultKubeDeployer) applyOscarAuthSecret(ctx context.Context, ns, user, password, token string) error {
-	stringData := make(map[string]string)
-	if user != "" {
-		stringData["auth_user"] = user
-	}
-	if password != "" {
-		stringData["auth_password"] = password
-	}
-	if token != "" {
-		stringData["auth_token"] = token
+	data := map[string]string{
+		"auth_user":     base64.StdEncoding.EncodeToString([]byte(user)),
+		"auth_password": base64.StdEncoding.EncodeToString([]byte(password)),
+		"auth_token":    base64.StdEncoding.EncodeToString([]byte(token)),
 	}
 	secretObj := map[string]any{
 		"apiVersion": "v1",
@@ -1163,7 +1161,7 @@ func (d *DefaultKubeDeployer) applyOscarAuthSecret(ctx context.Context, ns, user
 				"app.kubernetes.io/part-of": "oscar-inferencemesh",
 			},
 		},
-		"stringData": stringData,
+		"data": data,
 	}
 	secretYAML, err := yaml.Marshal(secretObj)
 	if err != nil {
