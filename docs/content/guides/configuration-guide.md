@@ -1,7 +1,8 @@
----
+el ---
 title: Configuration Guide
 description: 4-tier configuration precedence, XDG file resolution and permissions, full annotated config.yaml, oscar-im config commands, and the 10-screen Bubble Tea TUI.
 weight: 20
+
 ---
 
 `oscar-im` and the `epp` binary share a single configuration model backed by persistent YAML, environment variables, and CLI flags. This guide covers precedence, file security, every supported `config set` key, and the interactive terminal UI.
@@ -122,11 +123,12 @@ oscar-im config set <key> <value>    # Update one of the 10 supported default ke
 | `metrics_scrape_timeout_sec`      | float  | finite, `> 0`                                                               | `defaults.metrics_scrape_timeout_sec`      |
 | `metrics_max_age_sec`             | float  | finite, `> 0`                                                               | `defaults.metrics_max_age_sec`             |
 | `kv_cache_upscale_threshold`      | float  | finite, `(0, 1]`                                                            | `defaults.kv_cache_upscale_threshold`      |
-| `waiting_queue_upscale_threshold` | int    | `>= 0`                                                                      | `defaults.waiting_queue_upscale_threshold` |
+| `waiting_queue_upscale_threshold` | int    | `>= 0` (`0` disables queue-triggered upscale)                               | `defaults.waiting_queue_upscale_threshold` |
 
 {{< callout type="important" >}}
 
 - **`min_replicas` and `max_replicas` are explicitly rejected** with: `min_replicas cannot be configured in oscar-im: OSCAR is the source of truth for service min_scale/max_scale (query with 'oscar-im status')`.
+- **`config set` enforces cross-field invariants** before writing `config.yaml`: `http_port` and `grpc_port` must differ, `kv_cache_upscale_threshold` must exceed the effective downscale threshold, and `waiting_queue_upscale_threshold` must exceed the effective downscale threshold (or both `0` to disable queue-triggered upscale).
 - **Advanced keys** (`weight_kv`, `weight_waiting`, `weight_running`, `autoscaler_mode`, `kv_cache_downscale_threshold`, `waiting_queue_downscale_threshold`, `scale_up_cooldown_sec`, `scale_down_cooldown_sec`, `reconcile_interval_sec`, and `federated_clusters`) are **not** supported by `oscar-im config set`. Edit `config.yaml` directly or pass the corresponding `EPP_*` environment variables.
   {{< /callout >}}
 
@@ -136,23 +138,23 @@ Running `oscar-im config` in an interactive terminal launches a full-screen (`Wi
 
 ### All 10 Screens
 
-| #   | Screen (`screenState`)                              | Purpose                                                                                                                                                          | Keybindings                                                                                   |
-| :-- | :-------------------------------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
-| 1   | Main Menu (`stateMainMenu`)                         | 8 actions: Switch cluster, Add/edit cluster, Delete cluster, Edit defaults, Import from `~/.oscar-cli/config.yaml`, View YAML, Save, Exit.                       | `↑`/`k`, `↓`/`j` move; `enter` select; `s` save; `q`/`esc` exit (prompts if dirty)            |
-| 2   | Switch Active Cluster (`stateSwitchCluster`)        | Displays sorted clusters with `[✓]` on the active one plus `< Back to Main Menu`.                                                                                | `↑`/`k`, `↓`/`j` move; `enter` activate; `esc`/`q` back                                       |
-| 3   | Select Cluster to Edit (`stateClusterListForEdit`)  | Lists existing clusters, `[+ Add New Cluster]`, and `< Back to Main Menu`.                                                                                       | `↑`/`k`, `↓`/`j` move; `enter` choose; `esc`/`q` back                                         |
-| 4   | Cluster Form (`stateClusterForm`)                   | 4 text inputs (`Cluster Name / ID`, `Endpoint URL`, `Auth Username`, masked `Auth Password/Token`), `SSL Verification` toggle, `[ Save Cluster ]`, `[ Cancel ]`. | `tab`/`↓` next; `shift+tab`/`↑` prev; `space`/`enter` toggle SSL; `ctrl+s` save; `esc` cancel |
-| 5   | Select Cluster to Delete (`stateDeleteClusterList`) | Lists sorted clusters and `< Back to Main Menu`.                                                                                                                 | `↑`/`k`, `↓`/`j` move; `enter` choose; `esc`/`q` cancel                                       |
-| 6   | Confirm Delete (`stateConfirmDeleteCluster`)        | Confirmation prompt before removing the cluster (picks another remaining cluster if deleting the active one).                                                    | `y`/`enter` confirm; `n`/`esc`/`q` cancel                                                     |
-| 7   | Edit Runtime Defaults (`stateEditDefaults`)         | Lists `Model Name`, `Kubernetes Namespace`, `HTTP Verification Port`, `gRPC ext_proc Port`, and `< Back to Main Menu`.                                           | `↑`/`k`, `↓`/`j` move; `enter` edit; `esc`/`q` back                                           |
-| 8   | Edit Default Field (`stateEditDefaultField`)        | Single text input for the chosen default field (non-empty strings for model/namespace; `> 0` ints for ports).                                                    | `enter` apply; `esc` cancel                                                                   |
-| 9   | YAML Preview (`stateShowYAML`)                      | Read-only marshaled preview of the in-memory `FileConfig`.                                                                                                       | `enter`/`esc`/`q` return to main menu                                                         |
-| 10  | Confirm Exit (`stateConfirmExit`)                   | Shown only when `dirty == true`: `Save changes and exit`, `Discard changes and exit`, `Cancel (return to menu)`.                                                 | `↑`/`k`, `↓`/`j` move; `enter` choose; `esc` return                                           |
+| #   | Screen (`screenState`)                              | Purpose                                                                                                                                                                                      | Keybindings                                                                                   |
+| :-- | :-------------------------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | :-------------------------------------------------------------------------------------------- |
+| 1   | Main Menu (`stateMainMenu`)                         | 8 actions: Switch cluster, Add/edit cluster, Delete cluster, Edit defaults, Import from `~/.oscar-cli/config.yaml`, View YAML, Save, Exit.                                                   | `↑`/`k`, `↓`/`j` move; `enter` select; `s` save; `q`/`esc` exit (prompts if dirty)            |
+| 2   | Switch Active Cluster (`stateSwitchCluster`)        | Displays sorted clusters with `[✓]` on the active one plus `< Back to Main Menu`.                                                                                                            | `↑`/`k`, `↓`/`j` move; `enter` activate; `esc`/`q` back                                       |
+| 3   | Select Cluster to Edit (`stateClusterListForEdit`)  | Lists existing clusters, `[+ Add New Cluster]`, and `< Back to Main Menu`.                                                                                                                   | `↑`/`k`, `↓`/`j` move; `enter` choose; `esc`/`q` back                                         |
+| 4   | Cluster Form (`stateClusterForm`)                   | 4 text inputs (`Cluster Name / ID`, `Endpoint URL`, `Auth Username`, masked `Auth Password/Token`), `SSL Verification` toggle, `[ Save Cluster ]`, `[ Cancel ]`.                             | `tab`/`↓` next; `shift+tab`/`↑` prev; `space`/`enter` toggle SSL; `ctrl+s` save; `esc` cancel |
+| 5   | Select Cluster to Delete (`stateDeleteClusterList`) | Lists sorted clusters and `< Back to Main Menu`.                                                                                                                                             | `↑`/`k`, `↓`/`j` move; `enter` choose; `esc`/`q` cancel                                       |
+| 6   | Confirm Delete (`stateConfirmDeleteCluster`)        | Confirmation prompt before removing the cluster (picks another remaining cluster if deleting the active one).                                                                                | `y`/`enter` confirm; `n`/`esc`/`q` cancel                                                     |
+| 7   | Edit Runtime Defaults (`stateEditDefaults`)         | Lists `Model Name`, `Kubernetes Namespace`, `HTTP Verification Port`, `gRPC ext_proc Port`, and `< Back to Main Menu`.                                                                       | `↑`/`k`, `↓`/`j` move; `enter` edit; `esc`/`q` back                                           |
+| 8   | Edit Default Field (`stateEditDefaultField`)        | Single text input for the chosen default field (non-empty strings for model/namespace; `1..65535` non-colliding ints for ports; shows an error notice and stays on screen on invalid input). | `enter` apply; `esc` cancel                                                                   |
+| 9   | YAML Preview (`stateShowYAML`)                      | Read-only marshaled preview of the in-memory `FileConfig`.                                                                                                                                   | `enter`/`esc`/`q` return to main menu                                                         |
+| 10  | Confirm Exit (`stateConfirmExit`)                   | Shown only when `dirty == true`: `Save changes and exit`, `Discard changes and exit`, `Cancel (return to menu)`.                                                                             | `↑`/`k`, `↓`/`j` move; `enter` choose; `esc` return                                           |
 
 `Ctrl+C` exits immediately from any screen.
 
-{{< callout type="caution" >}}
-**Cluster Edit Caveat — Potential Silent Field Drop:** When you save a cluster in the interactive Bubble Tea Cluster Form (`saveClusterForm`), it constructs a **new** `ClusterConfig` struct containing only `Endpoint`, `AuthUser`, `AuthPassword`, and `SSLVerify`. Any pre-existing `auth_token` or federation fields (`kube_api_server`, `kube_context`, `kubeconfig_path`, `kube_token`, `kube_token_file`, `kube_ca_file`, `namespace`, `routable_address`, `routable_port`) on that cluster entry are **dropped**. Use a text editor on `config.yaml` directly when modifying clusters that use Bearer tokens or federation fields.
+{{< callout type="note" >}}
+**Cluster Edit Preservation & Rename Safety:** Saving a cluster in the interactive Bubble Tea Cluster Form preserves untouched `auth_token` and federation fields (`kube_api_server`, `kube_context`, `kubeconfig_path`, `kube_token`, `kube_token_file`, `kube_ca_file`, `namespace`, `routable_address`, `routable_port`). Renaming rejects collisions with existing clusters and updates matching entries in `defaults.federated_clusters`; deleting a cluster deterministically picks the alphabetically first remaining cluster (if active) and prunes it from `defaults.federated_clusters`.
 {{< /callout >}}
 
 ### Headless / Non-Interactive Fallback

@@ -1,7 +1,8 @@
----
+ódig---
 title: "CLI Reference: oscar-im"
 description: Exhaustive reference for every oscar-im command, alias, flag, default, config/env fallback, validation rule, ignored passthrough flag, and execution step.
 weight: 10
+
 ---
 
 `oscar-im` (CLI version `0.1.0`, `src/cmd/oscar-im/main.go`) is the operator CLI for deploying, connecting models to, inspecting, configuring, restarting, and removing OSCAR InferenceMesh.
@@ -29,25 +30,25 @@ Initializes Envoy AI Gateway, the Gateway data plane, and the EPP Kubernetes Dep
 
 ### Flags
 
-| Flag                     | Type   | Built-in Default                   | `config.yaml` Fallback             | Env Fallback           | Validation / Notes                                                                                                  |
-| :----------------------- | :----- | :--------------------------------- | :--------------------------------- | :--------------------- | :------------------------------------------------------------------------------------------------------------------ |
-| `--no-build`             | bool   | `false`                            | —                                  | —                      | Skip local Docker build; use existing `--epp-image`.                                                                |
-| `--epp-image`            | string | `"oscar-inferencemesh-epp:latest"` | —                                  | `EPP_IMAGE`            | Warns if unpinned/`:latest`/no-slash on non-Kind clusters.                                                          |
-| `--skip-gateway`         | bool   | `false`                            | —                                  | —                      | Skip Gateway controllers and data-plane deployment check.                                                           |
-| `--keep-gateway`         | bool   | `false`                            | —                                  | —                      | Alias for `--skip-gateway`.                                                                                         |
-| `--force`                | bool   | `false`                            | —                                  | —                      | Force Helm/manifest reinstall and EPP `rollout restart`.                                                            |
-| `--oscar-endpoint`       | string | `"https://localhost.direct"`       | active cluster `endpoint`          | `OSCAR_ENDPOINT`       | Loopback/`localhost.direct` aliases rewrite to `http://oscar.oscar.svc.cluster.local:8080` inside EPP pod.          |
-| `--oscar-cluster`        | string | `"local"`                          | `current_cluster`                  | `OSCAR_CLUSTER_ID`     | Selects cluster credentials from `config.yaml` if different from `current_cluster`.                                 |
-| `--model`                | string | `"qwen2-5-05b-instruct"`           | `defaults.model`                   | `EPP_MODEL_NAME`       | Target LLM model name (used in pre-flight check and next-step hint).                                                |
-| `--namespace`            | string | `"oscar-svc"`                      | `defaults.namespace`               | `EPP_NAMESPACE`        | Target Kubernetes namespace.                                                                                        |
-| `--gateway`              | string | `"envoy-ai-gateway"`               | —                                  | —                      | Envoy Gateway resource name.                                                                                        |
-| `--gateway-port`         | int    | `8080`                             | —                                  | —                      | Envoy Gateway HTTP listener port.                                                                                   |
-| `--gateway-service-type` | string | `"NodePort"`                       | —                                  | `GATEWAY_SERVICE_TYPE` | Must be `NodePort`, `LoadBalancer`, or `ClusterIP`.                                                                 |
-| `--gateway-node-port`    | int    | `0`                                | —                                  | `GATEWAY_NODE_PORT`    | `0` = Kubernetes auto-assign; fixed values must be `30000..32767` and only with `NodePort`.                         |
-| `--http-port`            | int    | `9091`                             | `defaults.http_port`               | `EPP_HTTP_PORT`        | `1..65535`; must differ from `--grpc-port`. Persisted to `config.yaml`.                                             |
-| `--grpc-port`            | int    | `9002`                             | `defaults.grpc_port`               | `EPP_GRPC_PORT`        | `1..65535`; must differ from `--http-port`. Persisted to `config.yaml`.                                             |
-| `--replicas`             | int    | `1`                                | —                                  | `EPP_REPLICAS`         | Must be `>= 1`. `>= 2` creates `PodDisruptionBudget` (`minAvailable: 1`) and enables active-passive Lease failover. |
-| `--worker-wait-timeout`  | int    | `30`                               | `defaults.worker_wait_timeout_sec` | —                      | Must be `> 0`. Persisted to `config.yaml`.                                                                          |
+| Flag                     | Type   | Built-in Default                   | `config.yaml` Fallback             | Env Fallback                  | Validation / Notes                                                                                                                       |
+| :----------------------- | :----- | :--------------------------------- | :--------------------------------- | :---------------------------- | :--------------------------------------------------------------------------------------------------------------------------------------- |
+| `--no-build`             | bool   | `false`                            | —                                  | —                             | Skip local Docker build; use existing `--epp-image`.                                                                                     |
+| `--epp-image`            | string | `"oscar-inferencemesh-epp:latest"` | —                                  | `EPP_IMAGE`                   | Warns if unpinned/`:latest`/no-slash on non-Kind clusters.                                                                               |
+| `--skip-gateway`         | bool   | `false`                            | —                                  | —                             | Skip Gateway controllers and data-plane deployment check.                                                                                |
+| `--keep-gateway`         | bool   | `false`                            | —                                  | —                             | Alias for `--skip-gateway`.                                                                                                              |
+| `--force`                | bool   | `false`                            | —                                  | —                             | Force Helm/manifest reinstall and EPP `rollout restart`.                                                                                 |
+| `--oscar-endpoint`       | string | `"https://localhost.direct"`       | active cluster `endpoint`          | `OSCAR_ENDPOINT`              | Loopback/`localhost.direct` aliases rewrite to `http://oscar.oscar.svc.cluster.local:8080` inside EPP pod.                               |
+| `--oscar-cluster`        | string | `"local"`                          | `current_cluster`                  | `OSCAR_CLUSTER_ID`            | Selects the target cluster's endpoint (unless `--oscar-endpoint` or `OSCAR_ENDPOINT` is set), auth, and TLS settings from `config.yaml`. |
+| `--model`                | string | `"qwen2-5-05b-instruct"`           | `defaults.model`                   | `EPP_MODEL_NAME`              | Target LLM model name (used in pre-flight check and next-step hint).                                                                     |
+| `--namespace`            | string | `"oscar-svc"`                      | `defaults.namespace`               | `EPP_NAMESPACE`               | Target Kubernetes namespace.                                                                                                             |
+| `--gateway`              | string | `"envoy-ai-gateway"`               | —                                  | —                             | Envoy Gateway resource name.                                                                                                             |
+| `--gateway-port`         | int    | `8080`                             | —                                  | —                             | Envoy Gateway HTTP listener port.                                                                                                        |
+| `--gateway-service-type` | string | `"NodePort"`                       | —                                  | `GATEWAY_SERVICE_TYPE`        | Must be `NodePort`, `LoadBalancer`, or `ClusterIP`.                                                                                      |
+| `--gateway-node-port`    | int    | `0`                                | —                                  | `GATEWAY_NODE_PORT`           | `0` = Kubernetes auto-assign; fixed values must be `30000..32767` and only with `NodePort`.                                              |
+| `--http-port`            | int    | `9091`                             | `defaults.http_port`               | `EPP_HTTP_PORT`               | `1..65535`; must differ from `--grpc-port`. Persisted to `config.yaml`.                                                                  |
+| `--grpc-port`            | int    | `9002`                             | `defaults.grpc_port`               | `EPP_GRPC_PORT`               | `1..65535`; must differ from `--http-port`. Persisted to `config.yaml`.                                                                  |
+| `--replicas`             | int    | `1`                                | —                                  | `EPP_REPLICAS`                | Must be `>= 1`. `>= 2` creates `PodDisruptionBudget` (`minAvailable: 1`) and enables active-passive Lease failover.                      |
+| `--worker-wait-timeout`  | int    | `30`                               | `defaults.worker_wait_timeout_sec` | `EPP_WORKER_WAIT_TIMEOUT_SEC` | Must be `> 0`. Persisted to `config.yaml`.                                                                                               |
 
 ### Execution Sequence
 

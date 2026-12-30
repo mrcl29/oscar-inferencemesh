@@ -11,7 +11,7 @@ EPP pairs telemetry-aware routing with an elastic autoscaler that scales KServe 
 | Mode (`EPP_AUTOSCALER_MODE`) | Policy Type                                                        | Behavior                                                                                                    |
 | :--------------------------- | :----------------------------------------------------------------- | :---------------------------------------------------------------------------------------------------------- |
 | **`active`** _(default)_     | `ActiveAutoscalerPolicy` (configured via `ActiveAutoscalerConfig`) | Evaluates saturation against hysteresis thresholds, enforces cooldowns, and patches KServe `spec.replicas`. |
-| **`no_op`**                  | `NoOpAutoscalerPolicy`                                             | Aggregates and logs telemetry baseline without applying replica mutations.                                  |
+| **`no_op`**                  | `NoOpAutoscalerPolicy`                                             | Aggregates and logs telemetry baseline without applying replica or cold-start mutations.                    |
 
 ## Default Thresholds & Timing
 

@@ -45,27 +45,27 @@ Precedence: **Environment Variable > `config.yaml` (read-only) > Built-in Defaul
 
 ### Autoscaling & Reconciliation
 
-| Env Var                            | Type   | Default    | `Settings.Validate()` Bound               | Runtime Effect                                                                              |
-| :--------------------------------- | :----- | :--------- | :---------------------------------------- | :------------------------------------------------------------------------------------------ |
-| `EPP_AUTOSCALER_MODE`              | string | `"active"` | `active` or `no_op`                       | Selects `ActiveAutoscalerPolicy` (with `ActiveAutoscalerConfig`) or `NoOpAutoscalerPolicy`. |
-| `EPP_KV_CACHE_THRESHOLD`           | float  | `0.80`     | finite, `(0, 1]`                          | Avg KV-cache ratio threshold to trigger scale-up.                                           |
-| `EPP_KV_CACHE_DOWNSCALE_THRESHOLD` | float  | `0.30`     | finite, `[0, kv_cache_upscale_threshold)` | Avg KV-cache ratio ceiling to allow scale-down (hysteresis).                                |
-| `EPP_QUEUE_THRESHOLD`              | int    | `5`        | `>= 0`                                    | Waiting queue threshold to trigger scale-up.                                                |
-| `EPP_QUEUE_DOWNSCALE_THRESHOLD`    | int    | `0`        | `[0, waiting_queue_upscale_threshold]`    | Waiting queue ceiling to allow scale-down (hysteresis).                                     |
-| `EPP_SCALE_UP_COOLDOWN_SEC`        | int    | `30`       | `>= 0`                                    | Minimum interval between scale-up decisions per service.                                    |
-| `EPP_SCALE_DOWN_COOLDOWN_SEC`      | int    | `120`      | `>= 0`                                    | Minimum interval between scale-down decisions per service.                                  |
-| `EPP_RECONCILE_INTERVAL_SEC`       | int    | `10`       | `> 0`                                     | Background `ReconciliationController` tick interval.                                        |
+| Env Var                            | Type   | Default    | `Settings.Validate()` Bound                                         | Runtime Effect                                                                                                                   |
+| :--------------------------------- | :----- | :--------- | :------------------------------------------------------------------ | :------------------------------------------------------------------------------------------------------------------------------- |
+| `EPP_AUTOSCALER_MODE`              | string | `"active"` | `active` or `no_op`                                                 | Selects `ActiveAutoscalerPolicy` (with `ActiveAutoscalerConfig`) or `NoOpAutoscalerPolicy` (also disables cold-start mutations). |
+| `EPP_KV_CACHE_THRESHOLD`           | float  | `0.80`     | finite, `(0, 1]`                                                    | Avg KV-cache ratio threshold to trigger scale-up.                                                                                |
+| `EPP_KV_CACHE_DOWNSCALE_THRESHOLD` | float  | `0.30`     | finite, `[0, kv_cache_upscale_threshold)`                           | Avg KV-cache ratio ceiling to allow scale-down (hysteresis).                                                                     |
+| `EPP_QUEUE_THRESHOLD`              | int    | `5`        | `>= 0` (`0` disables queue-based upscale)                           | Waiting queue threshold to trigger scale-up.                                                                                     |
+| `EPP_QUEUE_DOWNSCALE_THRESHOLD`    | int    | `0`        | `[0, waiting_queue_upscale_threshold)` (or `0` when upscale is `0`) | Waiting queue ceiling to allow scale-down (hysteresis).                                                                          |
+| `EPP_SCALE_UP_COOLDOWN_SEC`        | int    | `30`       | `>= 0`                                                              | Minimum interval between scale-up decisions per service.                                                                         |
+| `EPP_SCALE_DOWN_COOLDOWN_SEC`      | int    | `120`      | `>= 0`                                                              | Minimum interval between scale-down decisions per service.                                                                       |
+| `EPP_RECONCILE_INTERVAL_SEC`       | int    | `10`       | `> 0`                                                               | Background `ReconciliationController` tick interval.                                                                             |
 
 ### OSCAR Control Plane
 
-| Env Var               | Type   | Default                      | `Settings.Validate()` Bound | Runtime Effect                                                                                                              |
-| :-------------------- | :----- | :--------------------------- | :-------------------------- | :-------------------------------------------------------------------------------------------------------------------------- |
-| `OSCAR_ENDPOINT`      | string | `"https://localhost.direct"` | —                           | OSCAR v4 REST base URL (`DeployEPP` normalizes loopback/`localhost.direct` to `http://oscar.oscar.svc.cluster.local:8080`). |
-| `OSCAR_CLUSTER_ID`    | string | `"local"`                    | —                           | Expected `cluster_id` verified against OSCAR `/system/services`.                                                            |
-| `OSCAR_VERIFY_SSL`    | bool   | `false`                      | —                           | Accepts `"true"` or `"1"`. When `false`, sets `InsecureSkipVerify: true` (TLS 1.2+ min).                                    |
-| `OSCAR_AUTH_USER`     | string | `""`                         | —                           | Basic Auth username (redacted from JSON serialization).                                                                     |
-| `OSCAR_AUTH_PASSWORD` | string | `""`                         | —                           | Basic Auth password (redacted from JSON serialization).                                                                     |
-| `OSCAR_AUTH_TOKEN`    | string | `""`                         | —                           | Bearer token (takes precedence over Basic Auth; redacted from JSON).                                                        |
+| Env Var               | Type   | Default                      | `Settings.Validate()` Bound | Runtime Effect                                                                                                                                     |
+| :-------------------- | :----- | :--------------------------- | :-------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `OSCAR_ENDPOINT`      | string | `"https://localhost.direct"` | —                           | OSCAR v4 REST base URL (`DeployEPP` normalizes loopback/`localhost.direct` to `http://oscar.oscar.svc.cluster.local:8080`).                        |
+| `OSCAR_CLUSTER_ID`    | string | `"local"`                    | —                           | Expected `cluster_id` verified against OSCAR `/system/services`.                                                                                   |
+| `OSCAR_VERIFY_SSL`    | bool   | `false`                      | —                           | Parsed via case-insensitive, trimmed `strconv.ParseBool` (invalid values fall back). When `false`, sets `InsecureSkipVerify: true` (TLS 1.2+ min). |
+| `OSCAR_AUTH_USER`     | string | `""`                         | —                           | Basic Auth username (redacted from JSON serialization).                                                                                            |
+| `OSCAR_AUTH_PASSWORD` | string | `""`                         | —                           | Basic Auth password (redacted from JSON serialization).                                                                                            |
+| `OSCAR_AUTH_TOKEN`    | string | `""`                         | —                           | Bearer token (takes precedence over Basic Auth; redacted from JSON).                                                                               |
 
 ### High Availability & Multi-Cluster Federation
 
